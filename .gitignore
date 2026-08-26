@@ -10,3 +10,6 @@ dist/
 # local build/test scratch on disk D
 .py2bin-work/
 dist_release/
+
+# What an example builds when you run it.
+examples/**/dist/
