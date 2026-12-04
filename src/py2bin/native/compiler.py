@@ -518,13 +518,28 @@ def _emit_native_module(
         # image, and ld.so refused the program at start for the very symbol
         # the name was given for.
         named = module.symbol_libraries
+        # The interpreter only where something calls into it. Named for every
+        # program that called anything at all, a C++ program that took the
+        # time with <chrono> or a logarithm from <cmath> would not start on a
+        # machine without that one version of Python installed - while the
+        # same program built for darwin or Windows imports only what it uses.
+        from ..cabi_tables import _CPYTHON_SYMBOLS
+
+        called = _extern_symbols(module)
         needed = (
-            f"libpython{version}.so.1.0",
+            *(
+                (f"libpython{version}.so.1.0",)
+                if any(
+                    symbol in _CPYTHON_SYMBOLS and symbol not in named
+                    for symbol in called
+                )
+                else ()
+            ),
             "libc.so.6",
             "libm.so.6",
             *dict.fromkeys(
                 named[symbol]
-                for symbol in _extern_symbols(module)
+                for symbol in called
                 if symbol in named
             ),
         )

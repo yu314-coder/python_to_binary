@@ -1542,6 +1542,722 @@ class PacksAndGuards(unittest.TestCase):
         self.assertIsNone(_settled("is_pointer<char>::value", made))
 
 
+class ConditionalsThatMakeObjects(unittest.TestCase):
+    """What `&&`, `||` and `?:` may leave unevaluated builds nothing then.
+
+    An object a call answers, or a temporary written in place, is made ahead
+    of its statement - which is ahead of the left of an `&&` too. So the
+    right was evaluated whether or not it was reached: a string was built
+    from `argv[5]` when there was no fifth argument, and a method was called
+    through a null pointer. Each such conditional is now the `if` it means.
+    """
+
+    def test_the_right_of_an_and_is_built_only_when_reached(self) -> None:
+        '`argc > 5 && std::string(argv[5]) == ...` crashed; `p && p->name()` called through null.'
+        printed = _built_and_run(
+            '// The right of `&&` and `||` is evaluated only when the left leaves it to decide - a string built from argv[5] or through a null pointer never is.\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'struct Item {\n'
+            '    std::string label;\n'
+            '    std::string name() const { printf("[name %s]", label.c_str()); return label; }\n'
+            '};\n'
+            'std::string tag(int i) { printf("[tag %d]", i); return i % 2 ? "odd" : "even"; }\n'
+            'bool comment(const std::string &s) { return s.size() > 0 && s.substr(0, 1) == "#"; }\n'
+            'bool blank(const std::string *s) { return s == nullptr || s->substr(0) == ""; }\n'
+            'int main(int argc, char **argv) {\n'
+            '    const char *none = nullptr;\n'
+            '    bool help = argc > 5 && std::string(argv[5]) == "--help";\n'
+            '    if (none != nullptr && std::string(none) == "x") printf("never\\n");\n'
+            '    Item *p = nullptr;\n'
+            '    bool named = p && p->name() == "x";\n'
+            '    Item it{"x"};\n'
+            '    p = &it;\n'
+            '    bool again = p && p->name() == "x";\n'
+            '    std::map<std::string, std::string> m;\n'
+            '    m["k"] = "abc";\n'
+            '    auto found = m.find("zz");\n'
+            '    bool ab = found != m.end() && found->second.substr(0, 2) == "ab";\n'
+            '    bool either = argc > 0 || tag(1) == "odd";\n'
+            '    bool neither = argc < 0 || tag(2) == "even";\n'
+            '    bool many = argc > 0 && tag(3) == "odd" && tag(4) == "odd" && tag(5) == "odd";\n'
+            '    std::string hash = "#x", plain = "y", empty = "";\n'
+            '    printf("\\n%d %d %d %d %d %d %d\\n", help, named, again, ab, either, neither, many);\n'
+            '    printf("%d %d %d %d %d\\n", comment(hash), comment(plain), comment(empty), blank(nullptr), blank(&empty));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[name x][tag 2][tag 3][tag 4]\n0 0 1 0 1 1 0\n1 0 0 1 1\n')
+
+    def test_an_arm_is_built_only_when_chosen(self) -> None:
+        'Nested arms, an assignment, and a member of what parentheses hold.'
+        printed = _built_and_run(
+            '// Only the arm of `?:` that is chosen is evaluated, and what it builds is built then - in a declaration, an assignment, a nested arm and a member of what parentheses hold.\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'struct R {\n'
+            '    int v;\n'
+            '    R(int a) : v(a) { printf("[R%d]", a); }\n'
+            '    bool ok() const { return v > 1; }\n'
+            '};\n'
+            'struct M { int v; M(int a) : v(a) {} };\n'
+            'M operator+(const M &a, const M &b) { printf("[+]"); return M(a.v + b.v); }\n'
+            'std::string name(int i) { printf("[name %d]", i); return "n" + std::to_string(i); }\n'
+            'int main() {\n'
+            '    bool a = false, b = true;\n'
+            '    int z = a ? (b ? R(4).v : 2) : (b && R(5).ok() ? R(6).v : 7);\n'
+            '    bool w = !(b && R(7).ok()) || (a ? R(8).ok() : R(9).ok());\n'
+            '    int x = 1;\n'
+            '    x += a ? R(10).v : 0;\n'
+            '    M m1(1), m2(2);\n'
+            '    int sum = a ? (m1 + m2).v : -1;\n'
+            '    std::size_t length = (a ? name(1) : name(2)).size() + 1;\n'
+            '    printf("\\n%d %d %d %d %d\\n", z, w, x, sum, (int)length);\n'
+            '    std::string chosen = b ? name(3) : std::string("none");\n'
+            '    printf("\\n%s\\n", chosen.c_str());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[R5][R6][R7][R9][name 2]\n6 1 1 -1 3\n[name 3]\nn3\n')
+
+    def test_an_else_if_condition_waits_for_its_turn(self) -> None:
+        "The rest of the chain becomes the `else`'s block, with its condition's objects at the top."
+        printed = _built_and_run(
+            '// An `else if` whose condition builds an object only when the branches before it were not taken.\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'std::string tag(int i) { printf("[tag %d]", i); return i % 2 ? "odd" : "even"; }\n'
+            'int main() {\n'
+            '    for (int i = 0; i < 4; i++) {\n'
+            '        if (i == 0 && tag(i) == "even") printf("zero\\n");\n'
+            '        else if (i == 1 && tag(i) == "odd") printf("one\\n");\n'
+            '        else if (i > 5 || tag(i).size() == 4) printf("even-ish %d\\n", i);\n'
+            '        else printf("other %d\\n", i);\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[tag 0]zero\n[tag 1]one\n[tag 2]even-ish 2\n[tag 3]other 3\n')
+
+    def test_a_conditional_statement_and_a_throw_arm(self) -> None:
+        'A conditional whose value nothing reads is an `if`, and an arm that throws throws.'
+        printed = _built_and_run(
+            '// `c ? f(make(1)) : f(make(2));` as a statement, and a throw as the arm of a conditional: one arm runs.\n'
+            '#include <cstdio>\n'
+            '#include <stdexcept>\n'
+            '#include <string>\n'
+            'void say(const std::string &s) { printf("%s\\n", s.c_str()); }\n'
+            'std::string make(int i) { printf("[make %d]", i); return "m" + std::to_string(i); }\n'
+            'int checked(int x) { return x >= 0 ? x : throw std::invalid_argument("negative " + std::to_string(x)); }\n'
+            'int main() {\n'
+            '    for (int i = 0; i < 2; i++) { i ? say(make(1)) : say(make(2)); }\n'
+            '    bool go = true;\n'
+            '    go && (say(make(3)), true);\n'
+            '    try {\n'
+            '        printf("%d\\n", checked(4));\n'
+            '        printf("%d\\n", checked(-2));\n'
+            '    } catch (const std::invalid_argument &e) {\n'
+            '        printf("caught %s\\n", e.what());\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[make 2]m2\n[make 1]m1\n[make 3]m3\n4\ncaught negative -2\n')
+
+    def test_the_condition_is_written_as_an_if(self) -> None:
+        out = translate(with_headers(
+            "#include <string>\n"
+            "int main(int argc, char **argv) { bool v = argc > 1 && std::string(argv[1]) == \"-v\"; return v ? 0 : 1; }\n"
+        ))
+        self.assertIn("__py2bin_both_", out)
+        self.assertRegex(out, r"if \(argc > 1\)")
+
+class StreamChainsAndSections(unittest.TestCase):
+    """What C++17 sequences, and where a label leaves an object."""
+
+    def test_a_chain_writes_its_left_before_its_right_is_made(self) -> None:
+        '`os << a << f()`: everything to the left is written before f() runs.'
+        printed = _built_and_run(
+            "// C++17 writes `os << a << f()` left to right: what is to the left is written before f() runs, through cout, a string stream and an inserter of the program's own.\n"
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            '#include <string>\n'
+            'struct V {\n'
+            '    int v;\n'
+            '    V(int a) : v(a) {}\n'
+            '};\n'
+            'std::ostream &operator<<(std::ostream &os, const V &p) { return os << "V" << p.v; }\n'
+            'int f() { std::cout << "[f]"; return 7; }\n'
+            'std::string label(int i) { std::cout << "[label " << i << "]"; return "L" + std::to_string(i); }\n'
+            'struct Item {\n'
+            '    int id;\n'
+            '    std::string name() const { std::cout << "[name]"; return "item" + std::to_string(id); }\n'
+            '};\n'
+            'std::ostream &operator<<(std::ostream &os, const Item &it) { return os << "(" << it.name() << ")"; }\n'
+            'int main() {\n'
+            '    std::cout << "a" << V(f()) << "\\n";\n'
+            '    std::cout << "b" << label(1) << "c" << label(2) << "\\n";\n'
+            '    std::ostringstream ss;\n'
+            '    ss << "s" << label(3) << "t" << label(4);\n'
+            '    std::cout << "\\n" << ss.str() << "\\n";\n'
+            '    Item it{7};\n'
+            '    std::cout << "x" << it << "y" << label(5) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a[f]V7\nb[label 1]L1c[label 2]L2\n[label 3][label 4]\nsL3tL4\nx([name]item7)y[label 5]L5\n')
+
+    def test_a_case_section_makes_its_objects_after_its_label(self) -> None:
+        'Made in front of the label, the object was jumped past and taken apart unbuilt.'
+        printed = _built_and_run(
+            '// An object made for a statement after a `case` label is made after the label - falling through, in a nested switch, in a section already braced and in the last one, which declares.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'std::string name(int k) { return "n" + std::to_string(k); }\n'
+            'std::string word(int i) { return i == 1 ? std::string("one") : std::string("other"); }\n'
+            'int main() {\n'
+            '    for (int k = 0; k < 3; k++) {\n'
+            '        switch (k) {\n'
+            '        case 1: std::cout << word(k) << "\\n"; break;\n'
+            '        default: std::cout << "-" << word(k).size() << "\\n"; break;\n'
+            '        }\n'
+            '    }\n'
+            '    for (int k = 0; k < 5; k++) {\n'
+            '        switch (k) {\n'
+            '        case 0:\n'
+            '            std::cout << "zero " << name(k);\n'
+            '        case 1:\n'
+            '            std::cout << " fell " << name(k + 10) << "\\n";\n'
+            '            break;\n'
+            '        case 2: {\n'
+            '            std::string s = name(k);\n'
+            '            std::cout << s << "\\n";\n'
+            '        } break;\n'
+            '        case 3:\n'
+            '            switch (k * 2) {\n'
+            '            case 6: std::cout << "inner " << name(6) << "\\n"; break;\n'
+            '            default: break;\n'
+            '            }\n'
+            '            break;\n'
+            '        default:\n'
+            '            std::string last = name(k) + "!";\n'
+            '            std::cout << last << "\\n";\n'
+            '            break;\n'
+            '        }\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '-5\none\n-5\nzero n0 fell n10\n fell n11\nn2\ninner n6\nn4!\n')
+
+    def test_a_goto_label_makes_its_objects_each_time(self) -> None:
+        'Jumped back to, the statement after a label makes its object again.'
+        printed = _built_and_run(
+            '// A statement a `goto` jumps back to makes its object each time it runs, not once in front of the label.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'std::string word(int k) { return k == 1 ? std::string("one") : std::string("more"); }\n'
+            'int main() {\n'
+            '    int k = 0;\n'
+            'again:\n'
+            '    std::cout << word(k) << "\\n";\n'
+            '    k++;\n'
+            '    if (k < 3) goto again;\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'more\none\nmore\n')
+
+    def test_a_brace_temporary_is_an_operand(self) -> None:
+        '`os << P{5, 6}` is a P built from the list, not a block.'
+        printed = _built_and_run(
+            '// `P{5, 6}` written as an operand - of `<<`, `+` and `==` - is an object built from the list, not a block.\n'
+            '#include <iostream>\n'
+            'struct P { int x, y; };\n'
+            'std::ostream &operator<<(std::ostream &os, const P &p) { return os << "(" << p.x << "," << p.y << ")"; }\n'
+            'P operator+(const P &a, const P &b) { return P{a.x + b.x, a.y + b.y}; }\n'
+            'bool operator==(const P &a, const P &b) { return a.x == b.x && a.y == b.y; }\n'
+            'int f() { std::cout << "[f]"; return 7; }\n'
+            'int main() {\n'
+            '    P p{3, 4};\n'
+            '    std::cout << p << " and " << P{5, 6} << std::endl;\n'
+            '    std::cout << "a" << P{f(), 6} << std::endl;\n'
+            '    P t = P{1, 1} + P{2, 2};\n'
+            '    bool same = P{3, 3} == t;\n'
+            '    std::cout << t << " " << same << std::endl;\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '(3,4) and (5,6)\na[f](7,6)\n(3,3) 1\n')
+
+    def test_a_vector_of_a_two_word_type(self) -> None:
+        '`items[i].~T()` with `T = long long` has no destructor to run.'
+        printed = _built_and_run(
+            '// A vector of `long long` copied and assigned: the element type is two words, and has no destructor to run.\n'
+            '#include <cstdio>\n'
+            '#include <vector>\n'
+            'long long fib(int n, std::vector<long long> &memo) {\n'
+            '    if (n < 2) return n;\n'
+            '    if (memo[n] != -1) return memo[n];\n'
+            '    memo[n] = fib(n - 1, memo) + fib(n - 2, memo);\n'
+            '    return memo[n];\n'
+            '}\n'
+            'int main() {\n'
+            '    std::vector<long long> memo(91, -1);\n'
+            '    long long big = fib(90, memo);\n'
+            '    std::vector<long long> copy = memo;\n'
+            '    std::vector<unsigned long long> other(3, 7);\n'
+            '    copy = memo;\n'
+            '    printf("%lld %lld %llu\\n", big, copy[89], other[2]);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2880067194370816120 1779979416004714189 7\n')
+
+    def test_a_switch_section_is_a_block(self) -> None:
+        out = translate(with_headers(
+            "#include <string>\n"
+            "std::string w(int k) { return k ? std::string(\"a\") : std::string(\"b\"); }\n"
+            "int main() { int n = 0; switch (n) { case 0: n = (int)w(n).size(); break; default: n = 2; } return n; }\n"
+        ))
+        self.assertRegex(out, r"case 0:\s*\{")
+
+class StreamFormatting(unittest.TestCase):
+    """Every stream formats every scalar the way libc++ does.
+
+    `cout` took no `bool`, no `float`, no `short` and no `long long`, and no
+    stream knew `fixed`, `hex`, `left` or `boolalpha`; a string stream did
+    not know `setw`. One formatting core, and one block of `<<` forms over
+    each stream's own way of writing, is what every stream has now.
+    """
+
+    def test_every_scalar_type(self) -> None:
+        'bool under boolalpha and not, short, the unsigned and the long long types, float, and the three chars.'
+        printed = _built_and_run(
+            '// Every scalar type C++ gives the stream a form for: bool (and boolalpha), short, unsigned short, long long, unsigned long long, float, signed and unsigned char.\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    bool b = true, c = false;\n'
+            '    short s = -3; unsigned short us = 65535;\n'
+            '    long long ll = -1234567890123LL; unsigned long long ull = 18446744073709551615ULL;\n'
+            '    float f = 1.5f; double d = 2.25;\n'
+            "    signed char sc = 'A'; unsigned char uc = 'B'; char ch = 'C';\n"
+            '    std::cout << b << c << " " << s << " " << us << " " << ll << " " << ull << "\\n";\n'
+            '    std::cout << f << " " << d << " " << sc << uc << ch << " " << 1e100 << " " << -0.0 << " " << 0.1f << "\\n";\n'
+            '    std::cout << std::boolalpha << b << " " << c << " " << (3 > 2) << std::noboolalpha << " " << b << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '10 -3 65535 -1234567890123 18446744073709551615\n1.5 2.25 ABC 1e+100 -0 0.1\ntrue false true 1\n')
+
+    def test_fixed_scientific_and_precision(self) -> None:
+        'The float field and the precision, set by manipulator and by member.'
+        printed = _built_and_run(
+            '// fixed, scientific, uppercase and defaultfloat at a precision set by setprecision and by precision(), and showpos on doubles.\n'
+            '#include <iostream>\n'
+            '#include <iomanip>\n'
+            'int main() {\n'
+            '    double v = 3.14159265358979, big = 12345678.9, tiny = 0.000012345;\n'
+            '    std::cout << v << " " << big << " " << tiny << "\\n";\n'
+            '    std::cout << std::fixed << std::setprecision(2) << v << " " << big << " " << tiny << "\\n";\n'
+            '    std::cout << std::scientific << v << " " << big << " " << tiny << "\\n";\n'
+            '    std::cout << std::uppercase << v << std::nouppercase << " " << std::defaultfloat << std::setprecision(10) << v << "\\n";\n'
+            '    std::cout << std::setprecision(0) << v << " " << std::fixed << v << " " << std::setprecision(6) << std::defaultfloat << 100.0 << "\\n";\n'
+            '    std::cout << std::showpos << 1.5 << " " << -1.5 << " " << 0.0 << std::noshowpos << "\\n";\n'
+            '    std::cout.precision(4);\n'
+            '    std::cout << v << " " << std::cout.precision() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3.14159 1.23457e+07 1.2345e-05\n3.14 12345678.90 0.00\n3.14e+00 1.23e+07 1.23e-05\n3.14E+00 3.141592654\n3 3 100\n+1.5 -1.5 +0\n3.142 4\n')
+
+    def test_bases_with_their_prefix_and_sign(self) -> None:
+        'hex and oct of a signed value are its bits; showbase gives zero no prefix.'
+        printed = _built_and_run(
+            "// hex, oct and dec - signed values as their type's bits - with showbase, uppercase and showpos as libc++ applies them.\n"
+            '#include <iostream>\n'
+            '#include <iomanip>\n'
+            'int main() {\n'
+            '    int n = 255, m = -1; long l = -2; unsigned u = 4000000000u;\n'
+            '    std::cout << std::hex << n << " " << m << " " << l << " " << u << std::dec << " " << n << "\\n";\n'
+            '    std::cout << std::oct << n << " " << 0 << std::dec << "\\n";\n'
+            '    std::cout << std::showbase << std::hex << n << " " << 0 << " " << std::oct << n << " " << 0 << std::dec << " " << n << std::noshowbase << "\\n";\n'
+            '    std::cout << std::uppercase << std::showbase << std::hex << 48879 << std::nouppercase << std::noshowbase << std::dec << "\\n";\n'
+            '    std::cout << std::showpos << 5 << " " << -5 << " " << 0 << " " << 5u << std::noshowpos << "\\n";\n'
+            '    short sh = -1;\n'
+            '    std::cout << std::hex << sh << " " << (long long)-1 << std::dec << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'ff ffffffff fffffffffffffffe ee6b2800 255\n377 0\n0xff 0 0377 0 255\n0XBEEF\n+5 -5 +0 5\nffff ffffffffffffffff\n')
+
+    def test_widths_fills_and_alignment(self) -> None:
+        'left, right and internal; a boolalpha bool is unpadded and leaves the width.'
+        printed = _built_and_run(
+            '// setw, setfill, left, right and internal, width() and fill(), and a boolalpha bool that leaves the width for the next value.\n'
+            '#include <iostream>\n'
+            '#include <iomanip>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::string name = "ab";\n'
+            '    std::cout << "[" << std::setw(6) << 42 << "][" << std::left << std::setw(6) << 42 << "][" << std::right << std::setw(6) << name << "]\\n";\n'
+            '    std::cout << "[" << std::setfill(\'*\') << std::setw(8) << -3.5 << "][" << std::internal << std::setw(8) << -42 << "][" << std::setw(8) << std::showbase << std::hex << 255 << std::dec << std::noshowbase << "]\\n";\n'
+            '    std::cout << std::setfill(\' \') << std::left << "[" << std::setw(5) << \'x\' << "][" << std::setw(4) << true << "][" << std::setw(7) << std::boolalpha << false << "]\\n";\n'
+            '    std::cout << std::right;\n'
+            '    std::cout.width(5); std::cout.fill(\'0\'); std::cout << 7 << "|" << 8 << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[    42][42    ][    ab]\n[****-3.5][-*****42][0x****ff]\n[x    ][1   ][false]\n     00007|8\n')
+
+    def test_cerr_is_standard_error(self) -> None:
+        'Only what cout wrote is on standard output.'
+        printed = _built_and_run(
+            '// cerr and clog write to standard error, so standard output holds only what cout wrote.\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    std::cout << "out1\\n";\n'
+            '    std::cerr << "err1\\n";\n'
+            '    std::clog << "log1\\n";\n'
+            '    std::cout << "out2" << std::endl;\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'out1\nout2\n')
+
+    def test_a_string_stream_formats_like_cout(self) -> None:
+        'setw, fixed, hex and boolalpha in a string stream.'
+        printed = _built_and_run(
+            '// A string stream formats as cout does: fixed, setw, hex, boolalpha, setfill and a float.\n'
+            '#include <iostream>\n'
+            '#include <iomanip>\n'
+            '#include <sstream>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::ostringstream os;\n'
+            '    os << std::fixed << std::setprecision(3) << 3.14159 << "|" << std::setw(5) << 42 << "|" << std::hex << 255 << "|" << true << "|" << 1.5f;\n'
+            '    std::cout << os.str() << "\\n";\n'
+            '    std::stringstream ss;\n'
+            '    ss << std::boolalpha << false << " " << std::setfill(\'0\') << std::setw(4) << 7 << " " << (short)-2 << " " << 2.5;\n'
+            '    std::cout << ss.str() << "\\n";\n'
+            '    std::string line = ss.str();\n'
+            '    std::istringstream in("12 34");\n'
+            '    int a = 0, b = 0;\n'
+            '    in >> a >> b;\n'
+            '    std::cout << a + b << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3.142|   42|ff|1|1.500\nfalse 0007 -2 2.5\n46\n')
+
+    def test_flags_set_and_restored(self) -> None:
+        'setf with a mask, unsetf, and flags() saved and given back.'
+        printed = _built_and_run(
+            '// setf with a field mask, unsetf, and flags() saved and restored through ios_base::fmtflags.\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    std::cout.setf(std::ios::fixed, std::ios::floatfield);\n'
+            '    std::cout.precision(3);\n'
+            '    std::cout << 2.0 << "\\n";\n'
+            '    std::cout.unsetf(std::ios::floatfield);\n'
+            '    std::cout << 2.0 << "\\n";\n'
+            '    std::ios_base::fmtflags saved = std::cout.flags();\n'
+            '    std::cout.setf(std::ios::hex, std::ios::basefield);\n'
+            '    std::cout << 255 << "\\n";\n'
+            '    std::cout.flags(saved);\n'
+            '    std::cout << 255 << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2.000\n2\nff\n255\n')
+
+    def test_enums_and_fixed_width_types(self) -> None:
+        'An enumerator is an int to the stream; uint8_t is a char; sizeof is a size.'
+        printed = _built_and_run(
+            '// An enum and its enumerators print as ints, uint8_t as a character, and sizeof as a size_t.\n'
+            '#include <iostream>\n'
+            '#include <cstdint>\n'
+            '#include <cstddef>\n'
+            'enum Color { Red, Green = 5, Blue };\n'
+            'enum class Mode : int { A = 1, B = 2 };\n'
+            'int main() {\n'
+            '    Color c = Blue;\n'
+            '    std::size_t n = 7;\n'
+            '    std::uint8_t byte = 65;\n'
+            '    std::int64_t big = -5;\n'
+            '    std::uint16_t half = 300;\n'
+            '    std::cout << c << " " << Green << " " << n << " " << byte << " " << big << " " << half << " " << static_cast<int>(Mode::B) << "\\n";\n'
+            '    std::cout << sizeof(int) << " " << \'a\' + 1 << " " << (char)(\'a\' + 1) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 5 7 A -5 300 2\n4 98 b\n')
+
+    def test_a_fundamental_type_has_one_spelling(self) -> None:
+        from py2bin.cpp_frontend import _type_code
+
+        self.assertEqual(_type_code("unsigned"), _type_code("unsigned int"))
+        self.assertEqual(_type_code("long int"), _type_code("long"))
+        self.assertEqual(_type_code("const unsigned short int *"), _type_code("unsigned short *"))
+
+    def test_a_comparison_is_a_truth_value(self) -> None:
+        from py2bin.cpp_frontend import _a_truth_value
+
+        self.assertTrue(_a_truth_value("a < b"))
+        self.assertTrue(_a_truth_value("x == y && z"))
+        self.assertTrue(_a_truth_value("!done"))
+        self.assertFalse(_a_truth_value("std::vector<int>()"))
+        self.assertFalse(_a_truth_value("a << b"))
+        self.assertFalse(_a_truth_value("p->q"))
+
+
+class ReadingStandardInput(unittest.TestCase):
+    """`std::cin`, which py2bin did not have at all.
+
+    A formatted read skips the spaces in front, fails where nothing of its
+    type is there - leaving zero, as C++11 says - and the end of the input is
+    the end-of-file state. One buffer under every read, filled from standard
+    input a block at a time.
+    """
+
+    def test_numbers_words_and_a_char(self) -> None:
+        'One chain of reads, and a read past the end that fails.'
+        printed = _built_and_run(
+            '// cin reads an int, a word, a double, a long long, an unsigned and a char in one chain, and the next read at the end fails and leaves its value.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    int n; std::string name; double d; long long big; unsigned u; char c;\n'
+            '    std::cin >> n >> name >> d >> big >> u >> c;\n'
+            '    std::cout << n * 2 << " " << name << " " << d << " " << big << " " << u << " " << c << "\\n";\n'
+            '    int more = 7;\n'
+            '    std::cin >> more;\n'
+            '    std::cout << more << " " << std::cin.fail() << " " << std::cin.eof() << "\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='21 bob 2.5\n-9000000000 4000000000 Z\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '42 bob 2.5 -9000000000 4000000000 Z\n7 1 1\n')
+
+    def test_until_the_input_ends(self) -> None:
+        '`while (cin >> x)` stops at the end of the input.'
+        printed = _built_and_run(
+            '// while (cin >> x) reads until the input ends, across lines and spaces, and leaves eof set.\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    long total = 0; int x; int count = 0;\n'
+            '    while (std::cin >> x) { total += x; count++; }\n'
+            '    std::cout << count << " " << total << " " << std::cin.eof() << "\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='1 2 3\n4\n\n 5  \n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5 15 1\n')
+
+    def test_lines_after_a_number(self) -> None:
+        '`ignore` to the end of a line, then `getline` to the end of the input.'
+        printed = _built_and_run(
+            '// A number, ignore() to the end of its line, then getline() to the end - an empty line and a last line with no newline included.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <limits>\n'
+            'int main() {\n'
+            '    int n; std::cin >> n;\n'
+            "    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\\n');\n"
+            '    std::string line; int lines = 0;\n'
+            '    while (std::getline(std::cin, line)) { lines++; std::cout << "[" << line << "]"; }\n'
+            '    std::cout << "\\n" << n << " " << lines << "\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='3 trailing words\nfirst line\n\nthird has  spaces\nlast-without-newline',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[first line][][third has  spaces][last-without-newline]\n3 4\n')
+
+    def test_a_read_that_fails(self) -> None:
+        'A word where a number goes, `clear()`, and a number past `int`.'
+        printed = _built_and_run(
+            '// A word where a number goes fails and leaves zero; clear() lets the word be read; a number past int fails and leaves the largest int.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    int a = 5, b = 6;\n'
+            '    std::cin >> a;\n'
+            '    std::cout << a << " " << std::cin.fail() << "\\n";\n'
+            '    std::cin.clear();\n'
+            '    std::string word; std::cin >> word;\n'
+            '    std::cin >> b;\n'
+            '    std::cout << word << " " << b << " " << std::cin.good() << "\\n";\n'
+            '    int big = 1;\n'
+            '    std::cin >> big;\n'
+            '    std::cout << big << " " << std::cin.fail() << "\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='abc 42 99999999999\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '0 1\nabc 42 1\n2147483647 1\n')
+
+    def test_the_fast_input_idiom(self) -> None:
+        '`sync_with_stdio(false)` and `tie(nullptr)`, and reads through references.'
+        printed = _built_and_run(
+            '// sync_with_stdio(false) and cin.tie(nullptr), then a count and that many numbers read through a reference loop and printed sorted.\n'
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            '#include <algorithm>\n'
+            'int main() {\n'
+            '    std::ios::sync_with_stdio(false);\n'
+            '    std::cin.tie(nullptr);\n'
+            '    int n; std::cin >> n;\n'
+            '    std::vector<int> v(n);\n'
+            '    for (int &x : v) std::cin >> x;\n'
+            '    std::sort(v.begin(), v.end());\n'
+            "    for (int x : v) std::cout << x << ' ';\n"
+            "    std::cout << '\\n';\n"
+            '    return 0;\n'
+            '}\n',
+            given='6\n5 -2 9 0 3 3\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '-2 0 3 3 5 9 \n')
+
+    def test_every_character(self) -> None:
+        '`while (cin.get(c))` asks the stream, not the pointer standing in for it.'
+        printed = _built_and_run(
+            '// while (cin.get(c)) takes every character, spaces and newlines included.\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    char c; int spaces = 0, letters = 0;\n'
+            "    while (std::cin.get(c)) { if (c == ' ') spaces++; else if (c != '\\n') letters++; }\n"
+            '    std::cout << spaces << " " << letters << "\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='a b  cd\nef g\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '4 7\n')
+
+    def test_nothing_to_read(self) -> None:
+        'Reads at the end of empty input leave their values.'
+        printed = _built_and_run(
+            '// With nothing to read, a read fails and leaves its values, and getline leaves its string.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    int x = 3; std::string s = "keep";\n'
+            '    std::cin >> x >> s;\n'
+            '    std::cout << x << " " << s << " " << std::cin.eof() << std::cin.fail() << "\\n";\n'
+            '    std::string line = "z";\n'
+            '    std::cout << (std::getline(std::cin, line) ? 1 : 0) << " " << line << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 keep 11\n0 z\n')
+
+    def test_hex_ws_and_noskipws(self) -> None:
+        'The manipulators a read takes.'
+        printed = _built_and_run(
+            "// cin >> hex reads a hex number, ws skips to a line's text for getline, and noskipws reads the spaces as characters.\n"
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    int h; std::cin >> std::hex >> h >> std::dec;\n'
+            '    int d; std::cin >> d;\n'
+            '    std::string rest;\n'
+            '    std::getline(std::cin >> std::ws, rest);\n'
+            '    char a, b;\n'
+            '    std::cin >> std::noskipws >> a >> b;\n'
+            '    std::cout << h << " " << d << " [" << rest << "] [" << a << b << "]\\n";\n'
+            '    return 0;\n'
+            '}\n',
+            given='ff 12\n   the rest\n x\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '255 12 [the rest] [ x]\n')
+
+    def test_members_and_elements(self) -> None:
+        'Read into the member and the element themselves, not into copies.'
+        printed = _built_and_run(
+            '// cin >> p.x >> v[0] reads into the member and the element, not copies of them.\n'
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            'struct P { int x, y; };\n'
+            'int main() { P p; std::vector<int> v(2); std::cin >> p.x >> p.y >> v[0] >> v[1]; std::cout << p.x + p.y + v[0] + v[1] << "\\n"; return 0; }\n',
+            given='1 2 3 4\n',
+        )
+        if printed is not None:
+            self.assertEqual(printed, '10\n')
+
+    def test_a_precision_and_typedefs_of_fundamental_types(self) -> None:
+        from py2bin.cpp_frontend import _canonical_builtin
+
+        self.assertEqual(_canonical_builtin("size_t"), "unsigned long")
+        self.assertEqual(_canonical_builtin("int64_t"), "long long")
+        self.assertEqual(_canonical_builtin("unsigned"), "unsigned int")
+
+    def test_numeric_limits_of_a_typedef(self) -> None:
+        '`numeric_limits<size_t>::max()` answered zero: the general copy, for a type it took as its own.'
+        printed = _built_and_run(
+            '// numeric_limits of size_t, int64_t, uint8_t and int32_t is the copy for the type each names.\n'
+            '#include <iostream>\n'
+            '#include <limits>\n'
+            '#include <cstdint>\n'
+            '#include <cstddef>\n'
+            'int main() {\n'
+            '    std::cout << std::numeric_limits<std::size_t>::max() << " " << std::numeric_limits<std::int64_t>::min() << " "\n'
+            '              << (int)std::numeric_limits<std::uint8_t>::max() << " " << std::numeric_limits<std::int32_t>::max() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '18446744073709551615 -9223372036854775808 255 2147483647\n')
+
+    def test_a_sum_of_elements(self) -> None:
+        'Two numbers added are the type C++ converts them to.'
+        printed = _built_and_run(
+            '// cout << v[0] + v[1] + v[2] prints an int: two numbers added are the type C++ converts them to.\n'
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            'int main() { std::vector<int> v(3, 2); std::cout << v[0] + v[1] + v[2] << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6\n')
+
+    def test_a_reference_parameter(self) -> None:
+        '`(*x)` is the object a reference names.'
+        printed = _built_and_run(
+            '// A reference parameter read from a string stream and written to cout.\n'
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            'void show(int &x) { std::cout << x << "\\n"; }\n'
+            'void read(int &x) { std::istringstream in("7"); in >> x; }\n'
+            'int main() { int a = 0; read(a); show(a); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '7\n')
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -2029,16 +2745,19 @@ class Namespaces(unittest.TestCase):
                 "v.cpp",
             )
 
-    def test_a_variable_clashing_with_one_outside_is_refused(self) -> None:
-        with self.assertRaisesRegex(
-            CppTranslationError, "outside every namespace"
-        ):
-            translate(
-                "int count;\n"
-                "namespace a { int count = 5; }\n"
-                "int main(void) { count = 1; return count + a::count; }\n",
-                "g.cpp",
-            )
+    def test_a_variable_clashing_with_one_outside_is_its_own(self) -> None:
+        # Once refused: C lets `int count;` stand beside `int count = 5;` and
+        # means one variable by both. The namespace's is named for it now,
+        # and the two are the two objects C++ says they are.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "int count;\n"
+            "namespace a { int count = 5; }\n"
+            "int main(void) { count = 1; printf(\"%d %d\\n\", count, a::count);"
+            " a::count = 7; printf(\"%d %d\\n\", count, a::count); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "1 5\n1 7\n")
 
     def test_a_local_inside_one_is_not_the_namespaces_own_name(self) -> None:
         """What a function calls its locals is nobody else's business.
@@ -2574,7 +3293,7 @@ int main(void) {
         self.assertIn("R__dtor(&r); continue;", out)
         # The `break` leaves the switch and nothing more; `r` lives on to the
         # end of the loop's body, where its one other destructor call is.
-        self.assertRegex(out, r"case 2:\s*break;")
+        self.assertRegex(out, r"case 2:\s*\{?\s*break;")
         self.assertEqual(out.count("R__dtor(&r);"), 2)
 
     def test_a_continue_inside_an_if_inside_a_switch_reaches_the_loop(
@@ -2915,18 +3634,20 @@ class Algorithm(unittest.TestCase):
         self.assertIn("sort__int(", out)
 
     def test_a_template_calling_another_gets_both_copies(self) -> None:
-        """`sort` calls `__sift`, from inside a copy the file never wrote.
+        """`sort` calls `__introsort_lt`, from inside a copy the file never wrote.
 
         The expansion used to scan only the file, so a call inside a copy was
-        left naming the pattern - which is not a function.
+        left naming the pattern - which is not a function. And that copy calls
+        `__sort3_lt` in turn, two copies away from anything the file wrote.
         """
 
         out = with_headers(
             "#include <algorithm>\n"
             "int main(void){ double d[4]; std::sort(d, d + 4); return 0; }",
         )
-        self.assertIn("__sift__double(", out)
-        self.assertNotIn("__sift__int", out)
+        self.assertIn("void __introsort_lt__double(", out)
+        self.assertIn("int __sort3_lt__double(", out)
+        self.assertNotIn("__introsort_lt__int", out)
 
 
 class ThrownTemporaries(unittest.TestCase):
@@ -3215,8 +3936,8 @@ class OverloadedTemplates(unittest.TestCase):
             "  std::sort(a, a + 3, down);\n"
             "  return a[0]; }"
         )
-        self.assertIn("sort__int(", out)
-        self.assertIn("__sift_by__int", out)
+        self.assertIn("void sort__int(", out)
+        self.assertIn("void sort__int_py2bin_lambda_1(", out)
 
 
 class Corpus(unittest.TestCase):
@@ -3239,11 +3960,13 @@ class Corpus(unittest.TestCase):
         not anyone runs the sweep that day, and this runs on every change.
         """
 
+        # Through the entry the build itself uses, which declares the
+        # compiler's built-ins a program calls with nothing included:
+        # `__builtin_popcount(x)` printed through a stream is a call whose
+        # answer has to be known to choose the `<<`.
         for source in self._corpus():
             with self.subTest(program=source.stem):
-                translate(
-                    inline_local_includes(source, [], set(), set()), str(source)
-                )
+                translate_unity((source,), (), "darwin-arm64")
 
     def test_the_corpus_covers_the_ground_it_is_meant_to(self) -> None:
         names = {source.stem for source in self._corpus()}
@@ -4303,8 +5026,12 @@ class AnIncludeGuardHoldingCode(unittest.TestCase):
             self.assertEqual(printed, "2 8\n")
 
 
-def _built_and_run(source: str) -> "str | None":
-    """Build a C++ program for darwin-arm64, and run it where that is the host."""
+def _built_and_run(source: str, given: str = "") -> "str | None":
+    """Build a C++ program for darwin-arm64, and run it where that is the host.
+
+    `given` is what it reads on standard input - and nothing, by default,
+    rather than whatever the test run's own input is.
+    """
 
     import platform
     import subprocess
@@ -4319,7 +5046,7 @@ def _built_and_run(source: str) -> "str | None":
         if sys.platform != "darwin" or platform.machine() != "arm64":
             return None
         return subprocess.run(
-            [str(artifact)], capture_output=True, text=True, timeout=120
+            [str(artifact)], input=given, capture_output=True, text=True, timeout=120
         ).stdout
 
 
@@ -4758,7 +5485,11 @@ class CallsTypedWhereTheyStand(unittest.TestCase):
             "static Holder narrow() { Holder out; char buffer[8] = \"ab\"; out.text.assign(buffer); return out; }\n"
             "int main() { wchar_t buffer[8] = L\"w\"; Holder h = narrow(); return (int)h.text.size() + (int)buffer[0]; }\n"
         )
-        self.assertIn("string__assign__1__char_p(&out.text, buffer)", out)
+        # `out` is the room the caller gave, once the answer is built where
+        # it goes - reached through a pointer to it, then.
+        self.assertRegex(
+            out, r"string__assign__1__char_p\(&out(?:\.|->)text, buffer\)"
+        )
 
     def test_a_reference_answered_past_a_destructor(self) -> None:
         # A function answering `int &` with an object to destroy on the way
@@ -5107,3 +5838,2437 @@ class PointersToABaseInAList(unittest.TestCase):
         )
         if printed is not None:
             self.assertEqual(printed, "~Sq 5\n~Shape\n~Sq 6\n~Shape\n3\n")
+
+
+_COUNTED_V = (
+    "#include <cstdio>\n"
+    "static int live = 0;\n"
+    "struct V { int x; V() : x(0) { live++; printf(\"default\\n\"); } V(int v) : x(v) { live++; printf(\"make %d\\n\", x); }\n"
+    "    V(const V &o) : x(o.x) { live++; printf(\"copy %d\\n\", x); } V &operator=(const V &o) { x = o.x; printf(\"assign %d\\n\", x); return *this; }\n"
+    "    ~V() { live--; printf(\"drop %d\\n\", x); }\n"
+    "    V doubled() const { return V(x * 2); } V operator+(const V &o) const { return V(x + o.x); } };\n"
+)
+
+
+class DeclarationsFilledByACall(unittest.TestCase):
+    """`V t = f();` - the object is what the call builds, nothing more.
+
+    From a free function it was default-built first and built again over
+    that; from a method or an operator it was never taken apart.
+    """
+
+    def test_each_shape_builds_one_object_and_takes_it_apart(self) -> None:
+        printed = _built_and_run(
+            _COUNTED_V
+            + "V twice(const V &a) { return V(a.x * 2); }\n"
+            "int main() { V a(1), b(2);\n"
+            "    { V t = twice(a); V u = a.doubled(); V s = a + b; printf(\"in %d %d %d\\n\", t.x, u.x, s.x); }\n"
+            "    printf(\"live %d\\n\", live); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 1\nmake 2\nmake 2\nmake 2\nmake 3\nin 2 2 3\n"
+                "drop 3\ndrop 2\ndrop 2\nlive 2\ndrop 2\ndrop 1\n",
+            )
+
+
+class AnswersBuiltWhereTheyGo(unittest.TestCase):
+    """C++17 builds a returned temporary in the caller's room, and clang does
+    the same with a local every `return` names - no copy either way."""
+
+    def test_a_temporary_and_a_named_local(self) -> None:
+        printed = _built_and_run(
+            _COUNTED_V
+            + "V pick(int k) { if (k < 0) return V(0); return V(k * 3); }\n"
+            "V make(int k) { V t(k); t.x++; return t; }\n"
+            "struct Maker { int base; V made(int k) const { V r(base + k); return r; } };\n"
+            "int main() { { V p = pick(2); V q = pick(-1); V m = make(4); Maker mk{100}; V n = mk.made(1);\n"
+            "    printf(\"in %d %d %d %d\\n\", p.x, q.x, m.x, n.x); } printf(\"live %d\\n\", live); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 6\nmake 0\nmake 4\nmake 101\nin 6 0 5 101\n"
+                "drop 101\ndrop 5\ndrop 0\ndrop 6\nlive 0\n",
+            )
+
+    def test_a_parameter_is_copied_and_taken_apart(self) -> None:
+        # Never the caller's room - and taken apart when the function ends,
+        # which it never was.
+        printed = _built_and_run(
+            _COUNTED_V
+            + "V pass(V p) { p.x += 10; return p; }\n"
+            "int main() { V a(1); { V r = pass(a); printf(\"in %d %d\\n\", r.x, a.x); } printf(\"live %d\\n\", live); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 1\ncopy 1\ncopy 11\ndrop 11\nin 11 1\ndrop 11\nlive 1\ndrop 1\n",
+            )
+
+
+class TemporariesEndWithTheirStatement(unittest.TestCase):
+    """A temporary is taken apart at the end of the full expression that made
+    it. Kept to the end of its scope, two handed to a function were still
+    alive when the program printed how many were."""
+
+    def test_arguments_assignments_chains_and_containers(self) -> None:
+        printed = _built_and_run(
+            _COUNTED_V
+            + "#include <vector>\n"
+            "int take(const V &v) { return v.x; }\n"
+            "V twice(const V &a) { return V(a.x * 2); }\n"
+            "int main() { V a(3);\n"
+            "    int n = take(V(7)) + take(V(8)); printf(\"n %d live %d\\n\", n, live);\n"
+            "    V t(0); t = twice(a); printf(\"live %d\\n\", live);\n"
+            "    { V c = twice(a).doubled(); printf(\"in %d live %d\\n\", c.x, live); }\n"
+            "    { std::vector<V> v; v.reserve(2); v.push_back(twice(a)); printf(\"size %d live %d\\n\", (int)v.size(), live); }\n"
+            "    printf(\"live %d\\n\", live); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 3\nmake 7\nmake 8\ndrop 8\ndrop 7\nn 15 live 1\n"
+                "make 0\nmake 6\nassign 6\ndrop 6\nlive 2\n"
+                "make 6\nmake 12\ndrop 6\nin 12 live 3\ndrop 12\n"
+                "make 6\ncopy 6\ndrop 6\nsize 1 live 3\ndrop 6\nlive 2\ndrop 6\ndrop 3\n",
+            )
+
+
+class TheEntryPointsArguments(unittest.TestCase):
+    def test_main_is_handed_argc_and_argv(self) -> None:
+        import platform
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "program.cpp"
+            entry.write_text(
+                "#include <cstdio>\n#include <string>\n"
+                "int main(int argc, char **argv) { std::string all;\n"
+                "    for (int i = 1; i < argc; i++) { all += argv[i]; all += \"|\"; }\n"
+                "    printf(\"%d [%s]\\n\", argc, all.c_str()); return 0; }\n",
+                encoding="utf-8",
+            )
+            artifact = root / "program"
+            compile_c_native(entry, artifact, target="darwin-arm64", clean=True)
+            if sys.platform != "darwin" or platform.machine() != "arm64":
+                return
+            ran = subprocess.run(
+                [str(artifact), "a", "b c", "d"], capture_output=True, text=True
+            )
+            self.assertEqual(ran.stdout, "4 [a|b c|d|]\n")
+
+    def test_built_on_windows_from_the_command_line(self) -> None:
+        # Once refused by name. Windows hands a program one string, so the
+        # `main` it starts asks for it, splits it and calls this one.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entry = root / "program.cpp"
+            entry.write_text(
+                "int main(int argc, char **argv) { return argc; }\n", encoding="utf-8"
+            )
+            built = root / "program.exe"
+            compile_c_native(entry, built, target="windows-x86_64", clean=True)
+            self.assertIn(b"GetCommandLineA", built.read_bytes())
+
+
+class PlacementWithSeveralConstructors(unittest.TestCase):
+    def test_the_constructor_is_chosen_as_a_declaration_chooses_it(self) -> None:
+        # Named without its overload's suffix, `new (room) V(k)` called a
+        # function that does not exist wherever V had two constructors.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <new>\n#include <cstdlib>\n"
+            "struct V { int x; V(int v) : x(v) { printf(\"make %d\\n\", x); } V(const V &o) : x(o.x) {} ~V() { printf(\"drop %d\\n\", x); } };\n"
+            "struct M { int base; void fill(V *room, int k) { new (room) V(base + k); } };\n"
+            "int main() { V *a = (V *)malloc(sizeof(V)); M m{100}; m.fill(a, 1); printf(\"%d\\n\", a->x); a->~V(); free(a); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "make 101\n101\ndrop 101\n")
+
+
+class AMethodsOwnCallFillsADeclaration(unittest.TestCase):
+    def test_a_call_on_this_without_this(self) -> None:
+        # `V got = make(k);` inside a member: written with no receiver, the
+        # call was given no room to fill.
+        printed = _built_and_run(
+            _COUNTED_V
+            + "struct Maker { int base; V make(int k) const { return V(base + k); }\n"
+            "    int both(int k) const { V got = make(k); return got.x; } };\n"
+            "int main() { Maker m{100}; printf(\"%d\\n\", m.both(2)); printf(\"live %d\\n\", live); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "make 102\ndrop 102\n102\nlive 0\n")
+
+
+class PointersThatAreNotTheirObjects(unittest.TestCase):
+    """A pointer the program declared, an array, and a reference C carries as
+    a pointer are three things, and only the reference is its object."""
+
+    def test_the_guard_a_copy_assignment_opens_with(self) -> None:
+        # `this != &o` called the class's own operator!= on the object and its
+        # source, so `a = a;` copied and printed what the operator prints.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct V { int x; int copies; V() : x(0), copies(0) {}\n"
+            "  bool operator==(const V &o) const { printf(\"eq \"); return x == o.x; }\n"
+            "  bool operator!=(const V &o) const { printf(\"ne \"); return x != o.x; }\n"
+            "  V &operator=(const V &o) { if (this != &o) { x = o.x; copies = copies + 1; } return *this; }\n"
+            "  bool same(const V &o) const { return this == &o; } };\n"
+            "int main() { V a, b; a.x = 1; b.x = 1; a = b; a = a;\n"
+            "  printf(\"%d %d %d %d\\n\", a.copies, (int)a.same(a), (int)a.same(b), (int)(a == b)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "eq 1 1 0 1\n")
+
+    def test_a_pointer_compared_with_null(self) -> None:
+        # `p == nullptr` called operator== with a null pointer as the object
+        # to compare with, and the program crashed reading through it.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct V { int x; bool operator==(const V &o) const { printf(\"eq \"); return x == o.x; } };\n"
+            "int main() { V a; a.x = 3; V *p = &a; V *q = nullptr;\n"
+            "  printf(\"%d %d %d\\n\", (int)(p == nullptr), (int)(q == nullptr), (int)(p == &a)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "0 1 1\n")
+
+    def test_equality_that_asks_whether_it_is_itself(self) -> None:
+        # `this == &o` inside operator== called operator== again, until the
+        # stack ran out.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct Id { int v; bool operator==(const Id &o) const { return this == &o || v == o.v; } };\n"
+            "int main() { Id a; a.v = 1; Id c; c.v = 1; Id b; b.v = 2;\n"
+            "  printf(\"%d %d %d\\n\", (int)(a == a), (int)(a == c), (int)(a == b)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "1 1 0\n")
+
+    def test_a_string_pointer_moved_and_indexed(self) -> None:
+        # `p + 2` on a `string *` was the string's own `+`, appending the
+        # character 2; `p[2][1]` was left as a subscript of a struct.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "int main() { std::string s[3] = {\"one\", \"three\", \"fifteen\"}; std::string *p = s;\n"
+            "  printf(\"%s %s %c %ld\\n\", p[1].c_str(), (p + 2)->c_str(), p[2][1], (long)((p + 2) - p)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "three fifteen i 2\n")
+
+    def test_an_array_of_strings_added_and_compared(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "int main() { std::string s[3] = {\"zz\", \"aa\", \"mmm\"}; std::string joined = s[0] + s[1];\n"
+            "  printf(\"%lu %s %d %c\\n\", s[2].size(), joined.c_str(), (int)(s[0] < s[1]), s[2][0]); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "3 zzaa 0 m\n")
+
+    def test_an_array_of_a_class_with_a_subscript(self) -> None:
+        # The declaration `V arr[3];` itself was written as a call of the
+        # class's operator[].
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct V { int x; V operator+(const V &o) const { V r; r.x = x + o.x; return r; }\n"
+            "  int operator[](int k) const { return x * 10 + k; } };\n"
+            "int main() { V arr[3]; arr[0].x = 5; arr[1].x = 7; arr[2].x = 9; V *p = arr; V *q = p + 2;\n"
+            "  V sum = p[0] + p[1]; printf(\"%d %d %ld\\n\", sum.x, p[1][3], (long)(q - p)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "12 73 2\n")
+
+    def test_the_address_of_an_element_handed_to_a_template(self) -> None:
+        # `&s[0]` read as the address of a character, so the template was
+        # copied out for `char` and handed string pointers.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "template <typename T> int before(T *a, T *b) { return a < b; }\n"
+            "int main() { std::string s[3] = {\"zz\", \"aa\", \"mm\"};\n"
+            "  printf(\"%d %d\\n\", before(&s[0], &s[2]), before(&s[2], &s[0])); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "1 0\n")
+
+    def test_a_method_called_through_a_dereference(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "struct Box { int v; int get() const { return v; } };\n"
+            "int main() { Box b; b.v = 4; Box *pb = &b; std::string s = \"hey\"; std::string *ps = &s;\n"
+            "  printf(\"%d %lu %s\\n\", (*pb).get(), (*ps).size(), (ps + 0)->c_str()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "4 3 hey\n")
+
+    def test_an_array_of_containers(self) -> None:
+        # `rows[1].size()` on an array of vectors is the vector's size, not
+        # the size of a string reached through the vector's operator[].
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n#include <vector>\n"
+            "int main() { std::vector<std::string> rows[2]; rows[1].push_back(\"ab\"); rows[1].push_back(\"cde\");\n"
+            "  std::vector<int> v; v.push_back(4); v.push_back(5); std::vector<int> *pv = &v;\n"
+            "  printf(\"%lu %lu %c %d %d\\n\", rows[1].size(), rows[1][1].size(), rows[1][0][1], (*pv)[1], pv[0][0]); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "2 3 b 5 4\n")
+
+    def test_an_array_parameter_is_a_pointer(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "static unsigned long widest(const std::string arr[], int n) { unsigned long best = 0;\n"
+            "  for (int i = 0; i < n; ++i) { if (arr[i].size() > best) { best = arr[i].size(); } } return best; }\n"
+            "int main() { std::string s[3] = {\"a\", \"bbb\", \"cc\"}; printf(\"%lu\\n\", widest(s, 3)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "3\n")
+
+    def test_a_free_function_answering_an_element_by_reference(self) -> None:
+        # `return shelf[i];` handed back the element where its head says the
+        # address of one.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n#include <vector>\n"
+            "static std::vector<std::string> shelf;\n"
+            "static std::string &at(int i) { return shelf[i]; }\n"
+            "int main() { shelf.push_back(\"x\"); shelf.push_back(\"yy\"); at(1) += \"!\";\n"
+            "  printf(\"%lu %c %s\\n\", at(1).size(), at(1)[0], shelf[1].c_str()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "3 y yy!\n")
+
+    def test_a_grid_of_objects(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "struct C { int v; C operator+(const C &o) const { C r; r.v = v + o.v; return r; }\n"
+            "  void set(int x) { v = x; } };\n"
+            "int main() { C grid[2][3]; for (int i = 0; i < 2; ++i) { for (int j = 0; j < 3; ++j) { grid[i][j].set(i * 10 + j); } }\n"
+            "  C sum = grid[1][2] + grid[0][1]; std::string names[2][2] = {{\"a\", \"b\"}, {\"c\"}};\n"
+            "  printf(\"%d [%s][%s]\\n\", sum.v, names[1][0].c_str(), names[1][1].c_str()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "13 [c][]\n")
+
+    def test_a_brace_list_half_nested_is_refused(self) -> None:
+        with self.assertRaises(CppTranslationError) as caught:
+            _built_and_run(
+                "#include <string>\n"
+                "int main() { std::string names[2][2] = {{\"a\", \"b\"}, \"c\", \"d\"}; return 0; }\n"
+            )
+        self.assertIn("brace list of `names`", str(caught.exception))
+
+
+class TheContainerAdapters(unittest.TestCase):
+    """`<stack>` and `<queue>`, the `<deque>` under them, and what they need."""
+
+    _COUNTED = (
+        "#include <cstdio>\n"
+        "struct T { int v; T(int x) : v(x) { printf(\"make %d\\n\", v); }\n"
+        "  T(const T &o) : v(o.v) { printf(\"copy %d\\n\", v); }\n"
+        "  T &operator=(const T &o) { printf(\"assign %d<-%d\\n\", v, o.v); v = o.v; return *this; }\n"
+        "  ~T() { printf(\"drop %d\\n\", v); }\n"
+        "  bool operator<(const T &o) const { return v < o.v; } };\n"
+    )
+
+    def test_a_deque_keeps_an_element_where_it_was_built(self) -> None:
+        # The deque assigned each element into storage nothing had built, and
+        # moved them all when it grew; a reference to the front went stale.
+        printed = _built_and_run(
+            self._COUNTED + "#include <deque>\n"
+            "int main() { { std::deque<T> d; d.push_back(T(1)); d.push_front(T(2)); T &first = d.front();\n"
+            "  for (int i = 3; i < 300; ++i) { d.push_back(T(i)); }\n"
+            "  while (d.size() > 2) { d.pop_back(); } printf(\"still %d\\n\", first.v); } return 0; }\n"
+        )
+        if printed is not None:
+            lines = printed.splitlines()
+            self.assertEqual(lines[:6], ["make 1", "copy 1", "drop 1", "make 2", "copy 2", "drop 2"])
+            self.assertEqual(lines[-3:], ["still 2", "drop 2", "drop 1"])
+            self.assertEqual(sum(1 for one in lines if one.startswith("copy")), 299)
+            self.assertNotIn("assign", printed)
+
+    def test_a_stack_and_a_queue(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <stack>\n#include <queue>\n#include <string>\n#include <vector>\n"
+            "int main() { std::stack<int> s; for (int i = 0; i < 5; ++i) { s.push(i * i); } s.pop();\n"
+            "  std::stack<std::string, std::vector<std::string> > w; w.push(\"a\"); w.push(\"bb\"); w.top() += \"!\";\n"
+            "  std::queue<std::string> q; q.push(\"x\"); q.push(\"y\"); q.pop();\n"
+            "  printf(\"%d %lu %s %s %lu\\n\", s.top(), s.size(), w.top().c_str(), q.front().c_str(), q.size()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "9 4 bb! y 1\n")
+
+    def test_a_priority_queue_in_three_orders(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <queue>\n#include <vector>\n#include <functional>\n"
+            "struct Job { int pri; int id; };\n"
+            "struct ByPri { bool operator()(const Job &a, const Job &b) const { return a.pri < b.pri; } };\n"
+            "int main() { int xs[] = {5, 1, 8, 3, 9, 2, 8};\n"
+            "  std::priority_queue<int> big; std::priority_queue<int, std::vector<int>, std::greater<int> > small;\n"
+            "  for (int x : xs) { big.push(x); small.push(x); }\n"
+            "  while (!big.empty()) { printf(\"%d\", big.top()); big.pop(); } printf(\" \");\n"
+            "  while (!small.empty()) { printf(\"%d\", small.top()); small.pop(); } printf(\" \");\n"
+            "  std::priority_queue<Job, std::vector<Job>, ByPri> jobs;\n"
+            "  for (int i = 0; i < 8; ++i) { Job j; j.pri = (i * 7) % 4; j.id = i; jobs.push(j); }\n"
+            "  while (!jobs.empty()) { printf(\"%d\", jobs.top().id); jobs.pop(); } printf(\"\\n\"); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "9885321 1235889 15263740\n")
+
+    def test_what_a_priority_queue_copies_and_takes_apart(self) -> None:
+        printed = _built_and_run(
+            self._COUNTED + "#include <queue>\n"
+            "int main() { { std::priority_queue<T> p; p.push(T(5)); p.push(T(9)); p.pop(); printf(\"top %d\\n\", p.top().v); } return 0; }\n"
+        )
+        if printed is not None:
+            # libc++'s order: the vector grows (the new element copied in
+            # first, the old one moved after it), then `push_heap` holds the
+            # one it moves in a temporary - and `pop_heap` does the same.
+            self.assertEqual(
+                printed,
+                "make 5\ncopy 5\ndrop 5\nmake 9\ncopy 9\ncopy 5\ndrop 5\n"
+                "copy 9\nassign 9<-5\nassign 5<-9\ndrop 9\ndrop 9\n"
+                "copy 9\nassign 9<-5\nassign 5<-9\ndrop 9\ndrop 9\n"
+                "top 5\ndrop 5\n",
+            )
+
+    def test_a_template_argument_left_to_its_default(self) -> None:
+        # The head `template <typename T, typename H = Box<T> >` was not read
+        # as a template at all, and the class came out with `T` in it.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "template <typename T> struct Box { T v; Box() : v(0) {} void put(const T &x) { v = x; } T get() const { return v; } };\n"
+            "template <typename T> struct Twice { T v; Twice() : v(0) {} void put(const T &x) { v = x * 2; } T get() const { return v; } };\n"
+            "template <typename T, typename H = Box<T> > class W { public: H held; void put(const T &x) { held.put(x); } T get() const { return held.get(); } };\n"
+            "template <typename T, int N = 4> struct Buf { T items[N]; int room() const { return N; } };\n"
+            "int main() { W<int> a; W<int, Twice<int> > b; Buf<char> c; Buf<char, 9> d; a.put(3); b.put(3);\n"
+            "  printf(\"%d %d %d %d\\n\", a.get(), b.get(), c.room(), d.room()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "3 6 4 9\n")
+
+    def test_a_default_on_a_function_template_is_refused(self) -> None:
+        with self.assertRaises(CppTranslationError) as caught:
+            _built_and_run(
+                "template <typename T, typename U = int> U conv(T x) { return (U)x; }\n"
+                "int main() { return conv(2.5); }\n"
+            )
+        self.assertIn("default template argument on a function template", str(caught.exception))
+
+    def test_a_temporary_a_loop_condition_asks_for(self) -> None:
+        # Made once in front of the loop, the value the condition was handed
+        # never changed, and the loop never ended.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct Below { int limit; bool ok(const int &x) const { return x < limit; } };\n"
+            "static bool small(const int &x) { return x < 20; }\n"
+            "int main() { Below b; b.limit = 10; int i = 0; while (b.ok(i * 2)) { ++i; if (i > 99) { return 1; } }\n"
+            "  int j = 0; do { ++j; } while (b.ok(j + 3)); int k; for (k = 0; small(k * 3); ++k) { }\n"
+            "  printf(\"%d %d %d\\n\", i, j, k); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "5 7 7\n")
+
+
+class LoopsWhoseHeadsMakeObjects(unittest.TestCase):
+    """An object a loop's condition makes is made on every pass, and taken
+    apart before the body - the end of the full expression."""
+
+    def test_a_while_asks_its_question_every_time(self) -> None:
+        # Made once, in front of the loop, `next(s, i)` was the first
+        # character on every pass and the loop never ended.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "static int calls = 0;\n"
+            "static std::string next(const std::string &s, int i) { ++calls; return s.substr(i, 1); }\n"
+            "int main() { std::string s = \"abcdxyz\"; int i = 0;\n"
+            "  while (next(s, i) != \"x\") { ++i; if (i > 50) { return 1; } }\n"
+            "  int j; for (j = 0; s.substr(j, 1) != \"y\"; ++j) { }\n"
+            "  int k = 0; do { ++k; } while (s.substr(k, 2) != \"dx\" && k < 50);\n"
+            "  printf(\"%d %d %d %d\\n\", i, j, k, calls); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "4 5 3 5\n")
+
+    def test_what_the_condition_makes_goes_before_the_body(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct T { int v; T(int x) : v(x) { printf(\"make %d\\n\", v); }\n"
+            "  T(const T &o) : v(o.v) { printf(\"copy %d\\n\", v); } ~T() { printf(\"drop %d\\n\", v); }\n"
+            "  bool small() const { return v < 2; } };\n"
+            "static T at(int i) { return T(i); }\n"
+            "int main() { int i = 0; while (at(i).small()) { printf(\"body %d\\n\", i); ++i; }\n"
+            "  for (int k = 0; at(k).v < 3; ++k) { if (k == 1) { continue; } printf(\"k %d\\n\", k); } return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 0\ndrop 0\nbody 0\nmake 1\ndrop 1\nbody 1\nmake 2\ndrop 2\n"
+                "make 0\ndrop 0\nk 0\nmake 1\ndrop 1\nmake 2\ndrop 2\nk 2\nmake 3\ndrop 3\n",
+            )
+
+
+class ListsAndIterators(unittest.TestCase):
+    """`<list>` as libc++ has it, and ranges walked by their iterators."""
+
+    def test_a_list_of_a_class(self) -> None:
+        # The node held the element by value and was laid out above the
+        # element's own class, which C does not take.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <list>\n"
+            "struct T { int v; T(int x) : v(x) { printf(\"make %d\\n\", v); }\n"
+            "  T(const T &o) : v(o.v) { printf(\"copy %d\\n\", v); } ~T() { printf(\"drop %d\\n\", v); } };\n"
+            "int main() { { std::list<T> l; l.push_back(T(1)); l.push_front(T(2)); l.pop_back(); printf(\"size %lu\\n\", l.size()); } return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "make 1\ncopy 1\ndrop 1\nmake 2\ncopy 2\ndrop 2\ndrop 1\nsize 1\ndrop 2\n",
+            )
+
+    def test_a_list_sorted_and_edited_through_its_iterators(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <list>\n#include <string>\n"
+            "static int compared = 0;\n"
+            "struct ByLen { bool operator()(const std::string &a, const std::string &b) const { ++compared; return a.size() < b.size(); } };\n"
+            "int main() { std::list<int> l; for (int i = 0; i < 8; ++i) { l.push_back((i * 7) % 5); }\n"
+            "  l.sort(); l.unique(); l.reverse();\n"
+            "  std::list<int>::iterator it = l.begin(); ++it; it = l.insert(it, 42);\n"
+            "  for (std::list<int>::iterator j = l.begin(); j != l.end(); ) { if (*j == 0) { j = l.erase(j); } else { ++j; } }\n"
+            "  for (int x : l) { printf(\"%d \", x); }\n"
+            "  std::list<std::string> w; const char *names[] = {\"pear\", \"fig\", \"banana\", \"kiwi\", \"apple\"};\n"
+            "  for (const char *n : names) { w.push_back(n); } w.sort(ByLen());\n"
+            "  for (auto &s : w) { printf(\"%s \", s.c_str()); } printf(\"%d\\n\", compared); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "4 42 3 2 1 fig pear kiwi apple banana 6\n")
+
+    def test_a_map_walked_by_range(self) -> None:
+        # Walked by index, `m[0]` asked the map for the key 0.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <map>\n#include <set>\n#include <string>\n"
+            "int main() { std::map<int, int> m; m[30] = 3; m[10] = 1; m[20] = 2; int sum = 0;\n"
+            "  for (auto &kv : m) { sum += kv.first * kv.second; }\n"
+            "  std::map<std::string, int> w; w[\"b\"] = 2; w[\"a\"] = 1;\n"
+            "  for (const auto &kv : w) { printf(\"%s=%d \", kv.first.c_str(), kv.second); }\n"
+            "  std::set<int> s; s.insert(5); s.insert(2); for (int x : s) { printf(\"%d \", x); }\n"
+            "  printf(\"%d\\n\", sum); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "a=1 b=2 2 5 140\n")
+
+    def test_a_comparison_built_where_it_is_handed_over(self) -> None:
+        # `Desc()` has no constructor, and was left as a call of a function
+        # nothing declares.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <algorithm>\n#include <vector>\n"
+            "struct Desc { bool operator()(int a, int b) const { return a > b; } };\n"
+            "int main() { std::vector<int> v; v.push_back(3); v.push_back(9); v.push_back(1);\n"
+            "  std::sort(v.begin(), v.end(), Desc());\n"
+            "  printf(\"%d %d %d %d\\n\", v[0], v[1], v[2], (int)Desc()(2, 1)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "9 3 1 1\n")
+
+    def test_what_an_iterator_reaches_is_compared_not_the_iterator(self) -> None:
+        # `*j == 7` was written as `*(j == 7)`: the iterator's own `==`,
+        # handed a 7 where another iterator goes.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct It { int *at; int &operator*() { return *at; }\n"
+            "  bool operator==(const It &o) const { return at == o.at; } };\n"
+            "int main() { int v = 7; It j; j.at = &v; It k = j;\n"
+            "  printf(\"%d %d\\n\", (int)(*j == 7), (int)(j == k)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "1 1\n")
+
+    def test_a_range_over_a_class_with_only_iterators(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct It { int *at; int &operator*() { return *at; } It &operator++() { ++at; return *this; }\n"
+            "  bool operator!=(const It &o) const { return at != o.at; } };\n"
+            "struct Three { int v[3]; It begin() { It i; i.at = v; return i; } It end() { It i; i.at = v + 3; return i; } };\n"
+            "int main() { Three t; t.v[0] = 1; t.v[1] = 2; t.v[2] = 4; int sum = 0; for (int x : t) { sum += x; }\n"
+            "  printf(\"%d\\n\", sum); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "7\n")
+
+
+class TheLibraryFilledIn(unittest.TestCase):
+    """<cmath>, <limits>, <optional>, <memory>, aggregates and bindings."""
+
+    def test_the_rest_of_cmath_from_the_platform(self) -> None:
+        # `log10` and the rest were declared nowhere; INFINITY and isnan
+        # were not defined at all.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <cmath>\n"
+            "int main() { printf(\"%.17g %.17g %.17g %.17g\\n\", std::log10(0.7), std::cbrt(2.9), std::asin(0.3), std::erf(0.5));\n"
+            "  printf(\"%d %d %d %.3f\\n\", (int)std::isnan(NAN), (int)std::isinf(-INFINITY), (int)std::signbit(-0.0), M_PI); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed,
+                "-0.15490195998574319 1.4260431471424087 0.30469265401539747 0.52049987781304652\n"
+                "1 1 1 3.142\n",
+            )
+
+    def test_numeric_limits(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <limits>\n"
+            "int main() { printf(\"%d %u %lld %d %d %g %d\\n\", std::numeric_limits<int>::min(), std::numeric_limits<unsigned>::max(),\n"
+            "  std::numeric_limits<long long>::max(), std::numeric_limits<unsigned>::digits, std::numeric_limits<double>::digits,\n"
+            "  std::numeric_limits<float>::epsilon(), (int)(std::numeric_limits<double>::infinity() > 1e308)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(
+                printed, "-2147483648 4294967295 9223372036854775807 32 53 1.19209e-07 1\n"
+            )
+
+    def test_a_number_given_nothing_is_zero(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\ntemplate <typename T> T zero() { return T(); }\n"
+            "int main() { int a = int(); double d = double(); printf(\"%d %g %d %g\\n\", a, d, zero<int>(), zero<double>()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "0 0 0 0\n")
+
+    def test_an_optional_answered_empty(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <optional>\n#include <string>\n"
+            "static std::optional<int> half(int x) { if (x % 2) { return std::nullopt; } return x / 2; }\n"
+            "int main() { std::optional<int> a = half(8), b = half(3); std::optional<std::string> s; s = std::string(\"hi\");\n"
+            "  printf(\"%d %d %d %s\\n\", *a, (int)b.has_value(), b.value_or(-1), s->c_str()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "4 0 -1 hi\n")
+
+    def test_shared_ownership_ends_with_the_last_owner(self) -> None:
+        # Never counted, the object was never destroyed.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <memory>\n"
+            "struct N { int id; N(int i) : id(i) {} ~N() { printf(\"drop %d\\n\", id); } };\n"
+            "int main() { { std::shared_ptr<N> a = std::make_shared<N>(1); { std::shared_ptr<N> b = a; printf(\"%ld\\n\", a.use_count()); }\n"
+            "  printf(\"%ld\\n\", a.use_count()); a.reset(new N(2)); printf(\"reset\\n\"); } return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "2\n1\ndrop 1\nreset\ndrop 2\n")
+
+    def test_a_holder_of_a_base_built_from_a_derived_one(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <memory>\n"
+            "struct B { virtual ~B() { printf(\"~B\\n\"); } virtual int id() const { return 1; } };\n"
+            "struct D : B { ~D() { printf(\"~D\\n\"); } int id() const { return 2; } };\n"
+            "int main() { std::unique_ptr<B> p(new D()); std::unique_ptr<B> q = std::make_unique<D>();\n"
+            "  printf(\"%d %d\\n\", p->id(), q->id()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "2 2\n~D\n~B\n~D\n~B\n")
+
+    def test_aggregates_of_strings_in_lists(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n#include <vector>\n"
+            "struct P { std::string name; int age; };\nstruct Team { std::string title; std::vector<P> people; };\n"
+            "int main() { Team t{\"blue\", {}}; t.people.push_back({\"Cy\", 7}); std::vector<P> more = {{\"Di\", 1}, {\"Ed\", 2}};\n"
+            "  t.people[0].name = \"Cyd\";\n"
+            "  printf(\"%s %s %d %s %lu\\n\", t.title.c_str(), t.people[0].name.c_str(), t.people[0].age, more[1].name.c_str(), more.size()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "blue Cyd 7 Ed 2\n")
+
+    def test_bindings_name_members_of_one_object(self) -> None:
+        # Bound as copies, `auto &[x, y] = p; x = 7;` changed nothing.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <map>\n#include <string>\n"
+            "struct P { int a; double b; };\n"
+            "int main() { P p; p.a = 1; p.b = 2.5; auto &[x, y] = p; x = 7; auto [c, d] = p; c = 100;\n"
+            "  std::map<std::string, int> m; m[\"one\"] = 1; for (auto &[k, v] : m) { v *= 10; }\n"
+            "  printf(\"%d %.1f %d %d\\n\", p.a, p.b, c, m[\"one\"]); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "7 2.5 100 10\n")
+
+    def test_a_stream_answered_from_a_chain(self) -> None:
+        printed = _built_and_run(
+            "#include <ostream>\n#include <iostream>\nstruct P { int x; };\n"
+            "std::ostream &operator<<(std::ostream &o, const P &p) { return o << \"P(\" << p.x << \")\"; }\n"
+            "int main() { P p; p.x = 3; std::cout << p << std::endl; return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "P(3)\n")
+
+
+class IteratorsTraitsAndThrownAwayAnswers(unittest.TestCase):
+    """Output iterators that are classes, traits of traits, and answers no one
+    keeps."""
+
+    def test_copy_and_transform_into_an_inserter(self) -> None:
+        # The algorithms took their output as `U *`, and the inserter's `=`
+        # took an `int`, whatever the container held.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <algorithm>\n#include <iterator>\n#include <string>\n#include <vector>\n#include <cctype>\n"
+            "int main() { std::vector<std::string> names = {\"a\", \"b\"}, more; std::copy(names.begin(), names.end(), std::back_inserter(more));\n"
+            "  std::string s = \"Hello\", up; std::transform(s.begin(), s.end(), std::back_inserter(up), toupper);\n"
+            "  printf(\"%lu %s %s\\n\", more.size(), more[1].c_str(), up.c_str()); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "2 b HELLO\n")
+
+    def test_an_answer_no_one_keeps(self) -> None:
+        # Called as a statement, the function was handed no room for what it
+        # answers.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <string>\n"
+            "struct N { int v; N(int x) : v(x) {} N(const N &o) : v(o.v) {} ~N() { printf(\"drop %d\\n\", v); } };\n"
+            "static std::string make() { printf(\"made\\n\"); return \"x\"; }\nstatic N build(int k) { return N(k); }\n"
+            "int main() { make(); build(3); printf(\"end\\n\"); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "made\ndrop 3\nend\n")
+
+    def test_a_trait_asked_of_what_another_answers(self) -> None:
+        # `remove_reference<long &>::type` was compared with `long` as text,
+        # and `is_same` answered false.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <type_traits>\n"
+            "int main() { printf(\"%d %d %d %d\\n\", (int)std::is_same<std::remove_reference<long &>::type, long>::value,\n"
+            "  (int)std::is_same<std::remove_const<const int>::type, int>::value, (int)std::is_arithmetic<double>::value,\n"
+            "  (int)std::is_same<std::decay<const long &>::type, int>::value); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "1 1 1 0\n")
+
+
+class InitializerLists(unittest.TestCase):
+    """A brace list handed where an `initializer_list<T>` goes."""
+
+    def test_a_list_to_a_constructor_a_method_and_a_function(self) -> None:
+        # `<initializer_list>` was a header py2bin did not have, and a brace
+        # list on a class with a constructor was that many arguments.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <initializer_list>\n#include <string>\n#include <vector>\n"
+            "struct Names { std::vector<std::string> all;\n"
+            "  Names(std::initializer_list<std::string> given) { for (const std::string &s : given) { all.push_back(s); } }\n"
+            "  void add(std::initializer_list<int> lengths) { for (int n : lengths) { all.push_back(std::string(n, '*')); } } };\n"
+            "static double mean(std::initializer_list<double> xs) { double t = 0; for (double x : xs) { t += x; } return xs.size() ? t / xs.size() : 0; }\n"
+            "int main() { Names n = {\"ann\", \"bo\"}; n.add({3, 1}); Names m{\"x\"};\n"
+            "  printf(\"%lu %s %s %lu %.2f %.2f\\n\", n.all.size(), n.all[1].c_str(), n.all[2].c_str(), m.all.size(), mean({1.0, 2.0, 4.5}), mean({})); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "4 bo *** 1 2.50 0.00\n")
+
+    def test_the_largest_of_a_list(self) -> None:
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <algorithm>\n#include <string>\n"
+            "int main() { int a = 4, b = 9, c = 2; std::string x = \"pear\", y = \"fig\";\n"
+            "  printf(\"%d %d %s %d\\n\", std::max({a, b, c}), std::min({a, b, c, 7}), std::min({x, y}).c_str(), std::max(a, b)); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "9 2 fig 9\n")
+
+    def test_a_call_given_its_room_is_not_a_thrown_away_answer(self) -> None:
+        # Read as an answer no one keeps, `V r = pass(a);` - already written
+        # as `pass(&r, &a)` - was handed a second room.
+        printed = _built_and_run(
+            "#include <cstdio>\n"
+            "struct V { int x; V(int v) : x(v) {} V(const V &o) : x(o.x) {} ~V() {} };\n"
+            "static V pass(V p) { p.x += 10; return p; }\n"
+            "int main() { V a(1); V r = pass(a); printf(\"%d %d\\n\", r.x, a.x); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "11 1\n")
+
+    def test_a_template_head_declares_no_object(self) -> None:
+        # Read as a declaration, `template <typename T> struct X<T *>` put
+        # out an object called `struct`, which <type_traits> did as well.
+        printed = _built_and_run(
+            "#include <cstdio>\n#include <type_traits>\n"
+            "template <typename T> struct IsPointer { static const int value = 0; };\n"
+            "template <typename T> struct IsPointer<T *> { static const int value = 1; };\n"
+            "int main() { printf(\"%d %d\\n\", IsPointer<int>::value, IsPointer<int *>::value); return 0; }\n"
+        )
+        if printed is not None:
+            self.assertEqual(printed, "0 1\n")
+
+
+class HeaderNamesAndTheCHeadersMacros(unittest.TestCase):
+    """py2bin's C++ headers are compiled after its C headers' macros."""
+
+    def test_no_name_of_its_own_is_a_macro_of_the_c_headers(self) -> None:
+        # Asked of the C headers themselves rather than written out: every
+        # object-like `__` macro they define, which is what a parameter or a
+        # local named the same silently becomes. `__out` is SAL's, defined
+        # as nothing by <sal.h>, and the stream core took `char *__out` - so
+        # on Windows the parameter had no name, and a program including
+        # <iostream> was refused with "expected an expression, found ','".
+        from py2bin import c_preprocessor
+        from py2bin.cpp_frontend import _BUILTIN_CPP_HEADERS
+
+        macros: "set[str]" = set()
+        for value in vars(c_preprocessor).values():
+            if isinstance(value, str) and "#define" in value:
+                macros.update(
+                    found.group(1)
+                    for found in re.finditer(
+                        r"^[ \t]*#[ \t]*define[ \t]+(__\w+)\b(?!\()", value, re.M
+                    )
+                )
+        self.assertIn("__out", macros)
+        for name, text in _BUILTIN_CPP_HEADERS.items():
+            if callable(text):
+                text = text("windows-x86_64")
+            code = re.sub(r"(?m)^[ \t]*#.*$", "", text)
+            code = re.sub(r"/\*.*?\*/", " ", code, flags=re.S)
+            with self.subTest(header=name):
+                self.assertEqual(set(re.findall(r"\b__\w+\b", code)) & macros, set())
+
+
+class TheTreeContainers(unittest.TestCase):
+    """set, map and their multis as libc++ builds them, and walks back from the end."""
+
+    def test_copies_of_maps_and_sets_are_their_own(self) -> None:
+        'A copied map or set is its own: changing the copy leaves the original'
+        printed = _built_and_run(
+            '// A copied map or set is its own: changing the copy leaves the original\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <set>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::map<int, int> a; a[1] = 1;\n'
+            '    std::map<int, int> b = a;\n'
+            '    b[1] = 5; b[2] = 2;\n'
+            '    std::set<std::string> s; s.insert("x");\n'
+            '    std::set<std::string> t = s;\n'
+            '    t.insert("y");\n'
+            '    printf("%d %zu %d %zu | %zu %zu\\n", a[1], a.size(), b[1], b.size(), s.size(), t.size());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 1 5 2 | 1 2\n')
+
+    def test_a_map_passed_by_value_is_a_copy(self) -> None:
+        "A map passed by value is a copy the function cannot change the caller's through"
+        printed = _built_and_run(
+            "// A map passed by value is a copy the function cannot change the caller's through\n"
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            'void bump(std::map<int, int> m) { m[1] = 99; }\n'
+            'int main() { std::map<int, int> a; a[1] = 1; bump(a); printf("%d\\n", a[1]); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1\n')
+
+    def test_sets_maps_and_multis_through_their_interface(self) -> None:
+        'set, multiset, map and multimap: insert, find, bounds, erase, reverse walks and at'
+        printed = _built_and_run(
+            '// set, multiset, map and multimap: insert, find, bounds, erase, reverse walks and at\n'
+            '#include <cstdio>\n'
+            '#include <functional>\n'
+            '#include <map>\n'
+            '#include <set>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'int main() {\n'
+            '    std::set<int> s;\n'
+            '    for (int x : {5, 1, 9, 3, 7, 3, 1}) s.insert(x);\n'
+            '    auto [it, fresh] = s.insert(4);\n'
+            '    auto again = s.insert(4);\n'
+            '    printf("%zu %d %d %d |", s.size(), *it, (int)fresh, (int)again.second);\n'
+            '    for (int x : s) printf(" %d", x);\n'
+            '    printf(" | %d %d %d %d", *s.begin(), *s.rbegin(), *s.lower_bound(6), *s.upper_bound(7));\n'
+            '    printf(" | %zu %zu %d\\n", s.count(3), s.count(2), (int)(s.find(8) == s.end()));\n'
+            '    s.erase(3); s.erase(s.find(9));\n'
+            '    for (auto i = s.begin(); i != s.end(); ) { if (*i % 2 == 0) i = s.erase(i); else ++i; }\n'
+            '    for (int x : s) printf("%d ", x);\n'
+            '    std::set<int, std::greater<int>> down = {4, 8, 2};\n'
+            '    for (int x : down) printf("[%d]", x);\n'
+            '    std::multiset<std::string> words = {"b", "a", "b", "c", "b"};\n'
+            '    printf(" %zu %zu", words.size(), words.count("b"));\n'
+            '    words.erase(words.find("b"));\n'
+            '    printf(" %zu", words.count("b"));\n'
+            '    words.erase("b");\n'
+            '    printf(" %zu %s\\n", words.size(), words.begin()->c_str());\n'
+            '    std::map<std::string, std::vector<int>> groups;\n'
+            '    groups["odd"].push_back(1); groups["even"].push_back(2); groups["odd"].push_back(3);\n'
+            '    for (auto &[name, list] : groups) printf("%s=%zu ", name.c_str(), list.size());\n'
+            '    std::map<int, int> m = {{3, 30}, {1, 10}, {2, 20}};\n'
+            '    m.erase(2);\n'
+            '    m.insert({5, 50}); m.emplace(4, 40); m.try_emplace(4, 99); m.insert_or_assign(1, 11);\n'
+            '    for (auto p = m.rbegin(); p != m.rend(); ++p) printf("(%d,%d)", p->first, p->second);\n'
+            '    printf(" %d %zu\\n", m.lower_bound(2)->first, m.count(4));\n'
+            '    std::multimap<int, char> mm;\n'
+            "    mm.insert({2, 'b'}); mm.insert({1, 'a'}); mm.insert({2, 'c'}); mm.emplace(2, 'd');\n"
+            '    auto range = mm.equal_range(2);\n'
+            '    for (auto q = range.first; q != range.second; ++q) printf("%c", q->second);\n'
+            '    std::map<int, int> copy = m;\n'
+            '    copy[1] = 0;\n'
+            '    printf(" %d %d %zu\\n", m[1], copy[1], mm.size());\n'
+            '    try { m.at(42); } catch (const std::out_of_range &e) { printf("%s\\n", e.what()); }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 4 1 0 | 1 3 4 5 7 9 | 1 9 7 9 | 1 0 1\n1 5 7 [8][4][2] 5 3 2 2 a\neven=1 odd=2 (5,50)(4,40)(3,30)(1,11) 3 1\nbcd 11 0 4\nmap::at:  key not found\n')
+
+    def test_map_elements_built_and_destroyed_where_they_live(self) -> None:
+        'A map of objects: each built in place by operator[], destroyed on erase and at the end'
+        printed = _built_and_run(
+            '// A map of objects: each built in place by operator[], destroyed on erase and at the end\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'struct Noisy {\n'
+            '    int v;\n'
+            '    Noisy() : v(0) { printf("make\\n"); }\n'
+            '    Noisy(const Noisy &o) : v(o.v) { printf("copy %d\\n", v); }\n'
+            '    Noisy &operator=(const Noisy &o) { v = o.v; printf("assign %d\\n", v); return *this; }\n'
+            '    ~Noisy() { printf("gone %d\\n", v); }\n'
+            '};\n'
+            'int main() {\n'
+            '    {\n'
+            '        std::map<int, Noisy> m;\n'
+            '        m[2].v = 20;\n'
+            '        m[1].v = 10;\n'
+            '        m.erase(2);\n'
+            '        printf("size %zu\\n", m.size());\n'
+            '    }\n'
+            '    printf("done\\n");\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'make\nmake\ngone 20\nsize 1\ngone 10\ndone\n')
+
+    def test_multiset_counts_and_erases_one(self) -> None:
+        'A multiset: counted, one of several equal elements erased, walked, lower_bound'
+        printed = _built_and_run(
+            '// A multiset: counted, one of several equal elements erased, walked, lower_bound\n'
+            '#include <iostream>\n'
+            '#include <set>\n'
+            'int main() {\n'
+            '    std::multiset<int> m = {5, 1, 5, 3, 5};\n'
+            '    std::cout << m.size() << " " << m.count(5) << " ";\n'
+            '    m.erase(m.find(5));\n'
+            '    std::cout << m.count(5) << " ";\n'
+            '    for (int x : m) std::cout << x;\n'
+            '    std::cout << " " << *m.lower_bound(4) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5 3 2 1355 5\n')
+
+    def test_a_map_walked_backwards_reading_keys(self) -> None:
+        "A map walked backwards, reading only each element's key"
+        printed = _built_and_run(
+            "// A map walked backwards, reading only each element's key\n"
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <utility>\n'
+            'int main() {\n'
+            '    std::map<int, std::pair<int, int>> m;\n'
+            '    m[10] = {1, 2};\n'
+            '    m[20] = {3, 4};\n'
+            '    for (auto p = m.rbegin(); p != m.rend(); ++p) printf("%d ", p->first);\n'
+            '    printf("| %zu\\n", m.size());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '20 10 | 2\n')
+
+    def test_a_list_walked_backwards_and_changed(self) -> None:
+        'A list walked backwards, changed through the walk, and its base'
+        printed = _built_and_run(
+            '// A list walked backwards, changed through the walk, and its base\n'
+            '#include <cstdio>\n'
+            '#include <list>\n'
+            'int main() {\n'
+            '    std::list<int> l = {7, 8, 9};\n'
+            '    for (auto it = l.rbegin(); it != l.rend(); ++it) { *it += 1; printf("%d ", *it); }\n'
+            '    std::list<int>::reverse_iterator r = l.rbegin();\n'
+            '    ++r;\n'
+            '    printf("| %d %d %zu\\n", *r, *r.base(), l.size());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '10 9 8 | 9 10 3\n')
+
+    def test_emplace_and_try_emplace(self) -> None:
+        "emplace_back with constructor arguments, map emplace and try_emplace, and insert's binding"
+        printed = _built_and_run(
+            "// emplace_back with constructor arguments, map emplace and try_emplace, and insert's binding\n"
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'struct P { int x; std::string name; P(int a, std::string n) : x(a), name(n) {} };\n'
+            'int main() {\n'
+            '    std::vector<P> v; v.emplace_back(1, "a"); v.emplace_back(2, "b");\n'
+            '    std::map<std::string, int> m;\n'
+            '    m.emplace("k", 1); m.try_emplace("k", 9); m.try_emplace("j", 3);\n'
+            '    auto [it, inserted] = m.insert({"z", 26});\n'
+            '    std::cout << v[1].name << v.size() << " " << m["k"] << m["j"] << " " << it->second << inserted << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'b2 13 261\n')
+
+    def test_an_iterator_from_a_binding_reached_through_its_arrow(self) -> None:
+        'An iterator a structured binding names, reached through its arrow and printed'
+        printed = _built_and_run(
+            '// An iterator a structured binding names, reached through its arrow and printed\n'
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <set>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::map<std::string, int> m;\n'
+            '    m.emplace("k", 1);\n'
+            '    m.try_emplace("k", 9);\n'
+            '    auto [it, inserted] = m.insert({"z", 26});\n'
+            '    std::cout << it->first << " " << it->second << " " << inserted << "\\n";\n'
+            '    auto [again, fresh] = m.insert({"z", 40});\n'
+            '    std::cout << again->second << fresh << " " << m.size() << "\\n";\n'
+            '    std::set<int> s;\n'
+            '    auto [where, added] = s.insert(7);\n'
+            '    std::cout << *where << added << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'z 26 1\n260 2\n71\n')
+
+
+
+class TheRestOfTheLibrary(unittest.TestCase):
+    """bitset, string_view, numeric, tuples, emplace, placement new, builtins and casts."""
+
+    def test_a_bitset_of_every_operation(self) -> None:
+        'Bitsets: set, tested, shifted, combined, converted, and the exceptions they throw'
+        printed = _built_and_run(
+            '// Bitsets: set, tested, shifted, combined, converted, and the exceptions they throw\n'
+            '#include <bitset>\n'
+            '#include <iostream>\n'
+            '#include <stdexcept>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::bitset<100> big;\n'
+            '    big[99] = 1; big[70] = true; big.set(3);\n'
+            '    std::cout << big.count() << " " << big.test(70) << " " << big[64] << " " << (big >> 30).count() << "\\n";\n'
+            '    std::bitset<8> a("10110"), b(std::string("1111"));\n'
+            '    std::cout << a << " " << b << " " << (a & b) << " " << (a | b) << " " << (a ^ b) << " " << ~a << "\\n";\n'
+            '    std::cout << (a << 2) << " " << (a >> 1) << " " << a.to_ulong() << " " << (a == b) << (a != b) << "\\n";\n'
+            '    a.flip(0).reset(1);\n'
+            '    std::cout << a.to_string() << " " << a.to_string(\'.\', \'#\') << " " << a.any() << a.none() << a.all() << " " << a.size() << "\\n";\n'
+            '    try { std::bitset<4> bad("10x1"); } catch (const std::invalid_argument &e) { std::cout << "invalid: " << e.what() << "\\n"; }\n'
+            '    try { a.test(9); } catch (const std::out_of_range &e) { std::cout << "range: " << e.what() << "\\n"; }\n'
+            '    try { big.to_ulong(); } catch (const std::overflow_error &e) { std::cout << "overflow: " << e.what() << "\\n"; }\n'
+            '    std::bitset<70> seventy(~0ULL);\n'
+            '    std::cout << seventy.count() << " " << std::bitset<12>(1234) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 1 0 2\n00010110 00001111 00000110 00011111 00011001 11101001\n01011000 00001011 22 01\n00010101 ...#.#.# 100 8\ninvalid: bitset string ctor has invalid argument\nrange: bitset test argument out of range\noverflow: __bitset<_N_words, _Size>::to_ulong overflow error\n64 010011010010\n')
+
+    def test_bitset_errors_say_what_libcxx_says(self) -> None:
+        "A bitset's overflow and out-of-range errors carry libc++'s messages"
+        printed = _built_and_run(
+            "// A bitset's overflow and out-of-range errors carry libc++'s messages\n"
+            '#include <bitset>\n'
+            '#include <iostream>\n'
+            '#include <stdexcept>\n'
+            'int main(){ std::bitset<100> b; b[80]=1; try { b.to_ullong(); } catch (const std::overflow_error &e) { std::cout << e.what() << "\\n"; } std::bitset<10> s; try { s.set(20); } catch (const std::out_of_range &e) { std::cout << e.what() << "\\n"; } try { s.reset(20); } catch (const std::out_of_range &e) { std::cout << e.what() << "\\n"; } try { s.flip(20); } catch (const std::out_of_range &e) { std::cout << e.what() << "\\n"; } try { std::bitset<4> x(std::string("01"), 5); } catch (const std::out_of_range &e) { std::cout << e.what() << "\\n"; } }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '__bitset<_N_words, _Size>::to_ullong overflow error\nbitset set argument out of range\nbitset reset argument out of range\nbitset flip argument out of range\nbitset string pos out of range\n')
+
+    def test_string_view_trimmed_and_searched(self) -> None:
+        'string_view: trimmed, split at =, compared, searched, shortened from both ends'
+        printed = _built_and_run(
+            '// string_view: trimmed, split at =, compared, searched, shortened from both ends\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <string_view>\n'
+            'std::string_view trim(std::string_view s) {\n'
+            '    unsigned long a = s.find_first_not_of(" \\t");\n'
+            '    if (a == std::string_view::npos) return std::string_view();\n'
+            '    unsigned long b = s.find_last_not_of(" \\t");\n'
+            '    return s.substr(a, b - a + 1);\n'
+            '}\n'
+            'int main() {\n'
+            '    std::string text = "  key = value  ";\n'
+            '    std::string_view v = text;\n'
+            '    std::string_view t = trim(v);\n'
+            "    unsigned long eq = t.find('=');\n"
+            '    std::string_view key = trim(t.substr(0, eq)), val = trim(t.substr(eq + 1));\n'
+            '    std::cout << "[" << key << "][" << val << "] " << key.size() << " " << (key < val) << " " << (key == "key") << "\\n";\n'
+            '    std::string_view p = "a/b/c.txt";\n'
+            '    std::cout << p.rfind(\'/\') << " " << p.substr(p.rfind(\'/\') + 1) << " " << p.find("b/") << " " << p.find(\'z\') << "\\n";\n'
+            '    p.remove_prefix(2); p.remove_suffix(4);\n'
+            "    int n = 0; for (char c : p) { if (c == '/') n++; }\n"
+            '    std::cout << p << " " << n << " " << p.front() << p.back() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[key][value] 3 1 1\n3 c.txt 2 18446744073709551615\nb/c 1 bc\n')
+
+    def test_numeric_algorithms_with_and_without_an_operation(self) -> None:
+        'accumulate, adjacent_difference, partial_sum, inner_product, iota, gcd and lcm'
+        printed = _built_and_run(
+            '// accumulate, adjacent_difference, partial_sum, inner_product, iota, gcd and lcm\n'
+            '#include <cstdio>\n'
+            '#include <list>\n'
+            '#include <numeric>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'int main() {\n'
+            '    std::vector<int> v = {3, 1, 4, 1, 5};\n'
+            '    std::list<double> l = {0.5, 1.5, 2.0};\n'
+            '    long long big = std::accumulate(v.begin(), v.end(), 10000000000LL);\n'
+            '    double lsum = std::accumulate(l.begin(), l.end(), 0.0);\n'
+            '    int prod = std::accumulate(v.begin(), v.end(), 1, [](int a, int b) { return a * b; });\n'
+            '    std::vector<int> d(5), ps(5);\n'
+            '    std::adjacent_difference(v.begin(), v.end(), d.begin());\n'
+            '    std::partial_sum(v.begin(), v.end(), ps.begin(), [](int a, int b) { return a > b ? a : b; });\n'
+            '    int dot = std::inner_product(v.begin(), v.end(), ps.begin(), 0);\n'
+            "    std::vector<char> letters(4); std::iota(letters.begin(), letters.end(), 'w');\n"
+            '    printf("%lld %g %d %d %d %d %d %c%c %d %d %d\\n", big, lsum, prod, d[1], d[4], ps[2], dot, letters[0], letters[3], std::gcd(84, -36), std::lcm(4, 6), std::reduce(v.begin(), v.end(), 0));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '10000000014 4 60 -2 4 4 57 wz 12 12 14\n')
+
+    def test_tie_with_ignore_and_tuple_comparisons(self) -> None:
+        'tie with ignore, tie unpacking a tuple a function answers, and tuples compared'
+        printed = _built_and_run(
+            '// tie with ignore, tie unpacking a tuple a function answers, and tuples compared\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            '#include <tuple>\n'
+            '#include <utility>\n'
+            '#include <vector>\n'
+            '#include <algorithm>\n'
+            'struct Row { std::string name; int age; double score; };\n'
+            'std::tuple<int, std::string, double> parts() { return std::make_tuple(7, std::string("seven"), 7.5); }\n'
+            'int main() {\n'
+            '    std::vector<Row> rows = {{"b", 30, 1.5}, {"a", 30, 2.5}, {"c", 20, 0.5}, {"a", 25, 9.0}};\n'
+            '    std::sort(rows.begin(), rows.end(), [](const Row &x, const Row &y) { return std::tie(x.age, x.name) < std::tie(y.age, y.name); });\n'
+            '    for (const Row &r : rows) printf("%s%d ", r.name.c_str(), r.age);\n'
+            '    int n; std::string word; double d;\n'
+            '    std::tie(n, word, d) = parts();\n'
+            '    int lo, hi; std::tie(lo, std::ignore) = std::make_pair(3, 4);\n'
+            '    std::tie(lo, hi) = std::make_pair(5, 6);\n'
+            '    std::tuple<int, int, int> a(1, 2, 3), b(1, 3, 0);\n'
+            '    printf("| %d %s %g %d %d | %d %d %d %d\\n", n, word.c_str(), d, lo, hi, (int)(a < b), (int)(a == b), (int)(std::tie(lo, hi) == std::tie(lo, hi)), (int)(a >= b));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'c20 a25 a30 b30 | 7 seven 7.5 5 6 | 1 0 1 0\n')
+
+    def test_a_variant_assigned_each_alternative(self) -> None:
+        'A variant holding an int, then a string: get, index and holds_alternative'
+        printed = _built_and_run(
+            '// A variant holding an int, then a string: get, index and holds_alternative\n'
+            '#include <iostream>\n'
+            '#include <variant>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::variant<int, std::string> v = 42;\n'
+            '    std::cout << std::get<int>(v) << " " << v.index() << "\\n";\n'
+            '    v = std::string("hi");\n'
+            '    std::cout << std::get<std::string>(v) << " " << v.index() << " " << std::holds_alternative<int>(v) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '42 0\nhi 1 0\n')
+
+    def test_emplace_back_on_vectors_of_three_kinds(self) -> None:
+        'emplace_back and emplace on vectors of objects, of ints and of strings'
+        printed = _built_and_run(
+            '// emplace_back and emplace on vectors of objects, of ints and of strings\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'struct P { int x; std::string name; P(int a, std::string n) : x(a), name(n) { printf("make %d\\n", a); } P(const P &o) : x(o.x), name(o.name) { printf("copy %d\\n", x); } ~P() { printf("gone %d\\n", x); } };\n'
+            'int main() {\n'
+            '    std::vector<P> v;\n'
+            '    v.reserve(4);\n'
+            '    v.emplace_back(1, "one");\n'
+            '    P &two = v.emplace_back(2, "two");\n'
+            '    two.x = 22;\n'
+            '    std::vector<int> n;\n'
+            '    n.emplace_back(5); n.emplace_back(); n.emplace(n.begin(), 9);\n'
+            '    std::vector<std::string> s;\n'
+            '    s.emplace_back("abc"); s.emplace_back(3, \'z\');\n'
+            '    printf("%zu %d %s %d | %d %d %d | %s %s\\n", v.size(), v[1].x, v[0].name.c_str(), v[0].x, n[0], n[1], n[2], s[0].c_str(), s[1].c_str());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'make 1\nmake 2\n2 22 one 1 | 9 5 0 | abc zzz\ngone 22\ngone 1\n')
+
+    def test_emplace_at_both_ends_of_lists_and_deques(self) -> None:
+        'emplace_back and emplace_front on a list and on deques, built where they live'
+        printed = _built_and_run(
+            '// emplace_back and emplace_front on a list and on deques, built where they live\n'
+            '#include <cstdio>\n'
+            '#include <deque>\n'
+            '#include <list>\n'
+            '#include <string>\n'
+            'struct Q { int k; Q(int a, int b) : k(a * 10 + b) { printf("built %d\\n", k); } ~Q() { printf("gone %d\\n", k); } };\n'
+            'int main() {\n'
+            '    std::list<Q> l;\n'
+            '    l.emplace_back(1, 2); l.emplace_front(3, 4);\n'
+            '    std::deque<Q> d;\n'
+            '    d.emplace_back(5, 6); d.emplace_front(7, 8);\n'
+            '    std::deque<std::string> ds; ds.emplace_back(2, \'q\'); ds.emplace_front("front");\n'
+            '    printf("%d %d | %d %d | %s %s\\n", l.front().k, l.back().k, d.front().k, d.back().k, ds.front().c_str(), ds.back().c_str());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'built 12\nbuilt 34\nbuilt 56\nbuilt 78\n34 12 | 78 56 | front qq\ngone 78\ngone 56\ngone 34\ngone 12\n')
+
+    def test_placement_new_of_numbers(self) -> None:
+        'Placement new of an int, a double and a value-initialised int into raw storage'
+        printed = _built_and_run(
+            '// Placement new of an int, a double and a value-initialised int into raw storage\n'
+            '#include <cstdio>\n'
+            '#include <cstdlib>\n'
+            '#include <new>\n'
+            'int main() {\n'
+            '    void *room = malloc(16);\n'
+            '    int *a = new (room) int(5);\n'
+            '    printf("%d\\n", *a + 1);\n'
+            '    double *d = new ((char *)room + 8) double(2.5);\n'
+            '    printf("%g\\n", *d);\n'
+            '    int *z = new (room) int();\n'
+            '    printf("%d\\n", *z);\n'
+            '    free(room);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6\n2.5\n0\n')
+
+    def test_the_bit_builtins_of_every_width(self) -> None:
+        "GCC's bit builtins at every width: popcount, clz, ctz, parity, ffs, bswap, expect"
+        printed = _built_and_run(
+            "// GCC's bit builtins at every width: popcount, clz, ctz, parity, ffs, bswap, expect\n"
+            '#include <cstdio>\n'
+            'int main() {\n'
+            '    unsigned long long v = 0xF0F0000000000000ULL;\n'
+            '    int x = 40;\n'
+            '    if (__builtin_expect(x > 3, 1)) x++;\n'
+            '    printf("%d %d %d %d %d %d %d\\n", __builtin_popcountll(v), __builtin_clzll(v), __builtin_ctzll(v), __builtin_parity(7u), __builtin_ffs(x), __builtin_clz(1u), __builtin_ctz(8u));\n'
+            '    printf("%x %llx %d\\n", __builtin_bswap32(0x12345678u), __builtin_bswap64(0x0102030405060708ULL), __builtin_popcountl(255ul));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '8 0 52 1 1 31 3\n78563412 807060504030201 8\n')
+
+    def test_functional_casts_of_numbers(self) -> None:
+        'Functional casts - int(3.7), double(5), long(a) - and one inside a template'
+        printed = _built_and_run(
+            '// Functional casts - int(3.7), double(5), long(a) - and one inside a template\n'
+            '#include <cstdio>\n'
+            'template<typename T> T make(double v) { T made = T(v); return made; }\n'
+            'int main() {\n'
+            '    int a = int(3.7);\n'
+            '    double d = double(5) / 2;\n'
+            '    long l = long(a) * 3;\n'
+            '    unsigned char c = (unsigned char)(300);\n'
+            '    printf("%d %g %ld %d %d %g\\n", a, d, l, c, make<int>(9.9), make<double>(1.5));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 2.5 9 44 9 1.5\n')
+
+    def test_a_recursive_lambda_through_std_function(self) -> None:
+        'A lambda that calls itself through the std::function it is stored in'
+        printed = _built_and_run(
+            '// A lambda that calls itself through the std::function it is stored in\n'
+            '#include <cstdio>\n'
+            '#include <functional>\n'
+            'int main() {\n'
+            '    std::function<int(int)> fact = [&](int n) { return n < 2 ? 1 : n * fact(n - 1); };\n'
+            '    printf("%d\\n", fact(6));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '720\n')
+
+
+
+class NamesAndTemplates(unittest.TestCase):
+    """Names kept apart from std's, auto answers, variable templates, folds and unnamed parameters."""
+
+    def test_std_swap_is_not_the_programs_swap(self) -> None:
+        "std::swap is std's even where the program has a swap of its own"
+        printed = _built_and_run(
+            "// std::swap is std's even where the program has a swap of its own\n"
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            'void swap(int &a, int &b) { int t = a; a = b; b = t; printf("mine\\n"); }\n'
+            'int main() { int x = 1, y = 2; swap(x, y); std::swap(x, y); printf("%d %d\\n", x, y); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'mine\n1 2\n')
+
+    def test_globals_named_like_std_count_left_right_next(self) -> None:
+        'Globals named count, left, right and next, beside std::count, std::left and the rest'
+        printed = _built_and_run(
+            '// Globals named count, left, right and next, beside std::count, std::left and the rest\n'
+            '#include <cstdio>\n'
+            '#include <algorithm>\n'
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            'int count = 0;\n'
+            'int left = 3, right = 9;\n'
+            'int next[4] = {1, 2, 3, 0};\n'
+            'int main() {\n'
+            '    std::vector<int> v = {3, 1, 3, 2};\n'
+            '    count = (int)std::count(v.begin(), v.end(), 3);\n'
+            '    std::sort(v.begin(), v.end());\n'
+            '    std::cout << std::left << count << " " << left << " " << right << " " << next[2] << " " << v[0] << v[3] << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2 3 9 3 13\n')
+
+    def test_using_std_swap_inside_a_function(self) -> None:
+        "using std::swap inside a function finds std's for strings; the program's own is for ints"
+        printed = _built_and_run(
+            "// using std::swap inside a function finds std's for strings; the program's own is for ints\n"
+            '#include <cstdio>\n'
+            '#include <vector>\n'
+            '#include <string>\n'
+            'void swap(int &a, int &b) { int t = a; a = b; b = t; printf("mine\\n"); }\n'
+            'int main() {\n'
+            '    std::string s = "one", t = "two";\n'
+            '    using std::swap;\n'
+            '    swap(s, t);\n'
+            '    int x = 1, y = 2;\n'
+            '    std::swap(x, y);\n'
+            '    printf("%s %s %d %d\\n", s.c_str(), t.c_str(), x, y);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'two one 2 1\n')
+
+    def test_a_global_after_a_function_named_like_a_namespaces(self) -> None:
+        'An object the file declares after a function, named like one in a namespace'
+        printed = _built_and_run(
+            '// An object the file declares after a function, named like one in a namespace\n'
+            '#include <iostream>\n'
+            'namespace a { int count = 1; }\n'
+            'void touch() { a::count = 7; }\n'
+            'int count = 5;\n'
+            'int main() { touch(); std::cout << count << " " << a::count << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5 7\n')
+
+    def test_a_programs_is_same_v_beside_stds(self) -> None:
+        "A program's own is_same_v beside the library's"
+        printed = _built_and_run(
+            "// A program's own is_same_v beside the library's\n"
+            '#include <iostream>\n'
+            '#include <type_traits>\n'
+            'template <class A, class B> constexpr bool is_same_v = sizeof(A) == sizeof(B);\n'
+            'int main() {\n'
+            '    std::cout << is_same_v<int, float> << std::is_same_v<int, float> << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '10\n')
+
+    def test_auto_recursion_settled_by_the_first_return(self) -> None:
+        'Recursive functions answering auto: the first return settles the type'
+        printed = _built_and_run(
+            '// Recursive functions answering auto: the first return settles the type\n'
+            '#include <iostream>\n'
+            'auto fact(int n) { if (n <= 1) return 1LL; return n * fact(n - 1); }\n'
+            'auto fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\n'
+            'int main() { std::cout << fact(20) << " " << fib(20) << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2432902008176640000 6765\n')
+
+    def test_methods_answering_auto(self) -> None:
+        'Methods answering auto: a member, a reference to one, a const reference, a product, a pointer'
+        printed = _built_and_run(
+            '// Methods answering auto: a member, a reference to one, a const reference, a product, a pointer\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'struct Bag {\n'
+            '    std::vector<int> items;\n'
+            '    std::string label;\n'
+            '    double scale = 1.5;\n'
+            '    auto count() const { return items.size(); }\n'
+            '    auto &first() { return items[0]; }\n'
+            '    const auto &name() const { return label; }\n'
+            '    auto scaled(int i) const { return items[i] * scale; }\n'
+            '    auto data() { return items.data(); }\n'
+            '};\n'
+            'int main() {\n'
+            '    Bag b{{4, 5, 6}, "bag"};\n'
+            '    b.first() = 40;\n'
+            '    std::cout << b.count() << " " << b.first() << " " << b.name() << " " << b.scaled(1) << " " << *(b.data() + 2) << "\\n";\n'
+            '    auto n = b.count();\n'
+            '    std::cout << n * 2 << " " << b.name().size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 40 bag 7.5 6\n6 3\n')
+
+    def test_auto_answers_through_templates_and_if_constexpr(self) -> None:
+        "auto answers through templates, a pack, if constexpr and a class template's methods"
+        printed = _built_and_run(
+            "// auto answers through templates, a pack, if constexpr and a class template's methods\n"
+            '#include <iostream>\n'
+            '#include <type_traits>\n'
+            'template <typename T> auto twice(T a) { return a + a; }\n'
+            'template <typename... T> auto total(T... xs) { return (xs + ... + 0); }\n'
+            'template <typename T> auto describe(T v) {\n'
+            '    if constexpr (std::is_integral_v<T>) return v * 10;\n'
+            '    else return v / 2;\n'
+            '}\n'
+            'template <typename T> struct Box {\n'
+            '    T v;\n'
+            '    auto get() const { return v; }\n'
+            '    auto doubled() const { return twice(v); }\n'
+            '};\n'
+            'int main() {\n'
+            '    Box<double> b{1.25};\n'
+            '    std::cout << twice(3) << " " << twice(1.25) << " " << total(1, 2, 3) << " " << total(1.5, 2) << "\\n";\n'
+            '    std::cout << describe(4) << " " << describe(5.0) << " " << b.get() << " " << b.doubled() << "\\n";\n'
+            '    auto t = total(4, 5);\n'
+            '    std::cout << t << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 2.5 6 3.5\n40 2.5 1.25 2.5\n9\n')
+
+    def test_type_trait_shorthands(self) -> None:
+        'The trait shorthands: _v in if constexpr and printed, _t as types'
+        printed = _built_and_run(
+            '// The trait shorthands: _v in if constexpr and printed, _t as types\n'
+            '#include <iostream>\n'
+            '#include <type_traits>\n'
+            '#include <string>\n'
+            'template <typename T> std::string kind(T) {\n'
+            '    if constexpr (std::is_same_v<T, bool>) return "bool";\n'
+            '    else if constexpr (std::is_integral_v<T>) return std::is_signed_v<T> ? "signed" : "unsigned";\n'
+            '    else if constexpr (std::is_floating_point_v<T>) return "floating";\n'
+            '    else if constexpr (std::is_pointer_v<T>) return "pointer";\n'
+            '    else return "other";\n'
+            '}\n'
+            'int main() {\n'
+            '    int i = 0; unsigned u = 0; double d = 0; const char *p = "x";\n'
+            '    std::cout << kind(i) << " " << kind(u) << " " << kind(d) << " " << kind(p) << " " << kind(true) << "\\n";\n'
+            '    std::remove_reference_t<int &> a = 3;\n'
+            '    std::conditional_t<true, long, short> b = 40;\n'
+            '    std::decay_t<const int &> c = 5;\n'
+            '    std::cout << a << " " << b << " " << c << " " << std::is_same_v<std::remove_cv_t<const int>, int> << std::is_arithmetic_v<std::string> << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'signed unsigned floating pointer bool\n3 40 5 10\n')
+
+    def test_variable_templates_of_numbers(self) -> None:
+        'A variable template with a value of another type, and one of a number'
+        printed = _built_and_run(
+            '// A variable template with a value of another type, and one of a number\n'
+            '#include <iostream>\n'
+            'template <class T> constexpr int bits_v = sizeof(T) * 8;\n'
+            'template <int N> constexpr long square_v = (long)N * N;\n'
+            'template <class T> constexpr T half_v = T(1) / T(2);\n'
+            'int main() {\n'
+            '    std::cout << bits_v<char> << " " << bits_v<long long> << " " << square_v<3 + 4> << " " << half_v<double> << half_v<int> << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '8 64 49 0.50\n')
+
+    def test_fold_expressions_of_every_shape(self) -> None:
+        'Left, right and binary folds over +, &&, ||, the comma and <<'
+        printed = _built_and_run(
+            '// Left, right and binary folds over +, &&, ||, the comma and <<\n'
+            '#include <cstdio>\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'template <typename... T> auto total(T... xs) { return (... + xs); }\n'
+            'template <typename... T> bool all_positive(T... xs) { return ((xs > 0) && ...); }\n'
+            'template <typename... T> bool any_zero(T... xs) { return (... || (xs == 0)); }\n'
+            'template <typename... T> int count_args(const T &...xs) { return (0 + ... + (xs, 1)); }\n'
+            'template <typename... T> void show(const T &...xs) { (std::cout << ... << xs) << "\\n"; }\n'
+            'template <typename... T> long minus_left(T... xs) { return (1000 - ... - xs); }\n'
+            'int main() {\n'
+            '    std::cout << total(1, 2, 3) << " " << total(1.5, 2.5) << " " << all_positive(1, 2, 3) << all_positive(1, -2) << " " << any_zero(3, 0, 1) << any_zero(1) << "\\n";\n'
+            '    std::cout << count_args(1, "a", 2.0, \'c\') << " " << minus_left(10, 20, 30) << "\\n";\n'
+            '    show(1, " and ", 2.5, std::string(" and "), \'z\');\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 4 10 10\n4 940\n1 and 2.5 and z\n')
+
+    def test_stream_chains_in_parentheses(self) -> None:
+        'A stream chain in parentheses, continued after them'
+        printed = _built_and_run(
+            '// A stream chain in parentheses, continued after them\n'
+            '#include <iostream>\n'
+            'int main() {\n'
+            '    int a = 1; double b = 2.5;\n'
+            '    (std::cout << a << " " << b) << "\\n";\n'
+            '    ((std::cout << a) << b) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 2.5\n12.5\n')
+
+    def test_template_parameters_without_names(self) -> None:
+        'A function template whose parameter has no name'
+        printed = _built_and_run(
+            '// A function template whose parameter has no name\n'
+            '#include <iostream>\n'
+            'template <typename T> int size_of(T) { return sizeof(T); }\n'
+            'template <typename T, typename U> int both(T, U u) { return sizeof(T) + u; }\n'
+            'int main() { std::cout << size_of(1.5) << " " << size_of(\'c\') << " " << both(1, 2) << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '8 1 6\n')
+
+    def test_an_operator_template_for_each_box(self) -> None:
+        'An operator<< template for each copy of Box<T>'
+        printed = _built_and_run(
+            '// An operator<< template for each copy of Box<T>\n'
+            '#include <iostream>\n'
+            'template<typename T>\n'
+            'struct Box { T v; };\n'
+            'template<typename T>\n'
+            'std::ostream &operator<<(std::ostream &os, const Box<T> &b) { os << "[" << b.v << "]"; return os; }\n'
+            'int main() { Box<int> a{7}; Box<double> b{2.5}; std::cout << a << " " << b << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[7] [2.5]\n')
+
+
+
+class BracesAndWhatTheyLeaveOut(unittest.TestCase):
+    """Members a brace list leaves out, statics and template-typed members; true kept a bool; types read off what a method answers."""
+
+    def test_members_left_out_of_a_list_keep_their_values(self) -> None:
+        'A member left out of a brace list takes the value its class gives it'
+        printed = _built_and_run(
+            '// A member left out of a brace list takes the value its class gives it\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'struct S { std::string s; int n = 5; double d = 2.5; int z; };\n'
+            'int main() {\n'
+            '    S x{"a"};\n'
+            '    std::cout << x.s << " " << x.n << " " << x.d << " " << x.z << "\\n";\n'
+            '    S y{"b", 9};\n'
+            '    std::cout << y.s << " " << y.n << " " << y.d << " " << y.z << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a 5 2.5 0\nb 9 2.5 0\n')
+
+    def test_a_struct_of_numbers_with_values_of_its_own(self) -> None:
+        'Numbers only: a member left out of the list keeps the value it was declared with'
+        printed = _built_and_run(
+            '// Numbers only: a member left out of the list keeps the value it was declared with\n'
+            '#include <iostream>\n'
+            'struct P { int a; int b = 5; double c = 1.5; int d; };\n'
+            'int main() {\n'
+            '    P p{1};\n'
+            '    P q{1, 2, 3.5};\n'
+            '    P r = {7, 8};\n'
+            '    std::cout << p.a << p.b << " " << p.c << " " << p.d << " | " << q.a << q.b << " " << q.c << q.d << " | " << r.a << r.b << r.c << r.d << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '15 1.5 0 | 12 3.50 | 781.50\n')
+
+    def test_empty_braces_keep_values_of_its_own(self) -> None:
+        'A struct of numbers with values of its own, declared without a list'
+        printed = _built_and_run(
+            '// A struct of numbers with values of its own, declared without a list\n'
+            '#include <iostream>\n'
+            'struct P { int a; int b = 5; double c = 1.5; int d; };\n'
+            'int main() {\n'
+            '    P e;\n'
+            '    e.a = 0; e.d = 0;\n'
+            '    std::cout << e.b << " " << e.c << "\\n";\n'
+            '    P f{};\n'
+            '    std::cout << f.a << f.b << " " << f.c << f.d << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5 1.5\n05 1.50\n')
+
+    def test_statics_take_no_place_in_a_brace_list(self) -> None:
+        'Statics of every kind beside members a brace list fills'
+        printed = _built_and_run(
+            '// Statics of every kind beside members a brace list fills\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'struct S {\n'
+            '    static int count;\n'
+            '    static const int limit = 9;\n'
+            '    int a;\n'
+            '    std::string b;\n'
+            '    static std::string tag;\n'
+            '};\n'
+            'int S::count = 42;\n'
+            'std::string S::tag = "T";\n'
+            'int main() {\n'
+            '    S s{3, "x"};\n'
+            '    std::cout << s.a << " " << s.b << " " << S::count << S::limit << S::tag << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 x 429T\n')
+
+    def test_an_aggregate_whose_first_member_is_a_vector(self) -> None:
+        'An aggregate whose first member is a vector, built from braces'
+        printed = _built_and_run(
+            '// An aggregate whose first member is a vector, built from braces\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'struct Bag {\n'
+            '    std::vector<int> items;\n'
+            '    std::string label;\n'
+            '    int weight = 3;\n'
+            '};\n'
+            'int main() {\n'
+            '    Bag b{{4, 5, 6}, "bag"};\n'
+            '    std::cout << b.items.size() << " " << b.label << " " << b.weight << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 bag 3\n')
+
+    def test_aggregates_given_fewer_values_than_members(self) -> None:
+        'An aggregate of a vector and two strings given fewer values than members'
+        printed = _built_and_run(
+            '// An aggregate of a vector and two strings given fewer values than members\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'struct Rec {\n'
+            '    std::vector<int> v;\n'
+            '    std::string a;\n'
+            '    std::string b;\n'
+            '};\n'
+            'struct Two {\n'
+            '    std::string name;\n'
+            '    std::vector<std::string> tags;\n'
+            '    int n = 7;\n'
+            '};\n'
+            'int main() {\n'
+            '    Rec r{{1, 2}, "x"};\n'
+            '    std::cout << r.v.size() << " [" << r.a << "] [" << r.b << "]\\n";\n'
+            '    Two t{"t"};\n'
+            '    std::cout << t.name << " " << t.tags.size() << " " << t.n << "\\n";\n'
+            '    Two u{"u", {"p", "q"}};\n'
+            '    std::cout << u.name << " " << u.tags.size() << u.tags[1] << " " << u.n << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2 [x] []\nt 0 7\nu 2q 7\n')
+
+    def test_an_overload_chosen_by_a_bool_literal(self) -> None:
+        'An overload chosen by a bool literal'
+        printed = _built_and_run(
+            '// An overload chosen by a bool literal\n'
+            '#include <iostream>\n'
+            'void show(int) { std::cout << "int "; }\n'
+            'void show(bool) { std::cout << "bool "; }\n'
+            'int main() { show(true); show(1); bool b = false; show(b); std::cout << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'bool int bool \n')
+
+    def test_true_and_false_keep_their_type(self) -> None:
+        'true and false keep their type: an overload, auto, make_pair, printf and a list'
+        printed = _built_and_run(
+            '// true and false keep their type: an overload, auto, make_pair, printf and a list\n'
+            '#include <cstdio>\n'
+            '#include <iostream>\n'
+            '#include <utility>\n'
+            '#include <vector>\n'
+            'void show(int) { std::cout << "int "; }\n'
+            'void show(bool) { std::cout << "bool "; }\n'
+            'auto yes() { return true; }\n'
+            'int main() {\n'
+            '    show(true); show(1); show(false);\n'
+            '    auto b = true;\n'
+            '    show(b); show(yes());\n'
+            '    auto p = std::make_pair(true, 2);\n'
+            '    std::cout << sizeof(p.first) << sizeof(b) << " ";\n'
+            '    printf("%d %d ", true, false);\n'
+            '    std::vector<bool> v = {true, false, true};\n'
+            '    int on = 0; for (bool x : v) on += x;\n'
+            '    std::cout << on << "\\n";\n'
+            '    if constexpr (true) std::cout << "always\\n";\n'
+            '    while (true) { break; }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'bool int bool bool bool 11 1 0 2\nalways\n')
+
+    def test_a_template_called_with_true_is_copied_for_bool(self) -> None:
+        'A template called with true and false is copied for bool'
+        printed = _built_and_run(
+            '// A template called with true and false is copied for bool\n'
+            '#include <cstdio>\n'
+            'template <typename T> int width(T) { return (int)sizeof(T); }\n'
+            'template <typename T> void show(T v) { printf("%d ", (int)v); }\n'
+            'int main() {\n'
+            '    bool flag = false;\n'
+            '    printf("%d %d %d %d\\n", width(true), width(false), width(flag), width(1));\n'
+            '    show(true); show(2.5); printf("\\n");\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 1 1 4\n1 2 \n')
+
+    def test_a_member_of_what_a_method_answers_printed(self) -> None:
+        'A member of what a method answers, by value and through a pointer, printed'
+        printed = _built_and_run(
+            '// A member of what a method answers, by value and through a pointer, printed\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'struct Point { double x; double y; };\n'
+            'struct Shape {\n'
+            '    Point corner;\n'
+            '    std::string label;\n'
+            '    Point at() const { return corner; }\n'
+            '    const Point *where() const { return &corner; }\n'
+            '    const std::string &name() const { return label; }\n'
+            '};\n'
+            'int main() {\n'
+            '    Shape s{{1.5, 2.25}, "box"};\n'
+            '    std::cout << s.at().x << " " << s.where()->y << " " << s.name()[1] << "\\n";\n'
+            '    std::cout << s.at().x + s.where()->y << " " << s.name().size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1.5 2.25 o\n3.75 3\n')
+
+    def test_a_sign_in_front_of_every_width(self) -> None:
+        "Unary minus and plus on numbers of every width and on a method's answer"
+        printed = _built_and_run(
+            "// Unary minus and plus on numbers of every width and on a method's answer\n"
+            '#include <iostream>\n'
+            'struct Box {\n'
+            '    int w;\n'
+            '    int width() const { return w; }\n'
+            '    unsigned short tag() const { return 65535; }\n'
+            '};\n'
+            'int main() {\n'
+            '    unsigned char uc = 200; short sh = -7; unsigned u = 5; long long ll = 1LL << 40;\n'
+            "    float f = 1.5f; double d = 2.25; bool b = true; char c = 'A';\n"
+            '    std::cout << -uc << " " << +uc << " " << -sh << " " << -u << " " << -ll << "\\n";\n'
+            '    std::cout << -f << " " << +d << " " << -b << " " << +c << " " << -c << "\\n";\n'
+            '    unsigned long long big = 3;\n'
+            '    std::cout << -big << " " << sizeof(-uc) << sizeof(+c) << "\\n";\n'
+            '    Box box{7};\n'
+            '    std::cout << (box.width() > 3) << " " << box.width() % 4 << " " << -box.width() << " " << -box.tag() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '-200 200 7 4294967291 -1099511627776\n-1.5 2.25 -1 65 -65\n18446744073709551613 44\n1 3 -7 -65535\n')
+
+    def test_assignments_whose_right_side_grows_the_left(self) -> None:
+        'Assignments whose right side grows the container the left side indexes'
+        printed = _built_and_run(
+            '// Assignments whose right side grows the container the left side indexes\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'std::map<int, long long> memo;\n'
+            'std::vector<int> grow;\n'
+            'int add(int n) { for (int i = 0; i < n; i++) grow.push_back(i); return n; }\n'
+            'long long fib(int n) {\n'
+            '    if (n < 2) return n;\n'
+            '    auto it = memo.find(n); if (it != memo.end()) return it->second;\n'
+            '    return memo[n] = fib(n - 1) + fib(n - 2);\n'
+            '}\n'
+            'int main() {\n'
+            '    std::map<std::string, int> counts;\n'
+            '    counts["a"] += (int)fib(10);\n'
+            '    grow.push_back(7);\n'
+            '    grow[0] += add(50);\n'
+            '    int x = 3, y = 4;\n'
+            '    x = y + 1;\n'
+            '    std::vector<int> v(3);\n'
+            '    v[1] = x * 2;\n'
+            '    printf("%lld %zu %d %d %d %zu %d\\n", fib(60), memo.size(), counts["a"], grow[0], v[1], grow.size(), x);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1548008755920 59 55 57 10 51 5\n')
+
+
+class EachUnitStartsClean(unittest.TestCase):
+    """What one translation unit made is not there for the next."""
+
+    def test_a_second_unit_has_none_of_the_firsts_copies(self) -> None:
+        # The copies of templates were kept across units: a second program
+        # translated in the same process had `operator<<` written for a
+        # `bitset__8` only the first had made, and its C did not declare one.
+        first = with_headers(
+            "#include <bitset>\n#include <iostream>\n"
+            "int main() { std::bitset<8> b(5); std::cout << b << '\\n'; return 0; }\n"
+        )
+        self.assertTrue("bitset__8" in first, "the first unit made no copy")
+        second = with_headers(
+            "#include <bitset>\n#include <iostream>\n"
+            "int main() { std::bitset<4> b(5); std::cout << b << '\\n'; return 0; }\n"
+        )
+        self.assertTrue("bitset__4" in second, "the second unit made no copy")
+        self.assertFalse("bitset__8" in second, "the first unit's copy is in the second")
+
+
+class StaticsKeepTheirWords(unittest.TestCase):
+    """A declaration given braces keeps its static and its const: one object for every call, a const a header's pointer binds to."""
+
+    def test_a_static_aggregate_counts_across_calls(self) -> None:
+        'A local static written with braces is one object for every call: its count goes on'
+        printed = _built_and_run(
+            '// A local static written with braces is one object for every call: its count goes on\n'
+            '#include <cstdio>\n'
+            'struct C { int n; };\n'
+            'int next_one() { static C c = {0}; return ++c.n; }\n'
+            'int next_two() { static C c{10}; return ++c.n; }\n'
+            'int main() { next_one(); next_one(); next_two(); printf("%d %d\\n", next_one(), next_two()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 12\n')
+
+    def test_a_static_built_by_its_constructor_from_braces(self) -> None:
+        '`static Counter c{5};` runs the constructor once, on the first call'
+        printed = _built_and_run(
+            '// `static Counter c{5};` runs the constructor once, on the first call\n'
+            '#include <cstdio>\n'
+            'struct Counter { int n; Counter(int s) : n(s) {} int up() { return ++n; } };\n'
+            'int next_one() { static Counter c{5}; return c.up(); }\n'
+            'int main() { next_one(); next_one(); printf("%d\\n", next_one()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '8\n')
+
+    def test_a_static_built_member_by_member_once(self) -> None:
+        'A static whose list is written member by member is written once, not on every call'
+        printed = _built_and_run(
+            '// A static whose list is written member by member is written once, not on every call\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'struct S { std::string name; int n; };\n'
+            'std::string record(int i) {\n'
+            '    static S s{"a", 0};\n'
+            '    s.n += i;\n'
+            '    s.name += std::to_string(i);\n'
+            '    return s.name + ":" + std::to_string(s.n);\n'
+            '}\n'
+            'int main() { record(1); record(2); printf("%s\\n", record(3).c_str()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a123:6\n')
+
+    def test_a_static_with_a_string_member_keeps_it(self) -> None:
+        'A local static with a string member, given a list: built on the first call and kept'
+        printed = _built_and_run(
+            '// A local static with a string member, given a list: built on the first call and kept\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'struct S { std::string name; int n; };\n'
+            'int bump() { static S s = {"x", 1}; s.n += 1; s.name += "y"; return s.n * 100 + (int)s.name.size(); }\n'
+            'int main() { bump(); bump(); printf("%d\\n", bump()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '404\n')
+
+    def test_a_static_with_nested_braces(self) -> None:
+        'A static with a list inside its list, in a function and outside one'
+        printed = _built_and_run(
+            '// A static with a list inside its list, in a function and outside one\n'
+            '#include <cstdio>\n'
+            'struct In { int a, b; };\n'
+            'struct Out { int x; In in; };\n'
+            'int tick() { static Out o = {1, {2, 3}}; o.in.b += 1; return o.in.b; }\n'
+            'static const Out kept = {7, {8, 9}};\n'
+            'int main() { tick(); tick(); printf("%d %d %d\\n", tick(), kept.in.b, kept.x); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 9 7\n')
+
+    def test_const_aggregates_keep_their_const(self) -> None:
+        'Const aggregates from braces: locals, file-scope ones, arrays, through const methods and references'
+        printed = _built_and_run(
+            '// Const aggregates from braces: locals, file-scope ones, arrays, through const methods and references\n'
+            '#include <cstdio>\n'
+            'struct P { int a, b; int sum() const { return a + b; } };\n'
+            'struct Q { int x; P p; };\n'
+            'static int total(const P &p) { return p.a * 10 + p.b; }\n'
+            'const P file_p{3, 4};\n'
+            'const P file_qp{5, 6};\n'
+            'const P table[2] = {{1, 2}, {7, 8}};\n'
+            'int main() {\n'
+            '    const P p{1, 2};\n'
+            '    const Q q{9, {2, 3}};\n'
+            '    volatile int v{4};\n'
+            '    const int xs[3]{1, 2, 3};\n'
+            '    printf("%d %d %d %d\\n", p.sum(), total(p), q.p.sum(), total(q.p));\n'
+            '    printf("%d %d %d %d\\n", file_p.sum(), total(file_qp), table[1].sum(), (int)v + xs[2]);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 12 5 23\n7 56 15 7\n')
+
+    def test_static_arrays_and_pointers_from_braces(self) -> None:
+        'Static arrays from braces keep their storage: a table of names and a running sum'
+        printed = _built_and_run(
+            '// Static arrays from braces keep their storage: a table of names and a running sum\n'
+            '#include <cstdio>\n'
+            'const char *at(int i) { static const char *names[2]{"zero", "one"}; return names[i]; }\n'
+            'int sum() { static int xs[3]{1, 2, 3}; xs[0] += 10; return xs[0] + xs[1] + xs[2]; }\n'
+            'int main() {\n'
+            '    sum();\n'
+            '    int second = sum();\n'
+            '    int third = sum();\n'
+            '    printf("%s %d %d\\n", at(1), second, third);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'one 26 36\n')
+
+    def test_one_built_a_member_at_a_time_outside_a_function_is_refused(self) -> None:
+        # Built from statements, and outside every function there is nowhere
+        # for a statement to go. It reached the C stage as one, and was
+        # reported there as a type name it could not find.
+        with self.assertRaisesRegex(CppTranslationError, "`kept` is a S built from a list outside any function"):
+            with_headers(
+                "#include <string>\n"
+                "struct S { std::string name; int n; };\n"
+                "static S kept = {\"ab\", 4};\n"
+                "int main() { return kept.n; }\n"
+            )
+
+
+class FunctionTypesAreNotCasts(unittest.TestCase):
+    """A pointer to a function is a type: a cast to one, and a parameter that points at one, are not the cast `int(x)`."""
+
+    def test_function_pointer_types_are_not_casts(self) -> None:
+        '`long (*)(void *, int)` and `int (**slot)(int)` are types, not casts - and `double(*it)` still is one'
+        printed = _built_and_run(
+            '// `long (*)(void *, int)` and `int (**slot)(int)` are types, not casts - and `double(*it)` still is one\n'
+            '#include <cstdio>\n'
+            'static long add(void *, int n) { return n + 1; }\n'
+            'static int twice(int n) { return n * 2; }\n'
+            'static void install(int (**slot)(int), int (*with)(int)) { *slot = with; }\n'
+            'int main() {\n'
+            '    void *table[2] = {(void *)add, (void *)twice};\n'
+            '    long (*first)(void *, int) = (long (*)(void *, int))table[0];\n'
+            '    int (*second)(int) = (int (*)(int))table[1];\n'
+            '    int (*slot)(int) = 0;\n'
+            '    install(&slot, second);\n'
+            '    int values[3] = {3, 4, 5};\n'
+            '    int *it = values + 1;\n'
+            '    double half = double(*it) / 8;\n'
+            '    long widened = long(*(it + 1)) * 3;\n'
+            '    printf("%ld %d %d %.2f %ld\\n", first(0, 41), second(5), slot(10), half, widened);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '42 10 20 0.50 15\n')
+
+    def test_a_parameter_pointing_at_a_function_pointer_is_left_as_written(self) -> None:
+        # OpenSSL's `EVP_PKEY_meth_get_init` takes `int (**pinit)(EVP_PKEY_CTX
+        # *ctx)`. With one star allowed for, the declarator was read as a
+        # cast and written `((int)(**pinit))` in the middle of the list.
+        out = translate(
+            "struct Ctx { int n; };\n"
+            "extern \"C\" void get_init(const int *m, int (**pinit)(struct Ctx *ctx));\n"
+            "int main() { return 0; }\n",
+            "p.cpp",
+        )
+        self.assertIn("int (**pinit)(struct Ctx *ctx)", out)
+        self.assertNotIn("((int)(", out)
+
+
+class ReadFromTheScopesAround(unittest.TestCase):
+    """A key, an overload and a string's source read from the scopes around a block: erase by key through a shared_ptr, a map indexed by a char-pointer element."""
+
+    def test_a_key_declared_outside_the_block_chooses_erase(self) -> None:
+        "SidecarBridge's shape: the key is declared by the loop around the block that erases it"
+        printed = _built_and_run(
+            "// SidecarBridge's shape: the key is declared by the loop around the block that erases it\n"
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <memory>\n'
+            '#include <string>\n'
+            'std::string jsonString(const std::string &a, const char *k) { return a + k; }\n'
+            'class Transport {\n'
+            'public:\n'
+            '    struct Session { struct TransferState { long expectedSize = 0; long offset = 0; }; std::map<std::string, TransferState> transfers; bool closed = false; };\n'
+            '    void handle();\n'
+            '};\n'
+            'void Transport::handle() {\n'
+            '    auto session = std::make_shared<Session>();\n'
+            '    auto closeSession = [&] { session->closed = true; };\n'
+            '    session->transfers["xa"].expectedSize = 0;\n'
+            '    session->transfers["xb"].expectedSize = 4;\n'
+            '    std::string all[3] = {"x", "x", "y"};\n'
+            '    std::string kinds[3] = {"complete", "other", "complete"};\n'
+            '    int n = 0;\n'
+            '    while (n < 3) {\n'
+            '        const std::string transfer = all[n];\n'
+            '        const std::string kind = kinds[n];\n'
+            '        n++;\n'
+            '        const std::string transferID = jsonString(transfer, "a");\n'
+            '        if (kind == "other") {\n'
+            '            continue;\n'
+            '        } else if (kind == "complete") {\n'
+            '            auto found = session->transfers.find(transferID);\n'
+            '            if (found == session->transfers.end() || found->second.offset != found->second.expectedSize) {\n'
+            '                continue;\n'
+            '            }\n'
+            '            const long completedSize = found->second.expectedSize;\n'
+            '            const std::string digest = jsonString(transfer, "sha256");\n'
+            '            session->transfers.erase(transferID);\n'
+            '            printf("%ld %s\\n", completedSize, digest.c_str());\n'
+            '        }\n'
+            '    }\n'
+            '    closeSession();\n'
+            '    printf("%d %d\\n", (int)session->transfers.size(), (int)session->closed);\n'
+            '}\n'
+            'int main() { Transport t; t.handle(); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '0 xsha256\n1 1\n')
+
+    def test_a_map_erased_by_key_through_a_shared_ptr(self) -> None:
+        '`session->transfers.erase(id)` through a shared_ptr, after a find, inside a loop with continue'
+        printed = _built_and_run(
+            '// `session->transfers.erase(id)` through a shared_ptr, after a find, inside a loop with continue\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <memory>\n'
+            '#include <string>\n'
+            'struct T { long size = 0; long at = 0; };\n'
+            'struct Session { std::map<std::string, T> transfers; };\n'
+            'int main() {\n'
+            '    auto session = std::make_shared<Session>();\n'
+            '    session->transfers["a"].size = 3;\n'
+            '    session->transfers["b"].size = 4;\n'
+            '    std::string ids[2] = {"a", "c"};\n'
+            '    for (int i = 0; i < 2; i++) {\n'
+            '        const std::string id = ids[i];\n'
+            '        auto found = session->transfers.find(id);\n'
+            '        if (found == session->transfers.end() || found->second.at != 0) {\n'
+            '            continue;\n'
+            '        }\n'
+            '        const long done = found->second.size;\n'
+            '        session->transfers.erase(id);\n'
+            '        printf("%ld %d\\n", done, (int)session->transfers.size());\n'
+            '    }\n'
+            '    size_t gone = session->transfers.erase(std::string("b"));\n'
+            '    printf("%d %d\\n", (int)gone, (int)session->transfers.size());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3 1\n1 0\n')
+
+    def test_a_map_indexed_by_a_char_pointer_element(self) -> None:
+        'a map indexed by an element of a char-pointer array, in a loop the array is declared outside of'
+        printed = _built_and_run(
+            '// a map indexed by an element of a char-pointer array, in a loop the array is declared outside of\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::map<std::string, int> m;\n'
+            '    const char *names[2] = {"a", "b"};\n'
+            '    for (int i = 0; i < 2; i++) m[names[i]] = i + 1;\n'
+            '    printf("%d %d\\n", m["a"], m["b"]);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 2\n')
+
+    def test_a_map_indexed_by_a_pointer_and_an_element(self) -> None:
+        'a map indexed by a char-pointer variable and by an element - both build a string'
+        printed = _built_and_run(
+            '// a map indexed by a char-pointer variable and by an element - both build a string\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'int main() {\n'
+            '    std::map<std::string, int> m;\n'
+            '    const char *one = "a";\n'
+            '    m[one] = 5;\n'
+            '    const char *names[2] = {"a", "b"};\n'
+            '    m[names[1]] = 7;\n'
+            '    printf("%d %d\\n", m["a"], m["b"]);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5 7\n')
+
+    def test_a_shared_ptr_parameter_erases_by_key(self) -> None:
+        'erase by key through a shared_ptr parameter, in a member function, after a find'
+        printed = _built_and_run(
+            '// erase by key through a shared_ptr parameter, in a member function, after a find\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <memory>\n'
+            '#include <string>\n'
+            'struct Session { struct TransferState { long expectedSize = 0; long offset = 0; }; std::map<std::string, TransferState> transfers; };\n'
+            'std::string jsonString(const std::string &a, const char *) { return a + "!"; }\n'
+            'class Transport {\n'
+            'public:\n'
+            '    void loop(std::shared_ptr<Session> session) {\n'
+            '        std::string ids[2] = {"a", "c"};\n'
+            '        for (int i = 0; i < 2; i++) {\n'
+            '            const std::string transferID = ids[i];\n'
+            '            auto found = session->transfers.find(transferID);\n'
+            '            if (found == session->transfers.end() || found->second.offset != found->second.expectedSize) {\n'
+            '                continue;\n'
+            '            }\n'
+            '            const long completedSize = found->second.expectedSize;\n'
+            '            const std::string digest = jsonString(transferID, "sha256");\n'
+            '            session->transfers.erase(transferID);\n'
+            '            printf("%ld %s %d\\n", completedSize, digest.c_str(), (int)session->transfers.size());\n'
+            '        }\n'
+            '    }\n'
+            '};\n'
+            'int main() {\n'
+            '    auto session = std::make_shared<Session>();\n'
+            '    session->transfers["a"].expectedSize = 0;\n'
+            '    session->transfers["b"].expectedSize = 4;\n'
+            '    Transport t;\n'
+            '    t.loop(session);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '0 a! 1\n')
+
+    def test_a_shared_ptrs_map_indexed_by_an_element(self) -> None:
+        'the same through a shared_ptr: s->m[names[i]] builds the key string the map wants'
+        printed = _built_and_run(
+            '// the same through a shared_ptr: s->m[names[i]] builds the key string the map wants\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <memory>\n'
+            '#include <string>\n'
+            'struct S { std::map<std::string, int> m; };\n'
+            'int main() {\n'
+            '    auto s = std::make_shared<S>();\n'
+            '    const char *names[2] = {"a", "b"};\n'
+            '    for (int i = 0; i < 2; i++) s->m[names[i]] = i + 1;\n'
+            '    printf("%d %d\\n", s->m["a"], s->m["b"]);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 2\n')
+
+    def test_a_string_from_an_element_in_a_methods_block(self) -> None:
+        'in a method, a block builds a string from an element of a char-pointer array the method declared'
+        printed = _built_and_run(
+            '// in a method, a block builds a string from an element of a char-pointer array the method declared\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'class Box { public: void run(); };\n'
+            'void Box::run() {\n'
+            '    const char *kinds[2] = {"one", "two"};\n'
+            '    int n = 0;\n'
+            '    {\n'
+            '        const std::string kind = kinds[n];\n'
+            '        n++;\n'
+            '        printf("%s\\n", kind.c_str());\n'
+            '    }\n'
+            '}\n'
+            'int main() { Box b; b.run(); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'one\n')
+
+    def test_erase_reached_every_way(self) -> None:
+        "A map's erase by key and by iterator, reached through a shared_ptr, a raw pointer and the object itself"
+        printed = _built_and_run(
+            "// A map's erase by key and by iterator, reached through a shared_ptr, a raw pointer and the object itself\n"
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <memory>\n'
+            '#include <string>\n'
+            'struct T { long size = 0; };\n'
+            'struct Session { std::map<std::string, T> transfers; };\n'
+            'int main() {\n'
+            '    auto session = std::make_shared<Session>();\n'
+            '    Session plain;\n'
+            '    Session *p = &plain;\n'
+            '    const char *names[4] = {"a", "b", "c", "d"};\n'
+            '    for (int i = 0; i < 4; i++) {\n'
+            '        session->transfers[names[i]].size = i;\n'
+            '        plain.transfers[names[i]].size = i * 10;\n'
+            '    }\n'
+            '    const std::string a = "a";\n'
+            '    std::string b = "b";\n'
+            '    size_t first = session->transfers.erase(a);\n'
+            '    session->transfers.erase(b);\n'
+            '    session->transfers.erase(std::string("zz"));\n'
+            '    auto it = session->transfers.find("c");\n'
+            '    auto next = session->transfers.erase(it);\n'
+            '    p->transfers.erase(a);\n'
+            '    plain.transfers.erase(std::string("d"));\n'
+            '    printf("%d %d %s\\n", (int)first, (int)session->transfers.size(), next->first.c_str());\n'
+            '    printf("%d %ld\\n", (int)plain.transfers.size(), plain.transfers.begin()->second.size);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 1 d\n2 10\n')
+
+    def test_strings_built_from_char_pointers_that_are_not_literals(self) -> None:
+        'strings built from char pointers that are not literals: a variable, an element, a member, three spellings'
+        printed = _built_and_run(
+            '// strings built from char pointers that are not literals: a variable, an element, a member, three spellings\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'struct Named { const char *name; };\n'
+            'int main() {\n'
+            '    const char *kinds[3] = {"complete", "other", "begin"};\n'
+            '    const char *one = "plain";\n'
+            '    Named n{"member"};\n'
+            '    const std::string a = kinds[1];\n'
+            '    std::string b = one;\n'
+            '    std::string c = n.name;\n'
+            '    std::string d(kinds[2]);\n'
+            '    std::string e{kinds[0]};\n'
+            '    printf("%s %s %s %s %s %d\\n", a.c_str(), b.c_str(), c.c_str(), d.c_str(), e.c_str(), (int)(a.size() + e.size()));\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'other plain member begin complete 13\n')
+
+
+class GapsFilledIn(unittest.TestCase):
+    """What was refused and is not: a file-scope aggregate with a method, a template argument worked out, a variable template assigned, a literal's suffix as its type, a vector from a range of anything."""
+
+    def test_a_vector_built_from_a_range_of_anything(self) -> None:
+        "A vector built from a range: char pointers into strings, a set's iterators, an array, another vector, ints into doubles"
+        printed = _built_and_run(
+            "// A vector built from a range: char pointers into strings, a set's iterators, an array, another vector, ints into doubles\n"
+            '#include <iostream>\n'
+            '#include <set>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'int main() {\n'
+            '    const char *raw[3] = {"one", "two", "three"};\n'
+            '    std::vector<std::string> words(raw, raw + 3);\n'
+            '    std::set<int> s = {5, 1, 3};\n'
+            '    std::vector<int> sorted(s.begin(), s.end());\n'
+            '    int xs[4] = {4, 3, 2, 1};\n'
+            '    std::vector<int> copy(xs, xs + 4);\n'
+            '    std::vector<double> widened(copy.begin(), copy.end());\n'
+            '    std::vector<std::string> again(words.begin() + 1, words.end());\n'
+            '    for (const auto &w : words) std::cout << w << " ";\n'
+            '    for (int v : sorted) std::cout << v << " ";\n'
+            '    for (double d : widened) std::cout << d / 2 << " ";\n'
+            '    for (const auto &w : again) std::cout << w << " ";\n'
+            '    std::cout << words.size() + sorted.size() + again.size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'one two three 1 3 5 2 1.5 1 0.5 two three 8\n')
+
+    def test_file_scope_aggregates_with_methods(self) -> None:
+        'File-scope aggregates from brace lists, on structs that have methods: const, static, nested, an array'
+        printed = _built_and_run(
+            '// File-scope aggregates from brace lists, on structs that have methods: const, static, nested, an array\n'
+            '#include <cstdio>\n'
+            'struct P { int a, b; int sum() const { return a + b; } };\n'
+            'struct Q { int x; P p; int total() const { return x + p.sum(); } };\n'
+            'const Q file_q = {1, {5, 6}};\n'
+            'static Q counted = {2, {3, 4}};\n'
+            'const P file_p{3, 4};\n'
+            'Q plain{7, {8, 9}};\n'
+            'const P table[2] = {{1, 2}, {7, 8}};\n'
+            'int main() {\n'
+            '    counted.x += 10;\n'
+            '    printf("%d %d %d %d %d\\n", file_q.total(), counted.total(), file_p.sum(), plain.total(), table[1].sum());\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '12 19 7 24 15\n')
+
+    def test_literal_suffixes_choose_their_type(self) -> None:
+        '`10L` is a long and `10LL` a long long: each chooses its own overload and its own template copy'
+        printed = _built_and_run(
+            '// `10L` is a long and `10LL` a long long: each chooses its own overload and its own template copy\n'
+            '#include <cstdio>\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'const char *kind(int) { return "int"; }\n'
+            'const char *kind(long) { return "long"; }\n'
+            'const char *kind(long long) { return "long long"; }\n'
+            'const char *kind(unsigned) { return "unsigned"; }\n'
+            'const char *kind(unsigned long) { return "unsigned long"; }\n'
+            'const char *kind(unsigned long long) { return "unsigned long long"; }\n'
+            'template <class T> int calls = 0;\n'
+            'template <class T> T twice(T v) { calls<T>++; return v + v; }\n'
+            'int main() {\n'
+            '    printf("%s %s %s %s %s %s\\n", kind(1), kind(1L), kind(1LL), kind(1u), kind(1UL), kind(1ull));\n'
+            '    printf("%s %s %s\\n", kind(0x10L), kind(0x10LL), kind(0b11uL));\n'
+            '    twice(1); twice(2L); twice(3L); twice(4LL);\n'
+            '    printf("%d %d %d\\n", calls<int>, calls<long>, calls<long long>);\n'
+            '    auto a = 7L; auto b = 7LL;\n'
+            '    std::cout << a + b << " " << std::to_string(5L) << " " << std::to_string(6LL) << " " << sizeof(twice(1L)) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'int long long long unsigned unsigned long unsigned long long\nlong long long unsigned long\n1 2 1\n14 5 6 8\n')
+
+    def test_template_arguments_worked_out(self) -> None:
+        'template arguments worked out from an expression: a comparison in parentheses, sizeof, arithmetic'
+        printed = _built_and_run(
+            '// template arguments worked out from an expression: a comparison in parentheses, sizeof, arithmetic\n'
+            '#include <cstdio>\n'
+            '#include <type_traits>\n'
+            'template <bool B> struct Pick { static const int value = 1; };\n'
+            'template <> struct Pick<false> { static const int value = 2; };\n'
+            'template <int N> struct Size { int data[N]; };\n'
+            'int main() {\n'
+            '    std::conditional_t<(sizeof(int) > 2), long, short> a = 5;\n'
+            '    typename std::conditional<(sizeof(char) > 2), long, short>::type b = 6;\n'
+            '    Size<2 + 3> five;\n'
+            '    Size<sizeof(int) * 2> eight;\n'
+            '    printf("%d %d %d %d\\n", (int)sizeof(a), (int)sizeof(b), (int)(sizeof(five) / sizeof(int)), (int)(sizeof(eight) / sizeof(int)));\n'
+            '    printf("%d %d %d\\n", Pick<(1 > 2)>::value, Pick<(3 > 2)>::value, Pick<sizeof(long) == 8>::value);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '8 2 5 8\n2 1 1\n')
+
+    def test_variable_templates_that_are_assigned(self) -> None:
+        'a variable template that is assigned: one object for each set of arguments'
+        printed = _built_and_run(
+            '// a variable template that is assigned: one object for each set of arguments\n'
+            '#include <cstdio>\n'
+            'template <class T> T total = T(0);\n'
+            'template <class T> int count_of = 0;\n'
+            'template <class T, int N> T scaled = T(N) * 2;\n'
+            'template <class T> void add(T v) { total<T> += v; count_of<T>++; }\n'
+            'int main() {\n'
+            '    add(3); add(4); add(1.5); add(2.5); add(10L);\n'
+            '    total<int> += 100;\n'
+            '    scaled<double, 3> += 0.5;\n'
+            '    printf("%d %d %.1f %d %ld %d\\n", total<int>, count_of<int>, total<double>, count_of<double>, total<long>, count_of<long>);\n'
+            '    printf("%.1f %d %d\\n", scaled<double, 3>, scaled<int, 4>, scaled<int, 5>);\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '107 2 4.0 2 10 1\n6.5 8 10\n')
+
+    def test_a_refusal_names_the_line_it_was_written_on(self) -> None:
+        # Counted in the pasted unit, a program of five lines under
+        # `#include <string>` was refused on line 1093.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "kept.cpp"
+            path.write_text(
+                "#include <string>\n"
+                "struct S { std::string name; int n; };\n"
+                "\n"
+                "static S kept = {\"ab\", 4};\n"
+                "int main() { return kept.n; }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(CppTranslationError) as caught:
+                translate_unity((path,), (), "darwin-arm64")
+        self.assertEqual(caught.exception.line, 4)
+        self.assertEqual(Path(caught.exception.filename).name, "kept.cpp")
+
+    def test_an_unnamed_parameter_of_two_words_is_all_type(self) -> None:
+        out = translate(
+            "const char *kind(long) { return \"l\"; }\n"
+            "const char *kind(long long) { return \"ll\"; }\n"
+            "const char *kind(unsigned) { return \"u\"; }\n"
+            "const char *kind(unsigned long) { return \"ul\"; }\n"
+            "int main() { return kind(1L)[0] + kind(1LL)[0]; }\n",
+            "k.cpp",
+        )
+        self.assertIn("kind__1__long(1L)", out)
+        self.assertIn("kind__1__long_long(1LL)", out)
+
+    def test_arguments_reach_main_on_windows(self) -> None:
+        # Refused by name before: Windows hands a program no arguments, so
+        # the `main` it starts splits the command line and calls this one.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "args.cpp"
+            path.write_text(
+                "#include <iostream>\n#include <string>\n#include <vector>\n"
+                "int main(int argc, char **argv) {\n"
+                "    std::vector<std::string> args(argv, argv + argc);\n"
+                "    for (const auto &a : args) std::cout << a << \"\\n\";\n"
+                "    return argc;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for target in ("windows-x86_64", "windows-arm64"):
+                built = Path(scratch) / f"args-{target}.exe"
+                compile_c_native(path, built, target=target, clean=True)
+                self.assertIn(b"GetCommandLineA", built.read_bytes())

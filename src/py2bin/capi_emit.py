@@ -6054,10 +6054,10 @@ class CApiEmitter:
             for element in target.elts[star + 1 :]
         ):
             raise self.fail(target, "two starred names in one unpacking")
-        for element in target.elts:
-            plain = element.value if isinstance(element, ast.Starred) else element
-            if not isinstance(plain, ast.Name):
-                raise self.fail(target, "unpacking binds plain names here")
+        # Each is bound the way any target is - a name, an attribute, a
+        # subscript, a tuple of its own. Held to plain names, `first, *rest =
+        # row` could not be written inside a generator at all: its names are
+        # attributes of the generator there.
         before, after = star, len(target.elts) - star - 1
         maker = self.builtin("list", indent)
         items = self.temporary()
@@ -7650,9 +7650,12 @@ class CApiEmitter:
 
         index = len(self.method_table)
         c_name = f"_closure{index}_{label}"
+        # What the object answers `__name__` with. A lambda's is `<lambda>`,
+        # brackets and all; `lambda` is only what its C function is called.
+        shown = "<lambda>" if isinstance(node, ast.Lambda) else label
         self.method_table.append(
-            (c_name, label, _text_signature(
-                label, node.args, _own_doc(node)
+            (c_name, shown, _text_signature(
+                shown, node.args, _own_doc(node)
             ))
         )
 

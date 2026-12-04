@@ -25,6 +25,8 @@ VETTED = [
     "getpid", "getppid", "getuid", "getgid", "abs", "labs", "strlen",
     "exit",
     "pow", "fmod", "hypot", "atan2", "copysign", "ldexp",
+    # The rest of <math.h>: one double in, one out - or two in.
+    "log10", "asin", "acos", "atan", "sinh", "cosh", "tanh", "log2", "exp2", "cbrt", "expm1", "log1p", "asinh", "acosh", "atanh", "erf", "erfc", "tgamma", "lgamma", "rint", "nearbyint", "logb", "fmax", "fmin", "fdim", "remainder", "nextafter",
     # A monotonic clock, which is what `<chrono>` is. Reading the time is
     # the one thing a program cannot work out for itself.
     "clock_gettime",
@@ -157,6 +159,7 @@ _LIBC_SYMBOLS = frozenset(
         "getpid", "getppid", "getuid", "getgid", "abs", "labs", "strlen",
         "exit",
         "pow", "fmod", "hypot", "atan2", "copysign", "ldexp",
+        "log10", "asin", "acos", "atan", "sinh", "cosh", "tanh", "log2", "exp2", "cbrt", "expm1", "log1p", "asinh", "acosh", "atanh", "erf", "erfc", "tgamma", "lgamma", "rint", "nearbyint", "logb", "fmax", "fmin", "fdim", "remainder", "nextafter",
         "clock_gettime",
         "pthread_create", "pthread_join", "pthread_self", "usleep",
     }
@@ -229,6 +232,35 @@ def symbol_library(symbol: str) -> str | None:
 WINDOWS_KERNEL = "KERNEL32.dll"
 WINDOWS_C_RUNTIME = "msvcrt.dll"
 
+#: What C99 added to <math.h>, which `msvcrt.dll` - C89's runtime - does not
+#: export. The Universal C Runtime does, and is part of every Windows from 10
+#: on; it is also what MSVC's own build of the same program calls.
+WINDOWS_UNIVERSAL_RUNTIME = "ucrtbase.dll"
+_C99_MATH = frozenset(
+    {
+        "acosh",
+        "asinh",
+        "atanh",
+        "cbrt",
+        "erf",
+        "erfc",
+        "exp2",
+        "expm1",
+        "fdim",
+        "fmax",
+        "fmin",
+        "lgamma",
+        "log1p",
+        "log2",
+        "logb",
+        "nearbyint",
+        "nextafter",
+        "remainder",
+        "rint",
+        "tgamma",
+    }
+)
+
 
 def windows_symbol_library(symbol: str, python_dll: str) -> str:
     """Which DLL a vetted symbol is imported from.
@@ -249,6 +281,8 @@ def windows_symbol_library(symbol: str, python_dll: str) -> str:
     api = _windows_api()
     if symbol in api:
         return api[symbol]
+    if symbol in _C99_MATH:
+        return WINDOWS_UNIVERSAL_RUNTIME
     if symbol in _LIBC_SYMBOLS:
         return WINDOWS_C_RUNTIME
     return python_dll

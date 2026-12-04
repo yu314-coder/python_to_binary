@@ -74,6 +74,61 @@ del _name, _function
 _libc.ldexp.restype = ctypes.c_double
 _libc.ldexp.argtypes = (ctypes.c_double, ctypes.c_int)
 
+# The rest of <math.h>. Where the C library is not also the math library -
+# glibc keeps these in libm - they are looked for there.
+_libm = _libc
+if not hasattr(_libc, "log10"):
+    _libm = ctypes.CDLL(ctypes.util.find_library("m") or "libm.so.6")
+
+
+def _bound_double(name: str, arity: int):
+    function = getattr(_libm, name)
+    function.restype = ctypes.c_double
+    function.argtypes = (ctypes.c_double,) * arity
+
+    # Its parameters spelled out, one per argument the C function takes:
+    # the shim is the same ABI claim as the vetted table, and `*values`
+    # would take anything - the table's two arguments or a mistaken one.
+    if arity == 1:
+        def bound(x: float) -> float:
+            return float(function(float(x)))
+    else:
+        def bound(x: float, y: float) -> float:
+            return float(function(float(x), float(y)))
+
+    bound.__name__ = name
+    bound.__doc__ = f"C ``{name}``, from the platform's own math library."
+    return bound
+
+
+log10 = _bound_double("log10", 1)
+asin = _bound_double("asin", 1)
+acos = _bound_double("acos", 1)
+atan = _bound_double("atan", 1)
+sinh = _bound_double("sinh", 1)
+cosh = _bound_double("cosh", 1)
+tanh = _bound_double("tanh", 1)
+log2 = _bound_double("log2", 1)
+exp2 = _bound_double("exp2", 1)
+cbrt = _bound_double("cbrt", 1)
+expm1 = _bound_double("expm1", 1)
+log1p = _bound_double("log1p", 1)
+asinh = _bound_double("asinh", 1)
+acosh = _bound_double("acosh", 1)
+atanh = _bound_double("atanh", 1)
+erf = _bound_double("erf", 1)
+erfc = _bound_double("erfc", 1)
+tgamma = _bound_double("tgamma", 1)
+lgamma = _bound_double("lgamma", 1)
+rint = _bound_double("rint", 1)
+nearbyint = _bound_double("nearbyint", 1)
+logb = _bound_double("logb", 1)
+fmax = _bound_double("fmax", 2)
+fmin = _bound_double("fmin", 2)
+fdim = _bound_double("fdim", 2)
+remainder = _bound_double("remainder", 2)
+nextafter = _bound_double("nextafter", 2)
+
 
 class _Timespec(ctypes.Structure):
     """What POSIX `clock_gettime` writes: whole seconds and nanoseconds."""

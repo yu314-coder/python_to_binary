@@ -96,5 +96,54 @@ class LinuxDynamicTests(unittest.TestCase):
         )
 
 
+def _needed(data: bytes) -> "list[str]":
+    """The DT_NEEDED names of a dynamically linked image."""
+
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    segments = [
+        struct.unpack_from("<IIQQQQQQ", data, phoff + index * phentsize)
+        for index in range(phnum)
+    ]
+    dynamic = next(s for s in segments if s[0] == 2)
+    _k, _f, offset, _va, _pa, filesz, _m, _a = dynamic
+    strtab = strsz = None
+    needed = []
+    for step in range(0, filesz, 16):
+        tag, value = struct.unpack_from("<Qq", data, offset + step)
+        if tag == 5:
+            strtab = value
+        elif tag == 10:
+            strsz = value
+        elif tag == 1:
+            needed.append(value)
+        elif tag == 0:
+            break
+    base = min(s[3] for s in segments if s[0] == 1)
+    table = data[strtab - base:strtab - base + strsz]
+    return [table[at:table.index(b"\0", at)].decode() for at in needed]
+
+
+class ACProgramNeedsNoInterpreter(unittest.TestCase):
+    def test_an_angle_does_not_ask_for_python(self):
+        # Every program that called out at all named libpython, so one that
+        # took an arc tangent would not start where that Python is not
+        # installed.
+        with tempfile.TemporaryDirectory() as directory:
+            room = Path(directory)
+            entry = room / "program.cpp"
+            entry.write_text(
+                "#include <cstdio>\n#include <cmath>\n"
+                "int main() { printf(\"%.3f\\n\", std::atan2(1.0, 1.0)); return 0; }\n"
+            )
+            output = room / "program"
+            compile_c_native(entry, output, target="linux-x86_64", clean=True)
+            names = _needed(output.read_bytes())
+        self.assertIn("libm.so.6", names)
+        self.assertFalse(
+            any(name.startswith("libpython") for name in names), names
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

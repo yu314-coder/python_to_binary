@@ -96,6 +96,7 @@ from .native.ir import (
     MAXIMUM_STACK_SLOTS,
     BitsFloat,
     Call as IRCall,
+    EntryArguments,
     CStringConstant,
     Exit,
     ExitValue,
@@ -447,6 +448,20 @@ class Lexer:
             if self.index == digits:
                 self.error("hexadecimal integer needs at least one digit", line, column)
             value = int(self.source[start : self.index], 16)
+        elif self.startswith("0b") or self.startswith("0B"):
+            # C23's binary constant, and GCC's and Clang's long before it - the
+            # spelling C++14 gave the same thing, which is how one reaches
+            # here. Typed as a hexadecimal one is: the first of int, unsigned
+            # int, long and the rest that holds it.
+            radix = 2
+            self.advance()
+            self.advance()
+            digits = self.index
+            while self.index < len(self.source) and self.source[self.index] in "01":
+                self.advance()
+            if self.index == digits:
+                self.error("binary integer needs at least one digit", line, column)
+            value = int(self.source[digits : self.index], 2)
         else:
             while self.index < len(self.source) and self.source[self.index].isdigit():
                 self.advance()
@@ -4381,6 +4396,73 @@ def _is_link_constant(expression: object) -> bool:
     return False
 
 
+def _folded_arithmetic(expression: object) -> object:
+    """An arithmetic constant expression worked out, where it is one.
+
+    `double g = 3;` and `double h = (double)7 / 2;` are constants by C11
+    6.6p8 - an integer constant converted, arithmetic between constants - and
+    reached here as a conversion and a division still to be run, so the
+    plainest floating initialiser a file can write was refused as not
+    constant. Only the conversions and the four operations, on what is
+    already a constant; anything else is handed back as it came.
+    """
+
+    if isinstance(expression, IntToFloat):
+        inner = _folded_arithmetic(expression.value)
+        if isinstance(inner, IntConstant):
+            value = inner.value
+            if not expression.signed:
+                value &= (1 << 64) - 1
+            return FloatConstant(float(value))
+        return expression
+    if isinstance(expression, FloatToInt):
+        inner = _folded_arithmetic(expression.value)
+        if (
+            isinstance(inner, FloatConstant)
+            and inner.value == inner.value
+            and abs(inner.value) < 2.0 ** 63
+        ):
+            return IntConstant(int(inner.value))
+        return expression
+    if isinstance(expression, FloatUnary) and expression.operator == "neg":
+        inner = _folded_arithmetic(expression.operand)
+        if isinstance(inner, FloatConstant):
+            return FloatConstant(-inner.value)
+        return expression
+    if isinstance(expression, FloatBinary) and expression.operator in {
+        "add", "sub", "mul", "div",
+    }:
+        left = _folded_arithmetic(expression.left)
+        right = _folded_arithmetic(expression.right)
+        if isinstance(left, FloatConstant) and isinstance(right, FloatConstant):
+            if expression.operator == "add":
+                return FloatConstant(left.value + right.value)
+            if expression.operator == "sub":
+                return FloatConstant(left.value - right.value)
+            if expression.operator == "mul":
+                return FloatConstant(left.value * right.value)
+            if right.value != 0.0:
+                return FloatConstant(left.value / right.value)
+        return expression
+    if isinstance(expression, BitsFloat):
+        # A value rounded to `float` and read back: the same number, at the
+        # precision a float holds.
+        inner = expression.value
+        if isinstance(inner, FloatBits) and inner.size == expression.size == 4:
+            held = _folded_arithmetic(inner.value)
+            if isinstance(held, FloatConstant):
+                import struct
+
+                try:
+                    return FloatConstant(
+                        struct.unpack("<f", struct.pack("<f", held.value))[0]
+                    )
+                except OverflowError:
+                    return expression
+        return expression
+    return expression
+
+
 def _contains_call(value: object) -> bool:
     """True when an IR expression embeds a call, so re-emitting it would repeat it.
 
@@ -4699,6 +4781,9 @@ class Lowerer:
         self.float_entry: str | None = None
         self.float_dispatch: str | None = None
         self.float_returns: list[tuple[int, str]] = []
+        # And the writers that put what it built where each conversion goes:
+        # one per destination, each with its entry, dispatch and sites.
+        self.float_writers: "dict[tuple[str, int], tuple[str, str, list[tuple[int, str]]]]" = {}
         # Real calls: every function reached from main, lowered once into its
         # own IR body, plus the set currently being lowered so a call that
         # arrives while its own body is still open (that is, recursion) emits a
@@ -7311,6 +7396,7 @@ class Lowerer:
             self.float_entry,
             self.float_dispatch,
             self.float_returns,
+            self.float_writers,
             self.break_targets,
             self.continue_targets,
             self.switches,
@@ -7328,6 +7414,7 @@ class Lowerer:
         self.float_entry = None
         self.float_dispatch = None
         self.float_returns = []
+        self.float_writers = {}
         self.break_targets = []
         self.continue_targets = []
         self.switches = []
@@ -7394,6 +7481,7 @@ class Lowerer:
                 self.float_entry,
                 self.float_dispatch,
                 self.float_returns,
+                self.float_writers,
                 self.break_targets,
                 self.continue_targets,
                 self.switches,
@@ -7827,6 +7915,8 @@ class Lowerer:
         finally:
             emitted = self.operations
             self.operations = saved_operations
+        if not emitted:
+            converted = _folded_arithmetic(converted)
         if emitted or not _is_link_constant(converted):
             self.error(
                 f"{what} must be a constant expression: it initializes an object "
@@ -8715,7 +8805,9 @@ class Lowerer:
         conversions = [payload for kind, payload in segments if kind != "text"]
         # A `%*d` wants two: the width and then the value.
         expected = sum(
-            2 if one[4] is _FROM_AN_ARGUMENT else 1 for one in conversions
+            (2 if one[4] is _FROM_AN_ARGUMENT else 1)
+            + (1 if one[2] is _FROM_AN_ARGUMENT else 0)
+            for one in conversions
         )
         if expected != len(arguments):
             self.error(
@@ -8745,6 +8837,18 @@ class Lowerer:
                 # Pinned in a slot like every other argument, so evaluating a
                 # later one cannot change the width this conversion pads to.
                 width = self.materialize(self.fit(given.expr, INT))
+            if precision is _FROM_AN_ARGUMENT:
+                # After the width and before the value, which is C's order.
+                asked = arguments[at]
+                at += 1
+                given = self.rvalue(asked)
+                if not is_integer(given.ctype):
+                    self.error(
+                        "a precision given as '*' is read from an int "
+                        f"argument, not from {given.ctype}",
+                        asked.token,
+                    )
+                precision = self.materialize(self.fit(given.expr, INT))
             argument = arguments[at]
             at += 1
             value = self.rvalue(argument)
@@ -8904,15 +9008,23 @@ class Lowerer:
                     "formatting itself and writes no 0x or 0 prefix",
                     literal.token,
                 )
-            precision: int | None = None
+            precision: "int | _FromAnArgument | None" = None
             if position < len(data) and data[position] == 0x2E:  # '.'
                 position += 1
-                figures = ""
-                while position < len(data) and chr(data[position]).isdigit():
-                    figures += chr(data[position])
+                if position < len(data) and chr(data[position]) == "*":
+                    # `%.*f`: the precision is the argument before the
+                    # value, as a width given as `*` is. The formatter takes
+                    # its precision from a slot already, so the number is
+                    # again the only thing that waits for run time.
                     position += 1
-                # C reads an omitted precision after the period as zero.
-                precision = int(figures) if figures else 0
+                    precision = _FROM_AN_ARGUMENT
+                else:
+                    figures = ""
+                    while position < len(data) and chr(data[position]).isdigit():
+                        figures += chr(data[position])
+                        position += 1
+                    # C reads an omitted precision after the period as zero.
+                    precision = int(figures) if figures else 0
             length = ""
             while position < len(data) and chr(data[position]) in "hlzjtL":
                 length += chr(data[position])
@@ -8937,7 +9049,7 @@ class Lowerer:
                     )
                 if precision is None:
                     precision = 6
-                if precision > _MAXIMUM_PRECISION:
+                if isinstance(precision, int) and precision > _MAXIMUM_PRECISION:
                     self.error(
                         f"printf precision {precision} is beyond the "
                         f"{_MAXIMUM_PRECISION} py2bin implements; the formatter "
@@ -9034,6 +9146,12 @@ class Lowerer:
         "roundup",
         "surviving",
         "written",
+        # Where the writer for a buffer writes: the `snprintf` call's own
+        # buffer, room and count, handed over and the count handed back.
+        "sink_buffer",
+        "sink_limit",
+        "sink_count",
+        "field_back",
         "decimal_exponent",
         "count",
         "position",
@@ -9085,14 +9203,19 @@ class Lowerer:
         self.emit(
             Store(scratch["mode"], IntConstant({"f": 0, "e": 1, "g": 2}[kind]))
         )
-        self.emit(Store(scratch["given"], IntConstant(precision)))
-        self.emit(Store(scratch["field"], IntConstant(width)))
+        if isinstance(precision, int):
+            self.emit(Store(scratch["given"], IntConstant(precision)))
+        else:
+            self.emit_precision_given(precision, scratch)
+        self.emit(Store(scratch["field"], _width_of(width)))
         self.emit(
             Store(
                 scratch["align"],
                 IntConstant(1 if "-" in flags else (2 if "0" in flags else 0)),
             )
         )
+        if not isinstance(width, int):
+            self.emit_field_given(scratch)
         self.emit(
             Store(
                 scratch["positive"],
@@ -9100,9 +9223,21 @@ class Lowerer:
             )
         )
         # C reads a %g precision of zero as one significant digit.
-        self.emit(
-            Store(scratch["figures_asked"], IntConstant(max(1, precision)))
-        )
+        if isinstance(precision, int):
+            self.emit(
+                Store(scratch["figures_asked"], IntConstant(max(1, precision)))
+            )
+        else:
+            asked = scratch["figures_asked"]
+            self.emit(Store(asked, IntLoad(scratch["given"])))
+            some = self.new_label("fp_figures_some")
+            self.emit(
+                JumpIfFalse(
+                    IntCompare("lt", IntLoad(scratch["given"]), IntConstant(1)), some
+                )
+            )
+            self.emit(Store(asked, IntConstant(1)))
+            self.emit(Label(some))
         self.emit(
             Store(
                 scratch["upper"],
@@ -9115,6 +9250,141 @@ class Lowerer:
         self.emit(Jump(self.float_entry))
         self.emit(Label(back))
         self.float_returns.append((identifier, back))
+        self.emit_float_written(scratch)
+
+    def emit_field_given(self, scratch) -> None:
+        """A width handed over as an argument, settled into the formatter's slots.
+
+        C11 7.21.6.1p5: a negative one is the `-` flag and the width without
+        its sign. Stored as it was, the slot took the expression itself for a
+        number. One wider than the formatter's frame stops the program, for
+        the reason a precision does.
+        """
+
+        field = scratch["field"]
+        positive = self.new_label("fp_field_positive")
+        self.emit(
+            JumpIfFalse(IntCompare("lt", IntLoad(field), IntConstant(0)), positive)
+        )
+        self.emit(Store(field, _binary("sub", IntConstant(0), IntLoad(field))))
+        self.emit(Store(scratch["align"], IntConstant(1)))
+        self.emit(Label(positive))
+        within = self.new_label("fp_field_within")
+        self.emit(
+            JumpIfFalse(
+                IntCompare("gt", IntLoad(field), IntConstant(_MAXIMUM_FIELD)), within
+            )
+        )
+        self.emit(
+            Write(
+                (
+                    f"py2bin: a printf field wider than {_MAXIMUM_FIELD} was "
+                    "asked for at run time; the formatter builds its answer in "
+                    "a frame that holds no more\n"
+                ).encode(),
+                2,
+            )
+        )
+        self.emit(ExitValue(IntConstant(_ABORT_STATUS)))
+        self.emit(Label(within))
+
+    def emit_precision_given(self, precision: IntExpression, scratch) -> None:
+        """A precision handed over as an argument, settled into the formatter's slot.
+
+        C11 7.21.6.1p5: a negative one is taken as if none were given, which
+        for these conversions is six. One past what the formatter's frame
+        holds stops the program and says so - it was asked for at run time,
+        so that is the only time it can be refused, and printing fewer digits
+        than were asked for would be a different answer given in silence.
+        """
+
+        given = scratch["given"]
+        self.emit(Store(given, precision))
+        settled = self.new_label("fp_given_settled")
+        self.emit(
+            JumpIfFalse(IntCompare("lt", IntLoad(given), IntConstant(0)), settled)
+        )
+        self.emit(Store(given, IntConstant(6)))
+        self.emit(Label(settled))
+        within = self.new_label("fp_given_within")
+        self.emit(
+            JumpIfFalse(
+                IntCompare("gt", IntLoad(given), IntConstant(_MAXIMUM_PRECISION)),
+                within,
+            )
+        )
+        self.emit(
+            Write(
+                (
+                    f"py2bin: a printf precision of more than {_MAXIMUM_PRECISION} "
+                    "was asked for at run time; the formatter builds its "
+                    "answer in a frame that holds no more\n"
+                ).encode(),
+                2,
+            )
+        )
+        self.emit(ExitValue(IntConstant(_ABORT_STATUS)))
+        self.emit(Label(within))
+
+    def emit_float_written(self, scratch: "dict[str, int]") -> None:
+        """Write the text the formatter built to where this conversion goes.
+
+        Through the writer for that place - standard output, standard error,
+        or a buffer of the width this sink has - which is written out once per
+        function and jumped into like the formatter. A buffer's slots are the
+        call's own, so they are handed over in shared ones and the count taken
+        back after: one writer serves every `snprintf` in the function.
+        """
+
+        if self.sink is not None:
+            key: "tuple[str, int]" = ("sink", self.sink_width)
+            buffer, limit, count = self.sink
+            self.emit(Store(scratch["sink_buffer"], IntLoad(buffer)))
+            self.emit(Store(scratch["sink_limit"], IntLoad(limit)))
+            self.emit(Store(scratch["sink_count"], IntLoad(count)))
+        else:
+            key = ("fd", self.out_fd)
+        if key not in self.float_writers:
+            self.emit_float_writer(key)
+        entry, _dispatch, returns = self.float_writers[key]
+        identifier = len(returns)
+        back = self.new_label("fp_written")
+        self.emit(Store(scratch["field_back"], IntConstant(identifier)))
+        self.emit(Jump(entry))
+        self.emit(Label(back))
+        returns.append((identifier, back))
+        if self.sink is not None:
+            self.emit(Store(count, IntLoad(scratch["sink_count"])))
+
+    def emit_float_writer(self, key: "tuple[str, int]") -> None:
+        """Emit the shared writer for one place a float may go, jumped over."""
+
+        skip = self.new_label("fp_writer_skip")
+        self.emit(Jump(skip))
+        entry = self.new_label("fp_writer")
+        dispatch = self.new_label("fp_writer_dispatch")
+        self.emit(Label(entry))
+        scratch = self.float_scratch
+        held = (self.sink, self.out_fd, self.sink_width)
+        try:
+            if key[0] == "sink":
+                self.sink = (
+                    scratch["sink_buffer"], scratch["sink_limit"], scratch["sink_count"]
+                )
+                self.sink_width = key[1]
+            else:
+                self.sink = None
+                self.out_fd = key[1]
+            _digits, text_slot, _scratch = self.float_buffers()
+            self.emit_float_field(SlotAddress(text_slot), scratch["written"])
+        finally:
+            self.sink, self.out_fd, self.sink_width = held
+        # What the writer worked in outlives the statement that emitted it,
+        # for the reason the formatter's does.
+        self.reserved_slots = self.stack_slots
+        self.emit(Jump(dispatch))
+        self.emit(Label(skip))
+        self.float_writers[key] = (entry, dispatch, [])
 
     def emit_float_dispatch(self) -> None:
         """Close a body's shared formatter by returning to each of its sites.
@@ -9124,6 +9394,19 @@ class Lowerer:
         identifiers below.
         """
 
+        for _entry, written, returns in self.float_writers.values():
+            if not returns:
+                continue
+            chosen = self.float_scratch["field_back"]
+            self.emit(Label(written))
+            for identifier, target in returns:
+                self.emit(
+                    JumpIfFalse(
+                        IntCompare("ne", IntLoad(chosen), IntConstant(identifier)),
+                        target,
+                    )
+                )
+            self.emit(Jump(returns[-1][1]))
         if self.float_entry is None or not self.float_returns:
             return
         assert self.float_dispatch is not None
@@ -9786,7 +10069,12 @@ class Lowerer:
         self.emit(Label(plain))
 
         self.emit(Label(emit_text))
-        self.emit_float_field(text, written)
+        # The text is written out at each call site, after the jump back, and
+        # not here: where it goes - standard output, standard error, or the
+        # buffer one `snprintf` was handed - is the site's, and code written
+        # here once was written for the first site only. Every later float in
+        # the same function went to that site's buffer and its count: in
+        # `snprintf(b, n, "%g", x); printf("%g", y);` the `y` was never seen.
 
     def emit_float_field(self, text: IntExpression, written: int) -> None:
         """Write the formatted number, with the sign and padding it was given.
@@ -10208,9 +10496,11 @@ class Lowerer:
             raise CCompileError(
                 self.filename, 1, 1, "this translation unit has no int main(void)"
             )
-        if main.result != INT or main.parameters:
+        if main.result != INT or len(main.parameters) not in (0, 2):
             self.error(
-                "the entry point must have the exact form int main(void)", main.token
+                "the entry point must have the form int main(void) or "
+                "int main(int argc, char **argv)",
+                main.token,
             )
         if main.body is None:
             self.error(
@@ -10218,6 +10508,34 @@ class Lowerer:
                 main.token,
             )
         self.scopes.append({})
+        # `int main(int argc, char **argv)`: the count and the vector, read
+        # where the kernel or the loader left them before anything else runs.
+        # Refused where nothing leaves them: a Windows program is started with
+        # neither, and reads its command line from the system as one string.
+        captured = None
+        if main.parameters:
+            (count_type, count_name), (vector_type, vector_name) = main.parameters
+            if not (
+                is_integer(count_type)
+                and isinstance(vector_type, PointerType)
+                and isinstance(vector_type.target, PointerType)
+                and _is_character(vector_type.target.target)
+            ):
+                self.error(
+                    "the entry point must have the form int main(void) or "
+                    "int main(int argc, char **argv)",
+                    main.token,
+                )
+            if self.target.startswith("windows-"):
+                self.error(
+                    "main(int argc, char **argv) on Windows is not implemented: "
+                    "a Windows program is not handed its arguments at entry, and "
+                    "reads its command line from the system as one string",
+                    main.token,
+                )
+            count = self.declare(count_name, count_type, main.token)
+            vector = self.declare(vector_name, vector_type, main.token)
+            captured = EntryArguments(count.slot, vector.slot)
         # Before main's first statement: C11 5.1.2p1 gives every object with
         # static storage duration its initial value before the program starts.
         self.declare_globals()
@@ -10234,6 +10552,10 @@ class Lowerer:
         # After the exit, so nothing can fall into it.
         self.emit_float_dispatch()
         self.scopes.pop()
+        if captured is not None:
+            # First of all: anything before it may have overwritten what it
+            # reads. Placed last, so nothing put at the front later moves it.
+            self.operations.insert(0, captured)
         return Module(
             self.operations,
             self.peak_slots,

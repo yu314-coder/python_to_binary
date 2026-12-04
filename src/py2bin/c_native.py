@@ -1368,6 +1368,121 @@ def _with_windows_entry(source: str, target: str) -> "tuple[str, bool]":
     ), True
 
 
+#: `int main(int argc, char **argv) {` - the head of an entry point that
+#: takes its arguments, in either spelling of the vector.
+_ENTRY_WITH_ARGUMENTS = re.compile(
+    r"(?m)^([ \t]*)int[ \t\r\n]+main[ \t]*\([ \t]*int[ \t]+[A-Za-z_]\w*[ \t]*,[ \t]*"
+    r"(?:const[ \t]+)?char[ \t]*(?:const[ \t]*)?"
+    r"(?:\*[ \t]*(?:const[ \t]*)?\*[ \t]*(?:const[ \t]*)?[A-Za-z_]\w*"
+    r"|\*[ \t]*[A-Za-z_]\w*[ \t]*\[[ \t]*\])[ \t]*\)"
+)
+
+#: What the program's own `main` is called once py2bin has written the one
+#: Windows starts.
+_USER_ENTRY = "__py2bin_main_with_arguments"
+
+#: The C that splits a Windows command line the way the C runtime does, and
+#: the `main` that hands the pieces on. The rules are the documented ones:
+#: the program's name ends at its closing quote or at the first space; after
+#: it, 2n backslashes before a quote are n and the quote opens or closes,
+#: 2n+1 are n and a quote that is kept, and `""` inside quotes is one quote.
+_WINDOWS_ARGUMENTS = r"""
+/* Written by py2bin: a Windows program is started with no arguments and
+   reads its command line from the system as one string. */
+extern char *GetCommandLineA(void);
+static char __py2bin_argument_text[32768];
+static char *__py2bin_argument_vector[2050];
+static int __py2bin_split_command_line(const char *__line) {
+    int __count = 0;
+    int __out = 0;
+    int __i = 0;
+    int __quoted = 0;
+    int __slashes;
+    int __limit = 32766;
+    __py2bin_argument_vector[__count] = &__py2bin_argument_text[__out];
+    __count = __count + 1;
+    if (__line[__i] == '"') {
+        __i = __i + 1;
+        while (__line[__i] != 0 && __line[__i] != '"' && __out < __limit) {
+            __py2bin_argument_text[__out] = __line[__i]; __out = __out + 1; __i = __i + 1;
+        }
+        if (__line[__i] == '"') { __i = __i + 1; }
+    } else {
+        while (__line[__i] != 0 && __line[__i] != ' ' && __line[__i] != '\t' && __out < __limit) {
+            __py2bin_argument_text[__out] = __line[__i]; __out = __out + 1; __i = __i + 1;
+        }
+    }
+    __py2bin_argument_text[__out] = 0; __out = __out + 1;
+    while (1) {
+        while (__line[__i] == ' ' || __line[__i] == '\t') { __i = __i + 1; }
+        if (__line[__i] == 0 || __count >= 2048 || __out >= __limit) { break; }
+        __py2bin_argument_vector[__count] = &__py2bin_argument_text[__out];
+        __count = __count + 1;
+        __quoted = 0;
+        while (__line[__i] != 0 && __out < __limit) {
+            if (!__quoted && (__line[__i] == ' ' || __line[__i] == '\t')) { break; }
+            __slashes = 0;
+            while (__line[__i] == '\\') { __slashes = __slashes + 1; __i = __i + 1; }
+            if (__line[__i] == '"') {
+                while (__slashes >= 2 && __out < __limit) {
+                    __py2bin_argument_text[__out] = '\\'; __out = __out + 1; __slashes = __slashes - 2;
+                }
+                if (__slashes == 1) {
+                    __py2bin_argument_text[__out] = '"'; __out = __out + 1;
+                } else if (__quoted && __line[__i + 1] == '"') {
+                    __py2bin_argument_text[__out] = '"'; __out = __out + 1; __i = __i + 1;
+                } else {
+                    __quoted = !__quoted;
+                }
+                __i = __i + 1;
+            } else {
+                while (__slashes > 0 && __out < __limit) {
+                    __py2bin_argument_text[__out] = '\\'; __out = __out + 1; __slashes = __slashes - 1;
+                }
+                if (__line[__i] == 0) { break; }
+                if (!__quoted && (__line[__i] == ' ' || __line[__i] == '\t')) { break; }
+                __py2bin_argument_text[__out] = __line[__i]; __out = __out + 1; __i = __i + 1;
+            }
+        }
+        __py2bin_argument_text[__out] = 0; __out = __out + 1;
+    }
+    __py2bin_argument_vector[__count] = 0;
+    return __count;
+}
+int main(void) {
+    int __count = __py2bin_split_command_line(GetCommandLineA());
+    return __py2bin_main_with_arguments(__count, __py2bin_argument_vector);
+}
+"""
+
+
+def _with_windows_arguments(source: str, target: str) -> str:
+    """Give `int main(int argc, char **argv)` its arguments on Windows.
+
+    The kernel leaves a count and a vector where a program starts on every
+    other machine, and on Windows it leaves nothing: the command line is one
+    string the program asks for. The C runtime a toolchain links in asks,
+    splits it, and calls `main`. py2bin has no such library, so the same
+    thing is written here in C: the program's `main` keeps its body under
+    another name, and the `main` Windows starts splits the line and calls it.
+    On the line it was written on, so nothing after it moves.
+    """
+
+    if not target.startswith("windows"):
+        return source
+    found = _ENTRY_WITH_ARGUMENTS.search(source)
+    if found is None:
+        return source
+    head = source[found.start(): found.end()]
+    renamed = re.sub(r"\bmain\b", _USER_ENTRY, head, count=1)
+    return (
+        source[: found.start()]
+        + found.group(1) + "static " + renamed.lstrip(" \t")
+        + source[found.end():]
+        + _WINDOWS_ARGUMENTS
+    )
+
+
 def compile_c_native(
     entry: Path,
     output: Path,
@@ -1420,6 +1535,7 @@ def compile_c_native(
         source = translated
     else:
         source = _read_source(entry)
+    source = _with_windows_arguments(source, resolved)
     if resolved == UNIVERSAL_TARGET:
         # Two compilations, not one image built twice. The C frontend applies
         # the target's rules while it lowers - how a string literal used as a
@@ -1464,6 +1580,21 @@ def compile_c_native(
         # Several files were joined, so the line the compiler saw is a line of
         # the joined text. Put it back where the user wrote it; a diagnostic
         # naming a file and a line that exist is the whole point of doing this.
+        if translated is not None and error.filename == str(entry):
+            # The line is one of the C this file was translated to, which is
+            # not a line anybody wrote: said so, with the C that was there,
+            # rather than left to name a line of the program it is not.
+            written = source.split("\n")
+            if 1 <= error.line <= len(written) and "translated to" not in error.message:
+                shown = " ".join(written[error.line - 1].split())
+                if len(shown) > 160:
+                    at = max(0, min(error.column - 60, len(shown) - 160))
+                    shown = ("..." if at else "") + shown[at: at + 160] + "..."
+                raise CCompileError(
+                    str(entry), error.line, error.column,
+                    f"{error.message}\n  (the line counted is of the C this was "
+                    f"translated to, which reads: {shown})",
+                ) from None
         if not spans or error.filename != str(entry):
             raise
         written_in, line = _where_it_was_written(spans, error.line)

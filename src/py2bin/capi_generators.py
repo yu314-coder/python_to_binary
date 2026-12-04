@@ -681,9 +681,11 @@ class _Machine:
                 raise GeneratorRewriteError(
                     statement, "a `for ... else` containing `yield`"
                 )
-            if not isinstance(statement.target, (ast.Name, ast.Subscript)):
+            if not isinstance(
+                statement.target, (ast.Name, ast.Subscript, ast.Tuple, ast.List)
+            ):
                 raise GeneratorRewriteError(
-                    statement, "a `for` over a tuple target containing `yield`"
+                    statement, "a `for` over an attribute target containing `yield`"
                 )
             # Desugared to a while over an explicit iterator, because the
             # iterator has to outlive the suspension and a `for` keeps it
@@ -697,6 +699,14 @@ class _Machine:
             # the machine; the assignment goes through it as written.
             if isinstance(statement.target, ast.Name):
                 self.names.add(statement.target.id)
+            elif isinstance(statement.target, (ast.Tuple, ast.List)):
+                # `for k, v in d.items():` - each name the target binds is a
+                # name of the function's, kept across the suspension like
+                # any other; the unpacking is the assignment below, written
+                # as it stands and turned to attributes with everything else.
+                for node in ast.walk(statement.target):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                        self.names.add(node.id)
             probe = f"{holder}_item"
             self.names.add(probe)
             test = self._new_block()

@@ -70,7 +70,12 @@ run_meaning() {
          done ;;
     esac
     [ -z "$std" ] && { printf "  %-28s no reference - skipped\n" "$name"; continue; }
-    want=$("$WORK/ref_$name" 2>&1); wantcode=$?
+    # What the program reads: `NAME.in` beside it, or nothing - a program
+    # that reads standard input is given the same bytes on both sides, and
+    # one that reads nothing never waits on a terminal.
+    feed=/dev/null
+    [ -f "$CORPUS/$name.in" ] && feed="$CORPUS/$name.in"
+    want=$("$WORK/ref_$name" < "$feed" 2>&1); wantcode=$?
     rm -rf "$CORPUS/dist"
     got=$(python3 "$ROOT/build.py" "$source" --target "$(host_target)" 2>&1)
     if [ $? -ne 0 ] || [ ! -x "$CORPUS/dist/$name" ]; then
@@ -78,7 +83,7 @@ run_meaning() {
       printf '%s\n' "$got" | tail -1 | sed 's/^/        /'
       refused=$((refused + 1)); continue
     fi
-    mine=$("$CORPUS/dist/$name" 2>&1); minecode=$?
+    mine=$("$CORPUS/dist/$name" < "$feed" 2>&1); minecode=$?
     if [ "$mine" = "$want" ] && [ "$minecode" = "$wantcode" ]; then
       agree=$((agree + 1))
     else
@@ -200,9 +205,11 @@ run_check() {
     if [ -z "$std" ]; then
       echo "  clang++ could not build it either, so there is nothing to compare."
     else
-      want=$("$WORK/ref_$name" 2>&1); wantcode=$?
+      feed=/dev/null
+      [ -f "${entry%.*}.in" ] && feed="${entry%.*}.in"
+      want=$("$WORK/ref_$name" < "$feed" 2>&1); wantcode=$?
       host=$(PYTHONPATH="$ROOT/src" python3 -m py2bin targets 2>/dev/null | head -1)
-      mine=$("$(dirname "$entry")/dist/$name" 2>&1); minecode=$?
+      mine=$("$(dirname "$entry")/dist/$name" < "$feed" 2>&1); minecode=$?
       if [ "$mine" = "$want" ]; then
         echo "  output matches clang++"
       else

@@ -1139,6 +1139,78 @@ int main(void) {
         # of a formatter that is hundreds of operations long.
         self.assertLess(len(many.operations), len(one.operations) + 40 * 20)
 
+    def test_a_float_after_one_written_into_a_buffer_still_reaches_stdout(self):
+        """The formatter is shared by the function; where it writes is the site's.
+
+        Its output step was written for the first conversion in the function
+        and served every later one: after `snprintf` had formatted a float,
+        each `printf` of one wrote into that call's buffer, and a second
+        `snprintf` into the first one's - `a%gb%gc` printed `abc`.
+        """
+
+        self.run_c(
+            _STDIO
+            + """
+int main(void) {
+    char buf[64];
+    char other[64];
+    snprintf(buf, 64, "%g", 1.5);
+    snprintf(other, 64, "x%.2fy", 2.25);
+    printf("[%s][%s]\\n", buf, other);
+    printf("a%gb%gc\\n", 1.5, 2.5);
+    fprintf(stderr, "%g", 9.5);
+    snprintf(buf, 64, "%.3e|%G", 1234.5, 0.5);
+    printf("%s %f\\n", buf, 0.25);
+    return 0;
+}
+""",
+            stdout="[1.5][x2.25y]\na1.5b2.5c\n1.234e+03|0.5 0.250000\n",
+        )
+
+    def test_a_precision_and_a_width_given_as_arguments(self):
+        """`%.*f` and `%*.*f`: the numbers come before the value, as C says.
+
+        A negative precision is as if none were given, and a negative width
+        is the `-` flag. A width read from an argument was stored as though it
+        were a number written in the format, which no backend could encode.
+        """
+
+        self.run_c(
+            _STDIO
+            + """
+int main(void) {
+    char buf[64];
+    int p;
+    for (p = 0; p < 4; p++) { printf("[%.*f]", p, 3.14159265); }
+    printf("\\n[%.*g][%.*e][%.*g]\\n", 3, 1234.5678, 2, 0.000123, -1, 2.5);
+    printf("[%*.*f][%*.*f]\\n", 9, 2, -1.5, -7, 1, 2.25);
+    snprintf(buf, 64, "%.*f|%.*G", 10, 1.0 / 3.0, 5, 1e-7);
+    printf("%s\\n", buf);
+    return 0;
+}
+""",
+            stdout=(
+                "[3][3.1][3.14][3.142]\n[1.23e+03][1.23e-04][2.5]\n"
+                "[    -1.50][2.2    ]\n0.3333333333|1E-07\n"
+            ),
+        )
+
+    def test_a_precision_past_the_frame_stops_the_program_and_says_so(self):
+        module = compile_c_to_ir(
+            _STDIO
+            + "int main(int argc, char **argv) "
+            + '{ printf("%.*f", argc * 200, 1.5); return 0; }\n',
+            "wide.c",
+            "darwin-arm64",
+        )
+        from py2bin.native.ir import Write
+
+        said = [
+            one.data for one in module.operations
+            if isinstance(one, Write) and one.fd == 2
+        ]
+        self.assertTrue(any(b"precision of more than 120" in one for one in said))
+
     def test_a_floating_conversion_evaluates_its_argument_once(self):
         self.run_c(
             _STDIO
@@ -5893,3 +5965,143 @@ class TheStandardStreams(CProgramTestCase):
         result = subprocess.run([str(artifact)], capture_output=True, text=True)
         self.assertEqual(result.stdout, "out\nback 8\n")
         self.assertEqual(result.stderr, "err 7\nmore\n")
+
+
+class HeadersKeepToTheirOwnNames(unittest.TestCase):
+    """py2bin's own headers name nothing another of them defines as a macro.
+
+    The Windows ones define the SDK's annotations - `__in`, `__out` - as
+    nothing at all, and a parameter of `<stdio.h>` called `__out` read
+    `*__out = ...` as `* = ...` in every program that included <objbase.h>
+    first. Which names those are is read off the headers themselves: each is
+    read alone, for a Windows machine and for a Mac, and what it leaves
+    defined is the list.
+    """
+
+    @staticmethod
+    def _code(text: str) -> str:
+        text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+        text = re.sub(r"//[^\n]*", " ", text)
+        text = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', text)
+        return re.sub(r"'(?:\\.|[^'\\\n])*'", "''", text)
+
+    def test_no_header_declares_a_name_another_defines(self) -> None:
+        from py2bin import c_preprocessor
+
+        headers = {
+            name: text
+            for name, text in c_preprocessor._BUILTIN_HEADERS.items()
+            if isinstance(text, str)
+        }
+        defined: "dict[str, set[str]]" = {}
+        for target in ("windows-x86_64", "darwin-arm64"):
+            before = set(c_preprocessor.Preprocessor(target=target).macros)
+            for name in headers:
+                reader = c_preprocessor.Preprocessor(target=target)
+                try:
+                    reader.run(f"#include <{name}>\n", "<one header>", None)
+                except Exception:
+                    continue
+                for macro in set(reader.macros) - before:
+                    defined.setdefault(macro, set()).add(name)
+        clashes = []
+        for name, text in headers.items():
+            code = self._code(text)
+            own = set(re.findall(r"#\s*define\s+([A-Za-z_]\w*)", code))
+            for word in set(re.findall(r"(?<![\w$])([A-Za-z_]\w*)", code)):
+                if word not in defined or word in own or defined[word] <= {name}:
+                    continue
+                # Declared here: a type, then the name, then what ends a
+                # declarator.
+                if re.search(rf"[\w*]\s+\**\s*{re.escape(word)}\s*[,;)=\[]", code):
+                    clashes.append(f"{name} declares {word}")
+        self.assertEqual(clashes, [])
+
+    def test_stdio_after_a_windows_header(self) -> None:
+        source = (
+            "#include <objbase.h>\n#include <stdio.h>\n"
+            "int main(void) { double d = 0; return sscanf(\"2.5\", \"%lf\", &d); }\n"
+        )
+        for target in ("windows-x86_64", "darwin-arm64"):
+            compile_c_to_ir(source, "after.c", target)
+
+
+class StaticsFromConstantArithmetic(CProgramTestCase):
+    """C11 6.6p8: an integer constant converted, and arithmetic between
+    constants, is a constant. `double a = 3;` at file scope was refused."""
+
+    def test_floating_statics_from_integers_and_arithmetic(self) -> None:
+        self.run_c(
+            '/* Static floating objects whose first value is arithmetic on constants: C11 6.6p8. */\n#include <stdio.h>\ndouble a = 3;\ndouble b = (double)(0);\ndouble c = (double)7 / 2;\nfloat d = (float)(1) + 0.5f;\nlong e = (long)2.9;\ndouble f = -(double)5 * 1.5 - 2;\nfloat third = (float)1 / 3;\nunsigned long long big = 18446744073709551615ULL;\ndouble wide = (double)18446744073709551615ULL;\nstruct pt { double x; float y; } origin = {1, (float)2 / 4};\ndouble table[3] = {1, 2 + 0.5, (double)9 / 3};\nint main(void) {\n    static double kept = (double)10 / 4;\n    kept += 1;\n    printf("%g %g %g %g %ld %g\\n", a, b, c, (double)d, e, f);\n    printf("%.9g %g %g %g %g %g %g %g\\n", (double)third, wide, origin.x, (double)origin.y, table[0], table[1], table[2], kept);\n    return 0;\n}\n',
+            stdout="3 0 3.5 1.5 2 -9.5\n0.333333343 1.84467e+19 1 0.5 1 2.5 3 3.5\n",
+        )
+
+
+class ArgumentsOnWindows(CProgramTestCase):
+    """Windows hands a program one string; py2bin's `main` splits it."""
+
+    _PROGRAM = (
+        "#include <stdio.h>\n"
+        "int main(int argc, char *argv[]) {\n"
+        "    int i;\n"
+        "    for (i = 0; i < argc; i++) printf(\"%d=%s\\n\", i, argv[i]);\n"
+        "    return argc;\n"
+        "}\n"
+    )
+
+    def test_a_main_with_arguments_builds_for_windows(self) -> None:
+        for target in ("windows-x86_64", "windows-arm64"):
+            artifact = self.build(self._PROGRAM, target)
+            self.assertIn(b"GetCommandLineA", artifact.read_bytes())
+
+    def test_the_line_is_split_as_the_c_runtime_splits_it(self) -> None:
+        # The splitter itself, run here against a line handed to it: the
+        # documented results for quotes, doubled quotes and backslashes.
+        from py2bin import c_native
+
+        lines = [
+            'prog "abc" d e',
+            'prog a\\\\b d"e f"g h',
+            'prog a\\\\\\"b c d',
+            'prog a\\\\\\\\"b c" d e',
+            'prog a"b"" c d',
+            '"C:\\Program Files\\x\\prog.exe"   one  "two three" ""  four',
+            "prog",
+            "prog \t tabbed\targs  ",
+            'prog C:\\dir\\ "C:\\dir with space\\\\" end',
+        ]
+
+        def quoted(text: str) -> str:
+            return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t") + '"'
+
+        body = c_native._WINDOWS_ARGUMENTS.replace(
+            "extern char *GetCommandLineA(void);\n", ""
+        ).replace("int main(void) {", "static int run_once(void) {")
+        source = (
+            "#include <stdio.h>\n"
+            "static const char *line_now;\n"
+            "static char *GetCommandLineA(void) { return (char *)line_now; }\n"
+            "static int __py2bin_main_with_arguments(int argc, char **argv);\n"
+            + body
+            + "static int __py2bin_main_with_arguments(int argc, char **argv) {"
+            " int i; for (i = 0; i < argc; i++) printf(\"[%s]\", argv[i]);"
+            " printf(\" %d %d\\n\", argc, argv[argc] == 0); return 0; }\n"
+            "int main(void) {\n"
+            + "".join(f"    line_now = {quoted(one)}; run_once();\n" for one in lines)
+            + "    return 0;\n}\n"
+        )
+        self.run_c(source, stdout='[prog][abc][d][e] 4 1\n[prog][a\\\\b][de fg][h] 4 1\n[prog][a\\"b][c][d] 4 1\n[prog][a\\\\b c][d][e] 4 1\n[prog][ab" c d] 2 1\n[C:\\Program Files\\x\\prog.exe][one][two three][][four] 5 1\n[prog] 1 1\n[prog][tabbed][args] 3 1\n[prog][C:\\dir\\][C:\\dir with space\\][end] 4 1\n')
+
+
+class WhatTheCStageSaysOfTranslatedCode(unittest.TestCase):
+    def test_the_line_of_c_is_quoted(self) -> None:
+        # The line is one of the C the program was translated to, which
+        # nobody wrote: the message says so and shows it.
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "t.cpp"
+            path.write_text(
+                "struct P { int a; };\nint main() { P p; return p.nothing_here; }\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(CCompileError, "translated to, which reads: .*nothing_here"):
+                compile_c_native(path, Path(scratch) / "t.bin", target="darwin-arm64", clean=True)

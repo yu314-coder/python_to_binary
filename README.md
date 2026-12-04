@@ -2218,7 +2218,10 @@ CPython, and requiring identical stdout and exit status.
 | `gen.throw` / `gen.close`, `asend` / `aclose` | ✅ |
 | `__new__`, `__init_subclass__`, `__class_getitem__` bound as Python binds them | ✅ |
 | `lambda i=i:` inside a comprehension | ✅ |
-| a closure capturing a comprehension's target (`lambda: i`) | ❌ refused |
+| a closure capturing a comprehension's target (`lambda: i`), with Python's late binding | ✅ |
+| a generator whose `for` unpacks (`for k, v in d.items(): yield ...`), and `(a + b for a, b in pairs)` | ✅ |
+| `first, *rest = row` inside a generator | ✅ |
+| a lambda's `__name__` (`<lambda>`) | ✅ |
 | `typing.Generic[T]` as a base, and `__mro_entries__` generally | ✅ |
 | a class inside a class body, at any depth | ✅ |
 | `pickle` and `copy` of a compiled class or function | ✅ |
@@ -2755,6 +2758,463 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - what was refused and is not
+
+The last note ended with a list of what was refused. This is that list,
+gone through.
+
+**A refusal names the line it is about.** One raised after the headers were
+read counted its line in the pasted text, headers and all: a program of
+five lines under `#include <string>` was refused on line 1093. The line is
+put back where it was written, read off the text there and the lines around
+it - and where two places fit equally well it is left as counted, because a
+wrong line said with confidence is worse. An error from the C stage about
+translated C++ is about a line of C nobody wrote, so it now says that and
+shows the line.
+
+**A template argument worked out.** `std::conditional_t<(sizeof(int) > 2),
+long, short>` and `Pick<(1 > 2)>`: an argument with a `>` of its own is
+written in parentheses, and every pass that reads an argument list read to
+the first `>` it could see. A constant argument is folded to its value
+first. `sizeof(long)` is four on Windows and eight elsewhere, and the fold
+asks which.
+
+**A variable template that is assigned.** `template <class T> T total =
+T(0);` is an object for each set of arguments, which is what a class
+template's static member already is - so it is kept as one, and `total<T>
++= v` inside a function template is copied like any other name.
+
+**`10L` is a `long`.** It was read as a `long long`: `add(10L)` was copied
+for the wrong type, with the wrong static - silently, and on Windows with
+the wrong size. And `kind(long long)` beside `kind(long)` was "two
+definitions take the same arguments", because an unnamed parameter of two
+words was read as a `long` called `long`.
+
+**A file-scope aggregate with a method.** `const Q q = {1, {5, 6}};` on a
+struct that has a member function was handed to a constructor nobody wrote.
+A list still a list by then is an aggregate's, and C initialises it.
+
+**`std::vector<std::string> args(argv, argv + argc)`.** The range
+constructor cast each element to the vector's type, which is not how a
+string is made from a `char *`. Each is copy-initialised now, so any range
+whose elements convert will do.
+
+**`int main(int argc, char **argv)` on Windows.** Refused by name until now:
+Windows starts a program with no arguments and one string to ask for. The
+C runtime a toolchain links splits that string and calls `main`; py2bin has
+no such library, so the same is written in C at the bottom of the unit and
+the program's `main` keeps its body under another name. The splitting
+follows the documented rules - quotes, doubled quotes, backslashes before a
+quote - and is run here against their examples. The `.exe` itself has not
+been run on Windows.
+
+**And in C: `double a = 3;` at file scope.** An integer constant converted
+and arithmetic between constants are constants (C11 6.6p8), and py2bin's C
+compiler refused every one of them as "not a constant expression" - the
+plainest floating initialiser a file can write. They are folded.
+
+**And in `compile-capi`: a generator whose `for` unpacks.** `for k, v in
+d.items(): yield k` was refused by name, and with it every generator
+expression of the shape `sum(x * y for x, y in pairs)`. The names the
+target binds are kept across the suspension like any others and the
+unpacking is the assignment it always was. `first, *rest = row` inside a
+generator was refused for the same reason from the other side - a starred
+unpacking bound plain names only - and binds any target now. A lambda
+answered `lambda` for its `__name__`; it answers `<lambda>`. And the table
+said a closure capturing a comprehension's target is refused: it has not
+been for some time, and gives every closure the last value, as Python does.
+
+Still open: `type(f).__name__` and `sys._getframe()` in `compile-capi` - a
+compiled function is a C function, with no frame - and a closure's
+`__qualname__`. None of this round's Windows or Linux binaries has been run
+on the machine it is for.
+
+2470 tests, 904 programs against clang++, 12 projects, 5982 builds across six targets; 112 Python programs against CPython through `compile-capi`, and 672 builds of them.
+
+### 0.9.13 - what checking it found, again
+
+The corpus, run whole before anything was pushed, found two things this
+round's first cut broke: `while (std::cin.get(c))` read one character and
+went on forever, because a call answering a reference was moved out of the
+loop's condition and asked once; and inside a shared pointer's own
+`operator=`, `*o->count` was read as `o`'s own `operator*` rather than the
+count it reaches. And a probe found one that would have been silent: a
+program's own `is_same_v` beside std's read std's value, because a variable
+template was not counted among the names a file declares - nor was anything
+declared after a function's body, so a global there and one of the same name
+in a namespace were one C variable. And the new tests, run in one process,
+found that the copies one translation made of its templates were kept for
+the next: building two programs in one process wrote, in the second, an
+operator for a copy only the first had made. Each translation starts clean.
+
+The stress program - thirty classes and a long `main` - took three times as
+long to translate as it did in the last version. The pass that makes a
+temporary for an argument bound to a reference had started asking each
+argument's type, and after every temporary it made it began again from the
+top of the function, asking them all again. It goes on from where the
+temporary went now, and translating the program costs half as much again as
+in the last version rather than three times.
+
+The build for every machine found two more, both in a program that hands
+a `const GUID` to a parameter a Windows header declares by reference. The
+brace pass had learned to read a list inside a list, and so now read
+`static const GUID g = {1, 2, 3, {...}}` - and wrote it back as `GUID g =
+{...}`, without the words in front of the type. Without `const` the GUID was
+no longer what the header's `const GUID *` binds to. That pass had always
+dropped them, and `static` is the one that matters: a function's `static C
+c{0};` became a new object on every call, so a counter in it counted to 1
+each time, and a `static Counter c{5};` ran its constructor on every call -
+silently, in the last version too. A declaration keeps its words now; one
+whose members are assigned one by one is assigned on the first call only,
+and one of those outside every function is refused by name, where the C
+stage used to stumble on it. An array of pointers given braces, `const char
+*names[2]{"a", "b"}`, is read as the array it is.
+
+And the scanf `<stdio.h>` gained this round named a parameter `__out`,
+which the Windows headers define as nothing - so `*__out = value` read `* =
+value` in every program that included `<objbase.h>` first. py2bin's
+filesystem header had had the same clash all along, unreached, and the
+`partial_sum` `<numeric>` gained had it too. A test now reads every header
+py2bin ships, collects what each one defines, and fails on any header that
+declares a name another one defines.
+
+The pass that writes `double(x)` as the cast C spells read a pointer to a
+function as one: `(long (*)(void *, int))table[3]` became `((long)(*))`,
+and OpenSSL's `int (**pinit)(EVP_PKEY_CTX *ctx)`, a parameter, became
+`((int)(**pinit))` - SidecarBridge stopped building on the line. A
+declarator with or without a name is left as written; `double(*it)` is
+still a cast. Two programs this round added read `argc`, which a Windows
+build refuses by name, so they did not build for Windows; they read a
+global now. The unit test that translates every corpus program goes
+through the entry the build uses, which declares the compiler's built-ins -
+`__builtin_popcount(x)` printed through a stream needs its answer's type to
+choose the `<<`. And four tests that named what the library used to write -
+the old sort's helpers, a case without braces, a namespace clash that is
+now two variables rather than a refusal - ask for what it writes now.
+
+And SidecarBridge, built last, found the shape the probes had not:
+`session->transfers.erase(transferID)` - a map's erase by key, through a
+`shared_ptr`, inside an `if` inside the loop that declared the key. The map
+this round made has three `erase`s, and the first takes an iterator and
+answers one. The pass that makes room for an answer asked which one was
+meant without the scopes around the block, could not read the key, and took
+the first - so room was made for an iterator, and the call it became, the
+one taking a key, was handed an argument it does not take. It reads the
+scopes around now, and where it still cannot tell, it makes no room rather
+than room for a guess. Through a `shared_ptr` the same call had been left as
+C++ whenever any `erase` answered an object; it asks the one these
+arguments choose. Two more of the same kind, both refused in the last
+version too: a map indexed by an element of a `const char *` array -
+`m[names[i]]` - was handed the element's address where it wanted a string
+built from it, and `const std::string kind = kinds[n];` in a block of a
+method could not see `kinds` in the method around it.
+
+### 0.9.13 - braces and what they leave out
+
+**A member the list does not reach keeps the value its class gives it.**
+`struct S { std::string s; int n = 5; }; S x{"a"};` set `n` to 0, and so
+did `P p{1}` on a struct of numbers and `P f{}`: a value written where a
+member is declared was overwritten with a zero, or never written. Silent,
+and in every version so far.
+
+**A static member takes no place in the list**, and a member of a template
+type - `std::vector<int> items;` - takes its own: read past, every member
+after it moved up one, and the list's values went to the wrong members.
+
+**`true` is a `bool`.** It was written `1` before anything read its type,
+so `show(true)` called `show(int)` where a `show(bool)` was beside it -
+silently, in every version so far - and a template called with it was
+copied for `int`. As an argument, an `auto` declaration's value and a
+`return`'s, it keeps its type now.
+
+**Types read where they were not.** A member of what a method answers -
+`s.at().x`, `s.where()->y` - and `-b.width()` had no type a stream could
+print; `s.name()[1]` on a `const std::string &` getter indexed the struct.
+
+### 0.9.13 - names and templates
+
+**A name the program declares is the program's.** Flattening `std` into
+the file made `std::swap` and a program's own `swap` one name, and the
+program's won: `std::swap(x, y)` called it. A global named `left` was the
+one `std::cout << std::left` printed - a 3, in front of every line - and
+`count`, `right` and `next` beside std's of the same names were each one
+name or the other. A class of the program's named `string`, its own
+`make_pair` or `to_string`, `std::swap` on two strings or two vectors, and
+`using std::swap;` were each refused. std's is kept apart under a name of its own
+wherever C++ means it - written `std::swap`, or bare inside `std` - and the
+program's keeps its name everywhere else. `using std::swap;` inside a
+function means std's there.
+
+**A function answering `auto`** has the type of what it returns: the first
+`return` whose value can be read, as C++14 says, so a recursive function is
+settled by its base case. In a template's copies, through a pack and after
+`if constexpr`, in methods, `auto &` and `const auto &`. It was refused.
+
+**A variable template** - `template <class T> constexpr bool small_v =
+sizeof(T) < 4;` - is its value with the arguments put in, and `<type_traits>`
+has a `_v` beside each trait that answers a `bool` and a `_t` beside each
+that names a `type`, read off the traits it defines: `std::is_integral_v<T>`
+in an `if constexpr` was refused. One that can be assigned is still refused,
+by name.
+
+**Templates.** An operator written once for every copy of a class template
+- `template <class T> ostream &operator<<(ostream &, const Box<T> &)` - is
+written for each copy; so is a friend operator defined inside one. Fold
+expressions in all four shapes, over every operator, with a pack of
+references. A template parameter with no name - `size_of(T)` - deduces like
+one with a name. `(cout << a) << b`, which a fold over `<<` writes, is the
+chain it is.
+
+### 0.9.13 - the rest of the library
+
+**`<bitset>` of any size**, one bit per position: `set`, `reset`, `flip`,
+`test`, the bitwise and shift operators and `~`, `to_ulong` at the target's
+width, `to_string` with its two characters, comparison, printing, and the
+exceptions libc++ throws with libc++'s messages. **`<string_view>`** with
+the whole `find` family, `remove_prefix`, `remove_suffix`, `substr`,
+`compare` and `npos`. **`<numeric>`**: `accumulate` and `reduce` with and
+without an operation, `iota`, `partial_sum`, `adjacent_difference`,
+`inner_product`, `gcd` and `lcm`. A `variant` is assigned each of its
+alternatives; tuples compare; `std::tie` unpacks a pair or a tuple, with
+`std::ignore`, and compares in a sort.
+
+**GCC's bit builtins**: `__builtin_popcount`, `clz`, `ctz`, `parity`, `ffs`
+and `bswap` at every width, `abs`, and `__builtin_expect`, `unreachable` and
+`assume`. Binary literals - `0b1011` - are numbers, and `1.5f` is a `float`.
+A functional cast - `int(3.7)`, `double(total) / n` - is the cast it means.
+A lambda that calls itself through the `std::function` it is stored in works,
+assigned at its declaration or after.
+
+### 0.9.13 - a tree for a map
+
+`std::map`, `std::set`, `std::multimap` and `std::multiset` were each a
+sorted array with no copy of its own. A copy - `auto b = a;`, or a map
+passed by value - shared the original's storage, so a value given to the
+copy changed the original, and nothing said so. Each is now what libc++
+builds: a red-black tree of nodes hung from an end node, every element built
+in its node and taken apart there. A copy is a tree of its own, an iterator
+stays good until its element is erased, and equal keys sit side by side in
+the multi containers with the newest last, as libc++ keeps them. `insert`
+answers where and whether, `emplace`, `try_emplace` and `insert_or_assign`
+are there, `erase` takes an iterator, a range or a key, and `find`,
+`count`, `contains`, `lower_bound`, `upper_bound` and `equal_range` ask only
+through the comparison. `unordered_map` and `unordered_set` are these trees
+too, so they walk in order where libc++ walks in hash order.
+
+**A walk back from the end is the walk it says.** `for (auto p =
+m.rbegin(); p != m.rend(); ++p)` was written as an index loop over `m[i]` -
+which on a map is a lookup by key, not the i-th element. `p->first` read
+keys that were not there and put them there: a map of two printed `0 0` and
+had four. A walk back is written as an index loop now only for a class with
+no reverse iterator of its own - a vector, a string, a deque, an array - and
+the trees and `std::list`, which has `rbegin` and `rend` now, are walked by
+theirs.
+
+**And the containers around them.** `emplace_back`, `emplace_front` and
+`emplace` on vectors, lists, deques, stacks, queues and priority queues
+build each element where it lives. Placement `new (p) T(args)` builds an
+object or a number in storage the program owns. A structured binding of what
+`insert` answers reaches the iterator's arrow: `it->second` on one was
+refused. `s.erase(3)` on a set of numbers and `words.erase("b")` on a set of
+strings choose the form taking a key, where the first form declared - taking
+an iterator - was given room for its answer.
+
+### 0.9.13 - what checking it found
+
+Building it all again - the tests, the corpus, a project in four files for
+Windows - found six faults before anything was pushed. Three of them printed
+a wrong answer and said nothing, one of those in every version so far.
+
+**An assignment's right side is evaluated first.** C++17 sequences `E1 = E2`,
+and every compound assignment, right to left: in `return memo[n] = fib(n - 1)
++ fib(n - 2);` the recursion runs before `memo[n]` is looked up. py2bin looked
+it up first, then the recursion added fifty more keys, and the value was
+written where the map no longer kept it: a memoised Fibonacci printed 4.
+Where the left side is reached through a subscript or a call and the right
+side calls anything, the right is worked out first now.
+
+**A lambda answers what its arms answer.** `[](int a, int b) { return a > b ?
+a : b; }` was read as answering the comparison, a `bool`, so every number it
+gave back was a 1. A conditional at the top of an expression is read as its
+arms.
+
+**An array of containers given lists holds the lists.** `std::vector<int>
+rows[2] = {{7, 8}, {9}};` built `rows[0]` with the constructor taking a count
+and a value - seven eights - where C++ prefers the constructor taking a list
+whenever one fits. An element of an array of containers, sets and maps
+included, is built empty and filled from its list.
+
+**And three that were refused.** A variable named like its class -
+`const std::filesystem::path path = dir / name;` - after a loop's `continue`
+was destroyed at the `continue`, above its own declaration, because where a
+name was declared was read as where it was first written, and `path` the
+class came first. py2bin's own stream code called a parameter `__out`, which
+Windows' `<sal.h>` defines as nothing, so on Windows every program including
+`<iostream>` was refused; a test now asks py2bin's C headers for every name
+they define as a macro and checks its C++ headers use none of them. And the
+math functions taking two arguments - `fmax`, `fmin`, `fdim`, `remainder`,
+`nextafter` - were Python shims taking `*values` where the vetted table says
+two, which its own test caught.
+
+### 0.9.13 - the library filled in
+
+The containers, the numbers and the smart pointers a C++ program takes for
+granted, and the readings underneath them.
+
+**Containers as libc++ builds them.** `<deque>` keeps its elements in blocks
+and `<list>` in two-way nodes, each element constructed where it lives and
+destroyed when it goes - both had been assigned into raw storage - with
+`splice`, `remove`, `remove_if`, `unique`, `reverse` and `sort` in libc++'s
+order. `<stack>`, `<queue>` and `priority_queue` are adapters over them.
+`<initializer_list>` is a header, so a brace list reaches a constructor, a
+method and a function taking one, and `std::max({a, b, c})`. `shared_ptr`
+counts its owners and destroys what it holds with the last - it never
+destroyed it - and converts to a pointer to a base, as `unique_ptr` does.
+
+**Numbers per target.** `<limits>` answers for the target's data model, and
+`<cmath>`'s functions are the system's own - libm, and `ucrtbase.dll` for
+the C99 ones on Windows. `LONG_MAX` and `WCHAR_MAX` are the target's, and
+`<math.h>` has its constants. A Linux program that calls nothing in CPython
+no longer asks for libpython.
+
+**Readings that were wrong.** `this != &o` and `p == nullptr` called the
+class's own `operator==`; a loop whose head built an object built it once,
+before the loop; `auto &[x, y]` bound copies; `is_same<remove_reference<T
+&>::type, T>` was false. Arrays of objects - two dimensions, brace lists,
+array parameters - `(*p).m()`, `f()->m()` and `v[i].a.m()`, range-for over a
+map or a set or a class with its own iterator, default template arguments,
+`T()` for a number, a comparator built in place, and `back_inserter` were
+each refused; they are read now.
+
+### 0.9.13 - what is read and what is written
+
+A program that printed a flag, read a number, or tested `argc > 1 &&
+std::string(argv[1]) == "-v"` was the one this round was about. Most of them
+were refused; a few built and printed the wrong thing, which is worse.
+
+**`std::cin` exists.** There was no input stream at all: `std::cin >> n` was
+an undeclared name. It reads as C++ reads: a formatted read skips the spaces
+in front and fails where nothing of its type is there, leaving an integer
+zero as C++11 says, or the end of the type's range where the number was past
+it; the end of the input is the end-of-file state, and every read after a
+failure fails until `clear()`. `getline`, `get`, `peek`, `unget`, `ignore`
+(with `numeric_limits<streamsize>::max()` meaning the rest of the line),
+`read`, `gcount`, `ws`, `noskipws`, `hex` and `setw` on a read, `while (cin
+>> x)`, `while (cin.get(c))`, and the `sync_with_stdio(false)` /
+`cin.tie(nullptr)` a fast program starts with. One buffer under it, filled
+from standard input a block at a time - descriptor 0, or the console's handle
+on Windows, where a line ending in `\r\n` is read as one ending in `\n`.
+
+**Every stream formats every scalar the way libc++ does.** `cout` had no form
+for `bool`, `float`, `short` or `long long` - so printing a flag was refused -
+and no stream knew `fixed`, `scientific`, `hex`, `oct`, `showbase`,
+`showpos`, `uppercase`, `left`, `right`, `internal` or `boolalpha`; a string
+stream did not know `setw`. One formatting core now, and one block of `<<`
+forms over each stream's own way of writing, so `cout`, `cerr`, a file and a
+string stream all take the same thing and write it the same way, including
+`flags()`, `setf` with a field mask, `precision()`, `width()` and `fill()`. A
+`boolalpha` bool is written as the standard says, unpadded, with the width
+left for what follows - which is what libc++ does. `cerr` and `clog` write to
+standard error; they wrote to standard output.
+
+**What is evaluated is what C++ evaluates.** An object a call answers - or a
+temporary written in place - is made ahead of its statement, and ahead of the
+statement is ahead of the left of an `&&`. So `argc > 1 &&
+std::string(argv[1]) == "-v"` built a string from a null pointer and crashed,
+`p && p->name() == "x"` called through a null `p`, and `c ? make(f()).v : 3`
+called `f` when `c` was false. Each conditional whose skipped side makes an
+object is now the `if` it means. A chain written to a stream is cut in front
+of each operand that makes one, because C++17 writes `os << a` before it
+evaluates the `f()` in `<< f()`; it printed `f`'s own output first. The
+statement after a `case` or `goto` label is a block of its own, so what it
+makes is made after the label - `case 1: std::cout << word(k);` jumped past
+the string's construction and crashed in `default:`. And `P{5, 6}` written as
+an operand is a `P`, where it was lifted out as a block.
+
+**printf takes its precision from an argument.** `%.*f`, `%.*e` and `%.*g`,
+and `%*.*f` - whose width from an argument the float path stored as though it
+were a number written in the format, which no backend could encode. A float
+formatted into a buffer had also bound the function's formatter to that
+buffer: in `snprintf(b, n, "%g", x); printf("%g", y);` the `y` was written
+into `b`'s count and never seen.
+
+**Types are read as C++ writes them.** `unsigned short us` was read as a
+`short`, `long long` as a `long`, `unsigned` as a type of its own, a
+comparison and `sizeof` as nothing, an enumerator as nothing, and `v[0] +
+v[1]` as a pointer - each of which chose the wrong overload or none. A
+typedef of a fundamental type is that type to a template: `numeric_limits
+<size_t>::max()` was the general copy, which answered zero, so a program that
+starts a minimum at it never found one. `cin >> v[0]` read into a copy of the
+element, and a reference parameter read through `(*x)` had no type.
+
+A lambda that answers an object is still called only where it is assigned:
+in an operator, or with a member taken off its answer, it is refused.
+
+### 0.9.13 - an object built where it goes
+
+Sixteen programs that count their objects - built, copied, assigned, taken
+apart - against clang++, each about where a value comes from: a call, an
+operator, a `return`, a temporary handed to a function. All sixteen differed
+or were refused. Fifteen agree now, and the one left builds the right objects
+with one copy clang++ does not make.
+
+**A declaration a call fills is built by the call, once.** `V t = twice(a);`
+built `t` empty with the default constructor and then had `twice` build it
+again over that: two objects counted, one taken apart. `V u = a.doubled();`
+and `V s = a + b;` were each a copy of the answer, and neither the copy nor
+the answer was ever taken apart - no destructor, the storage kept. Each is
+now one object, built by what fills it and taken apart where its scope ends.
+
+**An answer is built in the caller's room.** `return V(k * 3);` built a
+temporary, copied it into the room and took the temporary apart; C++17 says
+the temporary *is* the answer, so nothing is copied, and that is what py2bin
+does now. Where every `return` in a function names the same local - `V t(k);
+t.x++; return t;` - the local is built in the room too, which is what
+clang++ does even unoptimised. A parameter taken by value is copied in, as
+before, and is now taken apart when the function ends: `V pass(V p) { ...;
+return p; }` never destroyed `p`. And a local returned from a function
+answering its class is copied out and then taken apart, where it was left
+alive as though the caller had been handed it.
+
+**A temporary ends with its statement.** `take(V(7)) + take(V(8))` kept
+both temporaries until the end of the scope, so a program counting its live
+objects saw two that C++ had already taken apart; `t = twice(a);`,
+`twice(a).doubled()`, `v.push_back(twice(a))` and `a + b + c` likewise. Each
+temporary is now taken apart at the end of the last statement that names it,
+the last made first - except where that statement is a condition or a loop's
+head, which decides what runs and may run again, or a reference is bound to
+the temporary, which C++ keeps alive as long as the reference. Those still
+last to the end of their scope.
+
+**And the rest of the round.** `V t = c ? twice(a) : a.doubled();` builds
+the object in the arm taken, instead of building it empty and assigning;
+`V b = W(4, 5);` copies the `V` part of the `W` with V's own copy, where the
+overload chooser had no rule that a `W` binds to a `const V &`. `new (room)
+V(k)` named its constructor without the overload's suffix, so in any class
+with a second constructor it called a function that did not exist. `int
+main(int argc, char **argv)` was refused as not `int main(void)`; the count
+and the vector are read where the system leaves them, on macOS and Linux, and
+on Windows - which leaves neither - it is refused by name. `char **argv` had
+no type at all, so `all += argv[i]` could not choose an overload. And `return
+c ? l : r;` in a member answering `std::string &` copied the arm it chose into
+a local and answered the local's address: `b.side(false) += "!"` changed a
+copy that was already gone, and the program that did it crashed. It returns
+the object the arm names now.
+
+Three things the first cut of this broke, which the corpus caught before
+anything was pushed - each silent, which is why the corpus runs at all: once
+a parameter taken by value was taken apart, a map's `operator[]` destroyed
+its key before looking it up, because a function answering a reference to a
+class did not keep its answer across the destructors; a temporary named
+inside a block lifted out of its statement was taken apart before the block
+ran; and a local built in the room was written through as a reference that
+nothing then followed.
+
+Still to come: `V got = make(k); return got;` copies `got` out where clang++
+builds it in the room - correct objects, one copy more. A temporary in an
+`if` or a loop's condition lives to the end of the scope. `main(argc, argv)`
+on Windows needs the command line split the way the system splits it.
 
 ### 0.9.13 - a handler for what was thrown
 
