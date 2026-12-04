@@ -8272,3 +8272,498 @@ class GapsFilledIn(unittest.TestCase):
                 built = Path(scratch) / f"args-{target}.exe"
                 compile_c_native(path, built, target=target, clean=True)
                 self.assertIn(b"GetCommandLineA", built.read_bytes())
+
+
+class WhatAnExpressionIs(unittest.TestCase):
+    """The passes of the round that read what an expression is."""
+
+    def test_a_block_that_redeclares_a_name_means_its_own(self) -> None:
+        from py2bin import cpp_frontend
+
+        known = {"v": "vector__int", "w": "string"}
+        kept = cpp_frontend._without_the_shadowed(
+            "{ int v = (int)thrown; use(v, w); }", dict(known), {"string": None}
+        )
+        self.assertEqual(kept, {"w": "string"})
+        # Declared one block further in, it is that block's and not this one's.
+        kept = cpp_frontend._without_the_shadowed(
+            "{ use(v); { int v = 3; use(v); } }", dict(known), {}
+        )
+        self.assertEqual(kept, known)
+        # And a comparison is not a declaration.
+        kept = cpp_frontend._without_the_shadowed(
+            "{ if (x * v == 3) use(v); }", dict(known), {}
+        )
+        self.assertEqual(kept, known)
+
+    def test_a_cast_a_call_is_made_through_is_given_a_name(self) -> None:
+        from py2bin import cpp_frontend
+
+        out = cpp_frontend._name_what_a_cast_is_called_through(
+            "void f(Shape *p) { int a = 1; use(((Rect *)(p))->name()); }"
+        )
+        self.assertIn("Rect *__py2bin_as_1 = (Rect *)(p);", out)
+        self.assertIn("use(__py2bin_as_1->name());", out)
+        self.assertLess(out.index("__py2bin_as_1 ="), out.index("use("))
+
+    def test_a_cast_in_a_loop_or_after_an_assignment_is_left(self) -> None:
+        from py2bin import cpp_frontend
+
+        for text in (
+            # The condition runs again, and `p` is not what it was.
+            "void f(Shape *p) { while (((Rect *)(p))->more()) p = p->next; }",
+            "void f(Shape *p) { for (;;) ((Rect *)(p))->step(); }",
+            # Set in the statement that casts it.
+            "void f(Shape *p) { if ((p = next()) && ((Rect *)(p))->ok()) go(); }",
+            # A `for`'s own semicolons are not where a statement starts.
+            "void f(Shape *p) { for (int i = 0; i < ((Rect *)(p))->size(); i++) go(); }",
+            # A member's initialiser is not a statement at all.
+            "struct S { Shape *p; int n = ((Rect *)(p))->size(); };",
+        ):
+            self.assertEqual(
+                cpp_frontend._name_what_a_cast_is_called_through(text), text
+            )
+
+    def test_a_cast_to_a_reference_is_the_address_read_through(self) -> None:
+        out = translate(
+            "struct Shape { int id; };\n"
+            "struct Rect : Shape { int w; };\n"
+            "int width(Shape &sh) { return static_cast<Rect &>(sh).w; }\n",
+            "r.cpp",
+        )
+        self.assertNotIn("Rect &", out)
+        self.assertRegex(out, r"\(\s*\*\s*\(\s*\(\s*(?:struct\s+)?Rect\s*\*\s*\)")
+
+    def test_move_without_its_qualifier_is_the_standard_one(self) -> None:
+        from py2bin import cpp_frontend
+
+        said = "using namespace std;\nvoid f(string a) { keep(move(a)); }\n"
+        self.assertIn("keep(a)", cpp_frontend._strip_moves(said))
+        # Not where the file never said whose names it means.
+        unsaid = "void f(string a) { keep(move(a)); }\n"
+        self.assertEqual(cpp_frontend._strip_moves(unsaid), unsaid)
+        # Nor where the program has a `move` of its own.
+        own = (
+            "using namespace std;\nstruct P { void move(int dx); };\n"
+            "int move(int x);\nint g() { return move(3); }\n"
+        )
+        self.assertEqual(cpp_frontend._strip_moves(own), own)
+
+    def test_a_range_moved_is_not_the_cast(self) -> None:
+        from py2bin import cpp_frontend
+
+        text = "void f() { std::move(a.begin(), a.end(), b.begin()); g(std::move(x)); }"
+        out = cpp_frontend._strip_moves(text)
+        self.assertIn("std::move(a.begin(), a.end(), b.begin())", out)
+        self.assertIn("g(x)", out)
+
+
+class WhatAnExpressionIsWhenRun(unittest.TestCase):
+    """Programs of the round, built and run: each printed what clang++'s build of it printed."""
+
+    def test_a_virtual_answer_kept_from_a_pointer(self) -> None:
+        "string a = s->name(); through a base pointer answers the derived class's string."
+        printed = _built_and_run(
+            "// string a = s->name(); through a base pointer answers the derived class's string.\n"
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'class Shape { public: virtual ~Shape() {} virtual string name() const { return "shape"; } };\n'
+            'class Rect : public Shape { public: Rect() {} string name() const override { return "rect"; } };\n'
+            'string outside(const Shape &s) { string n = s.name(); return n; }\n'
+            'int main() { Shape *s = new Rect(); string a = s->name(); printf("%s %s\\n", a.c_str(), outside(*s).c_str()); delete s; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'rect rect\n')
+
+    def test_a_free_function_named_like_a_method(self) -> None:
+        "auto d = length(p); is the function the file declares, not some class's length()."
+        printed = _built_and_run(
+            "// auto d = length(p); is the function the file declares, not some class's length().\n"
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'struct P { double x, y; };\n'
+            'double length(const P &p) { return p.x + p.y + 0.5; }\n'
+            'double size(int n) { return n / 4.0; }\n'
+            'int *find(int *a, int n, int v) { for (int i = 0; i < n; ++i) if (a[i] == v) return &a[i]; return nullptr; }\n'
+            'double at(int i) { return i * 1.5; }\n'
+            'int main() { P p{1.25, 2.0}; int arr[3] = {4, 5, 6}; string s = "abc"; vector<int> v = {1};\n'
+            '  auto d = length(p); auto z = size(3); auto q = find(arr, 3, 5); auto e = at(3);\n'
+            '  printf("%.2f %.2f %d %.2f %d %d\\n", d, z, *q, e, (int)s.length(), (int)v.size()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3.75 0.75 5 4.50 3 1\n')
+
+    def test_the_address_of_a_reference_in_parentheses(self) -> None:
+        '&(sh) and &(m): the parentheses change nothing about whose address it is.'
+        printed = _built_and_run(
+            '// &(sh) and &(m): the parentheses change nothing about whose address it is.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct Shape { int id = 1; virtual ~Shape() {} };\n'
+            'struct Rect : Shape { int w = 5; };\n'
+            'int main() {\n'
+            '    Rect r;\n'
+            '    Shape &sh = r;\n'
+            '    Rect *d = (Rect *)&(sh);\n'
+            '    cout << d->w << "\\n";\n'
+            '    int n = 7; int &m = n; int *ip = &(m);\n'
+            '    *ip = 9;\n'
+            '    cout << n << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5\n9\n')
+
+    def test_the_address_of_a_reference_under_a_cast(self) -> None:
+        '(Rect *)&sh where sh is a reference: the address of what it names.'
+        printed = _built_and_run(
+            '// (Rect *)&sh where sh is a reference: the address of what it names.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct Shape { int id = 1; virtual ~Shape() {} virtual int area() const { return 1; } };\n'
+            'struct Rect : Shape { int w = 5; int area() const override { return w; } int width() const { return w; } };\n'
+            'int main() {\n'
+            '    Rect r;\n'
+            '    Shape &sh = r;\n'
+            '    Shape *q = &sh;\n'
+            '    cout << q->area() << "\\n";\n'
+            '    Rect *d = (Rect *)&sh;\n'
+            '    cout << d->w << "\\n";\n'
+            '    Rect *e = (Rect *)(&sh);\n'
+            '    cout << e->width() << "\\n";\n'
+            '    const Shape *c = (const Shape *)&sh;\n'
+            '    cout << c->id << "\\n";\n'
+            '    int n = 7; int &m = n; long *lp = (long *)&m; int *ip = (int *)&m;\n'
+            '    cout << *ip << (lp != nullptr) << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '5\n5\n5\n1\n71\n')
+
+    def test_a_catch_parameter_named_like_a_later_object(self) -> None:
+        "catch (int v) ahead of vector<int> v: the handler's v is its own."
+        printed = _built_and_run(
+            "// catch (int v) ahead of vector<int> v: the handler's v is its own.\n"
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    for (int i = 0; i < 2; i++) {\n'
+            '        try { if (i) throw 7; throw runtime_error("r"); }\n'
+            '        catch (int v) { cout << "int " << v << "\\n"; }\n'
+            '        catch (const exception &e) { cout << e.what() << "\\n"; }\n'
+            '    }\n'
+            '    vector<int> v(3);\n'
+            '    cout << v.size() << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'r\nint 7\n3\n')
+
+    def test_a_method_called_through_a_cast(self) -> None:
+        'static_cast<Rect &>(sh).name() and static_cast<Rect *>(p)->name(): the cast is given a name and the call made on it.'
+        printed = _built_and_run(
+            '// static_cast<Rect &>(sh).name() and static_cast<Rect *>(p)->name(): the cast is given a name and the call made on it.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct Shape { virtual ~Shape() {} virtual double area() const = 0; };\n'
+            'struct Rect : Shape { double w, h; Rect(double a, double b) : w(a), h(b) {} double area() const override { return w * h; } string name() const { return "rect"; } };\n'
+            'int main() {\n'
+            '    Rect r(2, 3);\n'
+            '    Shape &sh = r;\n'
+            '    cout << sh.area() << " " << static_cast<Rect &>(sh).name() << "\\n";\n'
+            '    Shape *p = &r;\n'
+            '    cout << static_cast<Rect *>(p)->name() << "\\n";\n'
+            '    if (Rect *q = dynamic_cast<Rect *>(p)) cout << q->w << " " << static_cast<const Rect &>(sh).area() << "\\n";\n'
+            '    string kept = static_cast<Rect *>(p)->name();\n'
+            '    cout << kept << kept.size() << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '6 rect\nrect\n2 6\nrect4\n')
+
+    def test_an_arrow_on_an_optional_reaches_the_item(self) -> None:
+        "got->value() on an optional<Item> is Item::value, not the optional's own value()."
+        printed = _built_and_run(
+            "// got->value() on an optional<Item> is Item::value, not the optional's own value().\n"
+            '#include <iostream>\n'
+            '#include <optional>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct Item { string name; int qty; double value() const { return qty * 2.5; } };\n'
+            'optional<Item> take(int n) { if (n < 0) return nullopt; Item out{"bolt", n}; return out; }\n'
+            'int main() { if (auto got = take(2)) cout << "got " << got->qty << " " << got->name << " worth " << got->value() << "\\n";\n'
+            '  cout << take(-1).has_value() << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'got 2 bolt worth 5\n0\n')
+
+    def test_an_item_returned_as_an_optional_from_a_method(self) -> None:
+        'return out; on an Item from a method answering optional<Item> builds the optional.'
+        printed = _built_and_run(
+            '// return out; on an Item from a method answering optional<Item> builds the optional.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <optional>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'struct Item { string id; string name; int qty; double price; double value() const { return qty * price; } };\n'
+            'class Inv {\n'
+            '    vector<Item> items;\n'
+            'public:\n'
+            '    bool add(const Item &i) { items.push_back(i); return true; }\n'
+            '    optional<Item> take(const string &id, int n) {\n'
+            '        for (auto &it : items) if (it.id == id && it.qty >= n) { it.qty -= n; Item out = it; out.qty = n; return out; }\n'
+            '        return nullopt;\n'
+            '    }\n'
+            '};\n'
+            'int main() {\n'
+            '    Inv inv;\n'
+            '    cout << inv.add({"A1", "bolt", 50, 0.25}) << "\\n";\n'
+            '    if (auto got = inv.take("A1", 2)) cout << "got " << got->qty << " " << got->name << " worth " << got->value() << "\\n";\n'
+            '    cout << inv.take("C3", 2).has_value() << inv.take("A1", 1).has_value() << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1\ngot 2 bolt worth 0.5\n01\n')
+
+    def test_a_holder_of_a_derived_class_returned(self) -> None:
+        'return make_unique<Add>(move(l), move(r)); from a function answering unique_ptr<Expr>, with move unqualified.'
+        printed = _built_and_run(
+            '// return make_unique<Add>(move(l), move(r)); from a function answering unique_ptr<Expr>, with move unqualified.\n'
+            '#include <iostream>\n'
+            '#include <memory>\n'
+            'using namespace std;\n'
+            'struct Expr { virtual ~Expr() {} virtual int eval() const = 0; };\n'
+            'struct Num : Expr { int v; Num(int x) : v(x) {} int eval() const override { return v; } };\n'
+            'struct Add : Expr { unique_ptr<Expr> l, r; Add(unique_ptr<Expr> a, unique_ptr<Expr> b) : l(move(a)), r(move(b)) {} int eval() const override { return l->eval() + r->eval(); } };\n'
+            'unique_ptr<Expr> make(int a, int b) {\n'
+            '    unique_ptr<Expr> l = make_unique<Num>(a);\n'
+            '    unique_ptr<Expr> r = make_unique<Num>(b);\n'
+            '    return make_unique<Add>(move(l), move(r));\n'
+            '}\n'
+            'int main() { cout << make(3, 4)->eval() << "\\n"; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '7\n')
+
+    def test_a_declaration_in_a_condition(self) -> None:
+        'if (auto got = take(2)), if (init; cond), while (T x = next()): a name declared where it is tested.'
+        printed = _built_and_run(
+            '// if (auto got = take(2)), if (init; cond), while (T x = next()): a name declared where it is tested.\n'
+            '#include <cstdio>\n'
+            '#include <optional>\n'
+            '#include <string>\n'
+            '#include <memory>\n'
+            'using namespace std;\n'
+            'struct Item { string name; int qty; };\n'
+            'optional<Item> take(int n) { if (n < 0) return nullopt; Item out{"bolt", n}; return out; }\n'
+            'int *find(int *a, int n, int v) { for (int i = 0; i < n; ++i) if (a[i] == v) return &a[i]; return nullptr; }\n'
+            'int main() { int arr[3] = {4, 5, 6};\n'
+            '  if (auto got = take(2)) printf("got %d %s\\n", got->qty, got->name.c_str()); else printf("none\\n");\n'
+            '  if (auto got = take(-1)) { printf("got %d\\n", got->qty); } else { printf("none\\n"); }\n'
+            '  if (auto p = find(arr, 3, 5)) printf("at %d\\n", (int)(p - arr));\n'
+            '  if (int *p = find(arr, 3, 9)) printf("at %d\\n", *p); else printf("missing\\n");\n'
+            '  if (auto sp = make_shared<int>(7)) printf("%d\\n", *sp);\n'
+            '  if (int k = arr[0] - 4) printf("nz %d\\n", k); else printf("zero %d\\n", k);\n'
+            '  return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'got 2 bolt\nnone\nat 1\nmissing\n7\nzero 0\n')
+
+    def test_a_local_reference_called_in_a_stream(self) -> None:
+        'Named &n = b; cout << n.label(): a reference the body declares is an object the stream can ask.'
+        printed = _built_and_run(
+            '// Named &n = b; cout << n.label(): a reference the body declares is an object the stream can ask.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'class Named { public: virtual string label() const { return "named"; } virtual ~Named() {} int n = 3; string plain() const { return "p"; } };\n'
+            'class Both : public Named { public: string label() const override { return "both"; } };\n'
+            'int main() { Both b; Named &n = b; cout << n.label() << n.plain() << "\\n"; const Named &c = b; cout << c.label().size() << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'bothp\n4\n')
+
+    def test_vectors_compared_and_their_elements(self) -> None:
+        'a == b and a < b on two vectors, beside a[0] < a[1] on their elements.'
+        printed = _built_and_run(
+            '// a == b and a < b on two vectors, beside a[0] < a[1] on their elements.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    vector<string> a = {"pear", "apple"}, b = {"pear", "apple"}, c = {"pear", "fig"};\n'
+            '    vector<int> x = {1, 2, 3}, y = {1, 2, 4}, z = {1, 2};\n'
+            '    cout << (a == b) << (a != c) << (a < c) << (c < a) << "\\n";\n'
+            '    cout << (a[0] < a[1]) << (a[1] < a[0]) << (a[0] == b[0]) << (c[1] != a[1]) << "\\n";\n'
+            '    cout << (x == y) << (x < y) << (z < x) << (x < z) << (x != z) << "\\n";\n'
+            '    if (a[1] < c[1] && x[2] < y[2]) cout << "both\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1110\n0111\n01101\nboth\n')
+
+    def test_optionals_compared(self) -> None:
+        'a == b, a != c, c < a and == nullopt on optionals, and *a read through.'
+        printed = _built_and_run(
+            '// a == b, a != c, c < a and == nullopt on optionals, and *a read through.\n'
+            '#include <iostream>\n'
+            '#include <optional>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    optional<int> a = 3, b = 3, c;\n'
+            '    cout << (a == b) << (a != c) << (c < a) << (a < c) << (c == nullopt) << (a != nullopt) << "\\n";\n'
+            '    cout << *a + 1 << " " << a.value_or(9) << c.value_or(9) << "\\n";\n'
+            '    optional<string> s = string("set");\n'
+            '    cout << s->size() << *s << (s == nullopt) << "\\n";\n'
+            '    *a = 10;\n'
+            '    cout << *a << (a == b) << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '111011\n4 39\n3set0\n100\n')
+
+    def test_a_range_moved_is_not_a_cast(self) -> None:
+        "move(a) of one thing is the cast; a function of the program's own named move is its own."
+        printed = _built_and_run(
+            "// move(a) of one thing is the cast; a function of the program's own named move is its own.\n"
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            '#include <utility>\n'
+            'using namespace std;\n'
+            'struct Sink { vector<string> kept; void take(string s) { kept.push_back(std::move(s)); } };\n'
+            'int main() {\n'
+            '    Sink sink;\n'
+            '    string a = "alpha", b = "beta";\n'
+            '    sink.take(move(a));\n'
+            '    sink.take(std::move(b));\n'
+            '    vector<string> all = move(sink.kept);\n'
+            '    cout << all.size() << all[0] << all[1] << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '2alphabeta\n')
+
+    def test_a_c_function_printed_by_a_stream(self) -> None:
+        'cout << sqrt(2.0): what a C library function answers is read from the header that declares it.'
+        printed = _built_and_run(
+            '// cout << sqrt(2.0): what a C library function answers is read from the header that declares it.\n'
+            '#include <cmath>\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'int main() { cout << sqrt(2.0) << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1.41421\n')
+
+    def test_a_map_of_maps_walked(self) -> None:
+        'Two range-fors, the inner one over row.second - a member, not a name.'
+        printed = _built_and_run(
+            '// Two range-fors, the inner one over row.second - a member, not a name.\n'
+            '#include <cstdio>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() { map<int, map<string, int>> grid; grid[2]["x"] = 5; grid[1]["y"] = 6;\n'
+            '  for (auto &row : grid) for (auto &cell : row.second) printf("%d %s %d\\n", row.first, cell.first.c_str(), cell.second); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1 y 6\n2 x 5\n')
+
+    def test_a_range_for_over_what_a_method_answers(self) -> None:
+        'for (const auto &i : sorted()) inside the class and for (auto &i : inv.sorted()) outside it.'
+        printed = _built_and_run(
+            '// for (const auto &i : sorted()) inside the class and for (auto &i : inv.sorted()) outside it.\n'
+            '#include <algorithm>\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'struct Item { string sku; int qty; };\n'
+            'class Inv { vector<Item> items;\n'
+            'public:\n'
+            '  void add(const Item &i) { items.push_back(i); }\n'
+            '  vector<Item> sorted() const { vector<Item> out = items; sort(out.begin(), out.end(), [](const Item &a, const Item &b) { return a.qty > b.qty; }); return out; }\n'
+            '  void report() const { for (const auto &it : sorted()) cout << it.sku << "=" << it.qty << " "; cout << "\\n"; }\n'
+            '  const vector<Item> &all() const { return items; } };\n'
+            'vector<int> evens(int n) { vector<int> v; for (int i = 0; i < n; i += 2) v.push_back(i); return v; }\n'
+            'int main() { Inv inv; inv.add({"a", 1}); inv.add({"b", 5}); inv.report();\n'
+            '  for (auto &it : inv.sorted()) cout << it.sku; cout << "\\n";\n'
+            '  for (const Item &it : inv.all()) cout << it.qty; cout << "\\n";\n'
+            '  for (int e : evens(7)) cout << e; cout << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'b=5 a=1 \nba\n15\n0246\n')
+
+    def test_a_function_copied_from_a_function(self) -> None:
+        'function<int(int)> again = slow; copies the holder and what it holds.'
+        printed = _built_and_run(
+            '// function<int(int)> again = slow; copies the holder and what it holds.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            '#include <functional>\n'
+            '#include <utility>\n'
+            'using namespace std;\n'
+            'int twice(int x) { return 2 * x; }\n'
+            'int main() {\n'
+            '    vector<function<int(int)>> fs;\n'
+            '    fs.push_back(twice);\n'
+            '    fs.push_back([](int x) { return x + 1; });\n'
+            '    int total = 0;\n'
+            '    for (auto &f : fs) total += f(5);\n'
+            '    cout << total << "\\n";\n'
+            '    function<int(int)> slow = twice;\n'
+            '    function<int(int)> again = slow;\n'
+            '    cout << again(4) << "\\n";\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '16\n8\n')
+
+    def test_a_cast_appended_to_a_string(self) -> None:
+        'up += (char)toupper(c): the cast and what it casts are one operand.'
+        printed = _built_and_run(
+            '// up += (char)toupper(c): the cast and what it casts are one operand.\n'
+            '#include <cctype>\n'
+            '#include <cstdio>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() { string s = "hello World", up, low; int n = 65;\n'
+            '  for (char c : s) up += (char)toupper(c);\n'
+            '  for (char c : s) { low += (char)tolower((unsigned char)c); low += (char)(n + 1); }\n'
+            '  up += (char)n; up += (char)-(-66);\n'
+            '  string t = up + (char)33;\n'
+            '  printf("%s %s %s\\n", up.c_str(), low.c_str(), t.c_str()); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'HELLO WORLDAB hBeBlBlBoB BwBoBrBlBdB HELLO WORLDAB!\n')
+
+    def test_a_static_method_through_an_object(self) -> None:
+        'c1.alive() and pc->alive() on a static method, beside set and vector sizes.'
+        printed = _built_and_run(
+            '// c1.alive() and pc->alive() on a static method, beside set and vector sizes.\n'
+            '#include <cstdio>\n'
+            '#include <set>\n'
+            '#include <vector>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct Counter { static int live; int id; Counter() : id(++live) {} static int alive() { return live; } static const int limit = 3; };\n'
+            'int Counter::live = 0;\n'
+            'int main() { set<int> a = {5, 1, 9, 3}, b = {3, 4, 5, 6}; vector<string> x = {"p", "q"}, y = {"r"}, z;\n'
+            '  Counter c1, c2; Counter *pc = &c2;\n'
+            '  printf("%d %d %d %d %d\\n", (int)a.size(), (int)b.size(), (int)x.size(), (int)y.size(), (int)z.size());\n'
+            '  printf("%d %d %d %d %d\\n", Counter::alive(), c1.alive(), pc->alive(), Counter::limit, pc->id); return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '4 4 2 1 0\n2 2 2 3 2\n')
+

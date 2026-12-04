@@ -2759,6 +2759,101 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - what an expression is
+
+Forty programs were written the way a C++ programmer writes them - a word
+count, an inventory, an expression tree, a state machine - and built. Two
+agreed with clang++. Nearly every one of the rest stopped at the same kind
+of place: an expression whose type py2bin had to know and could not read.
+This is what it reads now, and four things that were wrong without saying
+so.
+
+**Wrong, silently, and now right.**
+
+- `string a = s->name();` where `name()` is virtual called the base class's
+  `name` directly: the declaration was filled by the class the pointer was
+  declared with, not through the table. The same call in an expression went
+  through the table; kept in a variable it did not.
+- `auto d = length(p);` on a free function, in a file whose headers hold a
+  class with a `length()` method, was given the method's type - an
+  `unsigned long` where the function answered a `double`. A function is
+  answered by a function, and a method only inside its own class.
+- `&(r)` on a reference to an object was the address of the pointer the
+  reference is carried as. `&r` was right; the parentheses a macro writes
+  around its argument made it wrong, and `(Rect *)&(shape)` read the stack.
+- `std::move(first, last, out)` is `<algorithm>`'s, which moves a range.
+  The name was taken off as if it were the cast, leaving `(first, last,
+  out)` - a comma expression that does nothing. It is left as the call it
+  is, which is refused by name.
+
+**What a call answers.** A stream has to know what it is handed, and so
+does every overloaded call. Read now: what a function from a C header
+answers (`cout << sqrt(2.0) << strlen(s)`), found in the header that
+declares it and not in a list; a method a base class declares (`e.what()`
+on a `logic_error`); a method of the class the body is in, called with no
+receiver; `got->value()` on an `optional<Item>`, which is `Item::value` and
+not the optional's own; `a++` and `*o` on a class that writes them; `end -
+begin` on two pointers; a member of a union.
+
+**A name is looked up where it stands.** A block is rewritten on its own,
+and what it knew of the function around it was every object the function
+declares - above the block or below it. `catch (int v)` ahead of
+`vector<int> v(3);` printed its `v` as the vector. A block that declares
+the name means its own. And an argument's type is asked of the scopes
+around the call, nearest first, in every place an overload is chosen.
+
+**A declaration in a condition.** `if (auto got = take(2))`, `if (auto it
+= m.find(k); it != m.end())`, `switch (int k = next(); k)` and `while (Node
+*n = pop())` are a block holding the declaration and the statement.
+
+**A call through a cast.** `static_cast<Rect &>(shape).name()` and
+`static_cast<Derived *>(this)->impl()`: the cast of a name computes
+nothing, so it is given a name of its own ahead of the statement and the
+call is made on that - where the statement stands alone in a block and
+does not itself set what is cast. A cast to a reference is the address,
+taken as a pointer to the type asked for and read through.
+
+**A virtual method that answers an object** is given room wherever it is
+called: in a stream, as an operand, in a `return`, inside the class with
+no receiver or with `this->`, and on a reference the body declares itself
+(`Named &n = b; cout << n.label();`).
+
+**An answer built from something else.** `return out;` on an `Item`, from
+a method answering `optional<Item>`, builds the optional - a free function
+already did. `return make_unique<Add>(l, r);` from a function answering
+`unique_ptr<Expr>` asks for the constructor taking a holder of a derived
+class, as a declaration does.
+
+**A range-for over anything.** `for (auto &cell : row.second)`, `for
+(const auto &i : inv.sorted())`, `for (auto &x : sorted())` inside the
+class: what is walked need not be a name.
+
+**The library.** `to_string` of a `double`. `==`, `!=` and `<` on two
+vectors, by their elements - and `v[0] < v[1]` is still the elements' own.
+`*o`, `==`, `!=` and `<` on an optional, against another and against
+`nullopt`. A `map` of `map`s, whose default arguments have defaults of
+their own. `move(x)` without `std::` where the file says `using namespace
+std;` and declares no `move` itself. `function<int(int)> b = a;` copies
+one. `c.alive()` on a static method. `up += (char)toupper(c)`.
+
+**What is still refused**, each by name: a `function` built from braces
+or called as a member of a pair; `weak_ptr`; a lambda with `auto`
+parameters that is handed on and not called; a template the deduction
+cannot follow (`distance`, `max(2.5, 1.5)` beside an `int` form, a pointer
+to member as an argument); a structured binding of an array or a tuple; a
+class with both a copy and a move constructor; a template that is neither
+a class nor a function; `dynamic_cast<T *>(p)->m` used without keeping the
+pointer.
+
+Run whole before the push, the corpus refused one program that had built
+before: a vector's new `<` was written over references to its elements, and
+a reference to a pointer is not something the C stage takes, so every
+`vector<T *>` stopped building whether it was compared or not. It is
+written over pointers to the elements now. None of this round's Windows or
+Linux binaries has been run on the machine it is for.
+
+2496 tests, 939 programs against clang++, 12 projects, 6192 builds across six targets. `compile-capi` was not touched.
+
 ### 0.9.13 - what was refused and is not
 
 The last note ended with a list of what was refused. This is that list,
