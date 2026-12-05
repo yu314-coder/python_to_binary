@@ -2760,6 +2760,94 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - what a call is handed
+
+The forty idiomatic programs again, from where the last round left them.
+Most of what stopped them this time was a call: what it is handed, and
+what it hands back. Four things were wrong without saying so.
+
+**Wrong, silently, and now right.**
+
+- `int a = -1, b = -1, c = -1;` puts no type in front of `c`, and the
+  reader that finds a name's declaration looked for one with a type in
+  front. It found a `char c;` inside one of py2bin's own headers. So `in >>
+  c` was handed a temporary converted from that `char`, the read went into
+  the temporary, and `c` kept the value it started with. A name declared
+  after a comma is now found where it stands, and the nearest declaration
+  above the use is the one that answers.
+- `file >> n` at a word that is not a number read the word, called it 0,
+  and reported nothing wrong: `12 x 7` read as three integers. A number is
+  read from the characters a number is written in and no others; anything
+  else fails the stream and stays where it was.
+- A read that fails stores 0 (C++11), and a read on a stream that has
+  already failed, or ended, stores nothing. The string streams left the
+  variable as it was in the first case and went on reading in the second.
+- `Rect copy = *static_cast<Rect *>(&b);` - a copy of an object's base
+  part, read through a cast - was the bytes of the base part and nothing
+  else: the derived object's table pointer came with them, so a virtual
+  call on the copy ran the derived method, and the copy was never
+  destroyed. It is copied as the class it is declared as, and destroyed
+  at the end of its block. This one sat behind a refusal until this round.
+  `catch (Err e)` is the same shape underneath - a copy read through a
+  cast of what is in flight - and its copy is destroyed now as well; the
+  thrown object itself still is not, which is open.
+
+**A virtual method that takes a reference.** `virtual string pad(const
+string &s, int n) const` was refused wherever it appeared - the prototype
+its table is built from kept the `&` - and no program in the corpus had
+one. Now: the prototype; a literal handed to a `const string &` through the
+table, for which a string is built and taken apart; an element or a
+dereferenced pointer handed by reference; a number bound to a `const double
+&`, of that type or converted to it; `return s;` from a method answering a
+copy of its reference parameter.
+
+**A base's method, named.** `"square(" + Rect::name() + ")"`, `string
+inner = Shape::name();` and `Rect::name().size()`: the call C++ does not
+send through the table answers an object like any other and is given room.
+A base's member is read as the derived class's own, with `this->` or
+without, where its type is asked.
+
+**A literal on the left.** `"a" + names[1]`, `(fresh ? "new " : "restock
+") + sku`, `"[" + label + "]"` where `label` is inherited.
+
+**An operator with a number on the left.** `Vec2 operator*(double k,
+const Vec2 &v)` cannot be a member of a `double`, so it is a function with
+a name and `2.0 * a` a call of it - where the number is one operand, with
+nothing in front of it that binds as tightly. `x * 2.0 * v` is left for
+the C stage to refuse.
+
+**A list for an answer.** `return {a.x + b.x, a.y + b.y};` from a function
+at file scope - an aggregate, a class with a constructor, a vector. A
+member could already.
+
+**Constructors.** `using Animal::Animal;` writes the base's constructors
+out as the derived class's. `constexpr Version(int a, int b)` is a
+constructor. `Bird() : Animal("bird", 2)` builds the string the base asks
+for.
+
+**The library.** `pair<string, int> p = *it;` on a map's iterator: the
+star is the iterator's own, and the copy is of what it answers. A vector
+built from a map's `begin()` and `end()`.
+`graph["a"].insert("b");` - a method answering an object, on what a
+subscript reaches. `clear()` and `bad()` on a string stream.
+
+**What is still refused**, each by name: a `string` built from a
+`string_view`; a class nested in a class template (`List<T>::Node`); a
+`function` member filled from braces; a structured binding to a function
+pointer, called; a brace list pushed into a vector of a struct with an
+`enum class` member; and the rest of the last round's list.
+
+Run whole before the push, the corpus refused one program that had built
+before: `t.names[0] + "+" + t.names[1]`, where `names` is an array of
+strings in a struct. The new rule for a literal on the left asked what a
+container's subscript answers, and a plain array is no container. The
+whole subscript is asked now, so `"a" + s[1]` on one string stays the
+character it is. Two tests that quoted the old text of a `catch` by value
+were brought up to date. None of this round's Windows or Linux binaries
+has been run on the machine it is for.
+
+2531 tests, 965 programs against clang++ (and 5 with no reference), 12 projects, 6348 builds across six targets. SidecarBridge rebuilt to `main.exe` from a clone, its unit differing only in the stream library. `compile-capi` was changed in the notes above this one, each pushed and checked on its own.
+
 ### 0.9.13 - a worker process
 
 **A program that starts worker processes can be one.** `multiprocessing`

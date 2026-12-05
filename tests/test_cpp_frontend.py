@@ -3552,7 +3552,9 @@ class ThrownObjects(unittest.TestCase):
         self.assertIn("malloc(sizeof(struct Err))", out)
         self.assertIn("__py2bin_in_flight = (long long)__py2bin_raised", out)
         # And the handler gets a copy of it, built from what is in flight.
-        self.assertIn("Err e = *(Err *)__py2bin_in_flight;", out)
+        self.assertIn(
+            "struct Err e; __py2bin_copy_into(&e, (Err *)__py2bin_in_flight);", out
+        )
 
     def test_a_number_still_goes_in_the_word_itself(self) -> None:
         out = translate(
@@ -3706,7 +3708,13 @@ class ThrownTemporaries(unittest.TestCase):
             "int main(void){ try { f(); } catch (std::out_of_range e) "
             "{ return 1; } return 0; }",
         )
-        self.assertIn("out_of_range e = *", out)
+        self.assertIn(
+            "struct out_of_range e; __py2bin_copy_into(&e, "
+            "(out_of_range *)__py2bin_in_flight);",
+            out,
+        )
+        # A copy is an object of its own, and is destroyed on the way out.
+        self.assertIn("out_of_range__dtor(&e); return 1;", out)
 
 
 class StatementOrder(unittest.TestCase):
@@ -8766,4 +8774,626 @@ class WhatAnExpressionIsWhenRun(unittest.TestCase):
         )
         if printed is not None:
             self.assertEqual(printed, '4 4 2 1 0\n2 2 2 3 2\n')
+
+
+
+class WhatACallIsHanded(unittest.TestCase):
+    """Round I, the readers on their own: each answers from the text alone."""
+
+    def test_a_later_declarator_is_found_where_it_stands(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = "void f() { char c; }\nint main() { int a = -1, b = -1, c = -1; g(c); }"
+        self.assertEqual(F._deduced_type("c", text, text.index("g(")), "int")
+        self.assertEqual(F._deduced_type("c", text, text.index("}")), "char")
+
+    def test_a_comma_expression_declares_nothing(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        code = "void f() { x = a, c = 3; g(a, c); }"
+        self.assertEqual(F._later_declarators(code, "c"), [])
+
+    def test_a_number_first_operator_is_a_named_function(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = (
+            "struct V { double x; };\n"
+            "V operator*(double k, const V &v) { V r; r.x = k * v.x; return r; }\n"
+            "int main() { V a; double h = 2; V b = 2.0 * a; V c = h * a; double d = h * 2.0; return 0; }\n"
+        )
+        out = F._number_first_operators(text)
+        self.assertNotIn("operator*", out)
+        self.assertIn("V b = __py2bin_number_op_mul__V(2.0, a);", out)
+        self.assertIn("V c = __py2bin_number_op_mul__V(h, a);", out)
+        self.assertIn("double d = h * 2.0;", out)
+
+    def test_the_middle_of_a_product_is_left_alone(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = (
+            "struct V { double x; };\n"
+            "V operator*(double k, const V &v) { V r; r.x = k * v.x; return r; }\n"
+            "int main() { V a; double h = 2; V b = h * 2.0 * a; return 0; }\n"
+        )
+        self.assertIn("V b = h * 2.0 * a;", F._number_first_operators(text))
+
+    def test_a_listed_answer_is_given_its_type(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = (
+            "struct V { double x, y; };\n"
+            "V mk(int k) { if (k < 0) return {0, 0}; return {k + 0.5, k * 2.0}; }\n"
+            "int n() { return {}; }\n"
+            "int main() { auto f = [](int k) -> V { return {1, 2}; }; return 0; }\n"
+        )
+        out = F._name_listed_answers(text)
+        self.assertIn("return V {0, 0};", out)
+        self.assertIn("return V {k + 0.5, k * 2.0};", out)
+        self.assertIn("-> V { return {1, 2}; }", out)
+
+    def test_inherited_constructors_are_written_out(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = (
+            "struct A { int n; explicit A(int k) : n(k) {} A(int k, int j = 2) : n(k + j) {} A(const A &o) : n(o.n) {} };\n"
+            "struct D : public A { using A::A; int twice() { return n * 2; } };\n"
+        )
+        out = F._inherited_constructors(text)
+        self.assertNotIn("using A::A", out)
+        self.assertIn("D(int k) : A(k) {}", out)
+        self.assertIn("D(int k, int j = 2) : A(k, j) {}", out)
+        self.assertNotIn("D(const A &o)", out)
+
+    def test_a_constexpr_constructor_is_a_constructor(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        out = F._strip_constexpr("struct V { int a; constexpr V(int x) : a(x) {} constexpr int twice() const { return a * 2; } };")
+        self.assertIn(" V(int x) : a(x) {}", out)
+        self.assertNotIn("const V(int x)", out)
+        self.assertIn("const int twice()", out)
+class WhatACallIsHandedWhenRun(unittest.TestCase):
+    """Round I: what a call is handed - a literal for a string, a reference through a table, a base's answer - and what a read that fails leaves behind. Each program's output is clang++'s."""
+
+    def test_a_base_call_added_to_a_literal(self) -> None:
+        '`"square(" + Rect::name() + ")"` - the base\'s own method, named, answers an object and is an operand.'
+        printed = _built_and_run(
+            '// `"square(" + Rect::name() + ")"` - the base\'s own method, named, answers an object and is an operand.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct Shape { virtual ~Shape() {} virtual string name() const { return "shape"; } };\n'
+            'struct Rect : Shape { string name() const override { return "rect"; } };\n'
+            'struct Square : Rect { string name() const override { return "square(" + Rect::name() + ")"; } };\n'
+            'int main() {\n'
+            '    Square s; Shape &r = s;\n'
+            '    cout << r.name() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'square(rect)\n')
+
+    def test_a_choice_of_literals_added_to_a_string(self) -> None:
+        '`(fresh ? "new " : "restock ") + sku` - either arm is a literal, and the string\'s + is still the one meant.'
+        printed = _built_and_run(
+            '// `(fresh ? "new " : "restock ") + sku` - either arm is a literal, and the string\'s + is still the one meant.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'void note(const string &s) { cout << s << "\\n"; }\n'
+            'int main() {\n'
+            '    string sku = "bolt"; bool inserted = true;\n'
+            '    note((inserted ? "new " : "restock ") + sku);\n'
+            '    inserted = false;\n'
+            '    string t = (inserted ? "new " : "restock ") + sku + "!";\n'
+            '    cout << t << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'new bolt\nrestock bolt!\n')
+
+    def test_a_constexpr_constructor(self) -> None:
+        'A constructor marked constexpr is a constructor, and an object built by one at file scope is an object.'
+        printed = _built_and_run(
+            '// A constructor marked constexpr is a constructor, and an object built by one at file scope is an object.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct Version {\n'
+            '    int major, minor;\n'
+            '    constexpr Version(int a, int b) : major(a), minor(b) {}\n'
+            '    constexpr bool newer(const Version &o) const { return major > o.major || (major == o.major && minor > o.minor); }\n'
+            '};\n'
+            'constexpr Version current(2, 5);\n'
+            'int main() {\n'
+            '    Version old(1, 9);\n'
+            '    cout << current.newer(old) << old.newer(current) << current.major << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '102\n')
+
+    def test_a_copy_of_what_a_map_iterator_points_at(self) -> None:
+        "`pair<string, int> p = *it;` - the star is the iterator's own, and the copy is of the element."
+        printed = _built_and_run(
+            "// `pair<string, int> p = *it;` - the star is the iterator's own, and the copy is of the element.\n"
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    map<string, int> m; m["a"] = 1; m["b"] = 2;\n'
+            '    auto it = m.begin();\n'
+            '    pair<string, int> p = *it;\n'
+            '    ++it;\n'
+            '    cout << p.first << p.second << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a1\n')
+
+    def test_a_failed_read_from_a_file(self) -> None:
+        'The same from a file: `>> n` at a word that is not a number fails and leaves the word to be read as one.'
+        printed = _built_and_run(
+            '// The same from a file: `>> n` at a word that is not a number fails and leaves the word to be read as one.\n'
+            '#include <fstream>\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    { ofstream out("a_failed_read_probe.txt"); out << "12 x 7\\n-3.5e1 +4 end\\n"; }\n'
+            '    ifstream in("a_failed_read_probe.txt");\n'
+            '    int a = -1, b = -1, c = -1; string w = "kept";\n'
+            '    in >> a >> b >> c >> w;\n'
+            '    cout << a << " " << b << " " << c << " " << w << " " << in.fail() << "\\n";\n'
+            '    in.clear();\n'
+            "    double d = 1; long l = 2; string word; int past = 99; char ch = '?';\n"
+            '    in >> word >> c >> d >> l >> word >> past >> ch;\n'
+            '    cout << word << " " << c << " " << d << " " << l << " " << past << " " << ch << " " << in.fail() << "\\n";\n'
+            '    ifstream again("a_failed_read_probe.txt");\n'
+            '    int total = 0, v = 5;\n'
+            '    while (again >> v) total += v;\n'
+            '    cout << total << " " << v << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '12 0 -1 kept 1\nend 7 -35 4 99 ? 1\n12 0\n')
+
+    def test_a_failed_read_from_a_string(self) -> None:
+        'What a failed read stores: 0 where there was something that is not a number, nothing where the stream had already failed or ended.'
+        printed = _built_and_run(
+            '// What a failed read stores: 0 where there was something that is not a number, nothing where the stream had already failed or ended.\n'
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    istringstream in("12 x 7");\n'
+            '    int a = -1, b = -1, c = -1; string w = "kept"; char ch = \'?\'; double d = 2.5;\n'
+            '    in >> a >> b >> c >> w >> ch >> d;\n'
+            '    cout << a << " " << b << " " << c << " " << w << " " << ch << " " << d << " " << in.fail() << "\\n";\n'
+            '    istringstream done("5");\n'
+            '    int x = -1, y = -1; string z = "same";\n'
+            '    done >> x >> y;\n'
+            '    cout << x << " " << y << " " << done.fail() << "\\n";\n'
+            '    done.clear();\n'
+            '    done >> z;\n'
+            '    cout << z << done.fail() << "\\n";\n'
+            '    stringstream both; both << "3.5 word";\n'
+            '    double f = 0; int n = 9; string s;\n'
+            '    both >> f >> n;\n'
+            '    cout << f << " " << n << " " << both.fail() << "\\n";\n'
+            '    both.clear(); both >> s; cout << s << "\\n";\n'
+            '    int total = 0, v; istringstream nums("1 2 3 oops 4");\n'
+            '    while (nums >> v) total += v;\n'
+            '    cout << total << " " << v << "\\n";\n'
+            '    string line = "untouched"; getline(nums, line); cout << line << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '12 0 -1 kept ? 2.5 1\n5 -1 1\nsame1\n3.5 0 1\nword\n6 0\nuntouched\n')
+
+    def test_a_literal_added_to_an_element(self) -> None:
+        '`"a" + v[1]` on a vector of strings.'
+        printed = _built_and_run(
+            '// `"a" + v[1]` on a vector of strings.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            '#include <map>\n'
+            'using namespace std;\n'
+            'struct B { string n = "bn"; virtual ~B() {} virtual string name() const { return "base"; } string tag() const { return "tag"; } };\n'
+            'string f() { return "eff"; }\n'
+            '\n'
+            'int main() { vector<string> v = {"p", "q"}; string a = "a" + v[1]; cout << a << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'aq\n')
+
+    def test_a_method_on_what_a_subscript_reaches(self) -> None:
+        '`graph["a"].insert("b");` - a method answering an object, called on what a container\'s [] reaches and its answer dropped.'
+        printed = _built_and_run(
+            '// `graph["a"].insert("b");` - a method answering an object, called on what a container\'s [] reaches and its answer dropped.\n'
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <set>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    map<string, set<string>> graph;\n'
+            '    graph["a"].insert("b"); graph["a"].insert("c"); graph["b"].insert("a"); graph["a"].insert("b");\n'
+            '    for (const auto &kv : graph) { cout << kv.first << ":"; for (const auto &s : kv.second) cout << s; cout << " "; }\n'
+            '    cout << graph["a"].size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a:bc b:a 2\n')
+
+    def test_a_number_times_an_object(self) -> None:
+        '`2.0 * a` - an operator whose left operand is a number is a function, and the use of it a call.'
+        printed = _built_and_run(
+            '// `2.0 * a` - an operator whose left operand is a number is a function, and the use of it a call.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct Vec2 { double x, y; Vec2 operator*(double k) const { return {x * k, y * k}; } };\n'
+            'Vec2 operator*(double k, const Vec2 &v) { return v * k; }\n'
+            'Vec2 operator+(const Vec2 &a, const Vec2 &b) { return {a.x + b.x, a.y + b.y}; }\n'
+            'int main() {\n'
+            '    Vec2 a{1, 2};\n'
+            '    Vec2 b = 2.0 * a;\n'
+            '    Vec2 c = a * 3.0 + b;\n'
+            '    cout << b.x << b.y << " " << c.x << c.y << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '24 510\n')
+
+    def test_a_reference_parameter_returned_by_value(self) -> None:
+        '`string same(const string &s) const { return s; }` - a method answering a copy of what it was handed.'
+        printed = _built_and_run(
+            '// `string same(const string &s) const { return s; }` - a method answering a copy of what it was handed.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct P { string id(const string &s) const { return s; } string twice(const string &s) { string t = s; return t + s; } };\n'
+            'struct V { virtual ~V() {} virtual string id(const string &s) const { return s; } virtual string keep(const string &s) { return s; } };\n'
+            'int main() { P p; V v; string k = "ab"; cout << p.id(k) << p.twice(k) << v.id(k) << v.keep(k) << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'ababababab\n')
+
+    def test_a_string_stream_cleared(self) -> None:
+        'A read that fails leaves the stream failed and what it could not read where it was; clear() lets the next read try again.'
+        printed = _built_and_run(
+            '// A read that fails leaves the stream failed and what it could not read where it was; clear() lets the next read try again.\n'
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    istringstream bad("12 x 7");\n'
+            '    int v1 = 0, v2 = -1; string word;\n'
+            '    bad >> v1 >> v2;\n'
+            '    cout << v1 << v2 << bad.fail() << "\\n";\n'
+            '    bad.clear();\n'
+            '    bad >> word >> v2;\n'
+            '    cout << word << v2 << bad.fail() << bad.bad() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1201\nx700\n')
+
+    def test_a_template_copying_what_an_iterator_points_at(self) -> None:
+        "The same inside a function template handed a map's iterators."
+        printed = _built_and_run(
+            "// The same inside a function template handed a map's iterators.\n"
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'template <typename It> int total(It first, It last) { int t = 0; while (first != last) { pair<string, int> one = *first; t += one.second; ++first; } return t; }\n'
+            'int main() {\n'
+            '    map<string, int> m; m["a"] = 1; m["b"] = 2;\n'
+            '    cout << total(m.begin(), m.end()) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '3\n')
+
+    def test_a_third_declarator_read_into(self) -> None:
+        '`int a, b, c; in >> c;` - `c` has no type in front of it, and is still the `int` declared here and not a `char c` in some header.'
+        printed = _built_and_run(
+            '// `int a, b, c; in >> c;` - `c` has no type in front of it, and is still the `int` declared here and not a `char c` in some header.\n'
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    istringstream in("1 2 3 4 5 6");\n'
+            '    int a = -1, b = -1, c = -1;\n'
+            '    in >> a; in >> b; in >> c;\n'
+            '    int q = -1; int c2 = -1, d = -1, e = -1;\n'
+            '    in >> q; in >> d; in >> e;\n'
+            '    cout << a << b << c << q << d << e << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '123456\n')
+
+    def test_a_vector_built_from_a_map(self) -> None:
+        "A vector built from a map's begin() and end(): each element is a copy of what the iterator's own * answers."
+        printed = _built_and_run(
+            "// A vector built from a map's begin() and end(): each element is a copy of what the iterator's own * answers.\n"
+            '#include <iostream>\n'
+            '#include <map>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'int main() {\n'
+            '    map<string, int> counts; counts["b"] = 2; counts["a"] = 5; counts["c"] = 1;\n'
+            '    vector<pair<string, int>> all(counts.begin(), counts.end());\n'
+            '    for (const auto &p : all) cout << p.first << p.second << " ";\n'
+            '    cout << all.size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a5 b2 c1 3\n')
+
+    def test_a_virtual_method_handed_a_literal(self) -> None:
+        'A virtual method taking a `const string &`, called through a reference to the base with a literal.'
+        printed = _built_and_run(
+            '// A virtual method taking a `const string &`, called through a reference to the base with a literal.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            "struct B { virtual ~B() {} virtual string pad(const string &s, int n) const { return s + string(n, '.'); } };\n"
+            'struct D : B { string pad(const string &s, int n) const override { return s; } };\n'
+            'int main() { D d; B &b = d; cout << b.pad("ab", 2) << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'ab\n')
+
+    def test_an_inherited_constructor(self) -> None:
+        "`using Animal::Animal;` - the base's constructors are the derived class's."
+        printed = _built_and_run(
+            "// `using Animal::Animal;` - the base's constructors are the derived class's.\n"
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'class Animal {\n'
+            'protected: string name;\n'
+            'public:\n'
+            '    explicit Animal(string n) : name(n) { cout << "+" << name << " "; }\n'
+            '    virtual ~Animal() { cout << "-" << name << " "; }\n'
+            '    virtual string speak() const = 0;\n'
+            '};\n'
+            'class Dog : public Animal {\n'
+            'public:\n'
+            '    using Animal::Animal;\n'
+            '    string speak() const override { return name + " woofs"; }\n'
+            '};\n'
+            'int main() {\n'
+            '    { Dog d("rex"); cout << d.speak() << " "; }\n'
+            '    cout << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '+rex rex woofs -rex \n')
+
+    def test_an_inherited_member_added_to_a_literal(self) -> None:
+        '`"[" + n + "]"` where `n` is a member of the base.'
+        printed = _built_and_run(
+            '// `"[" + n + "]"` where `n` is a member of the base.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct B { string n = "bn"; };\n'
+            'struct D : B { string mine() const { return "[" + n + "]"; } }; int main() { D d; cout << d.mine() << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[bn]\n')
+
+    def test_an_inherited_member_through_this(self) -> None:
+        '`"[" + this->n + "]"` where `n` is a member of the base.'
+        printed = _built_and_run(
+            '// `"[" + this->n + "]"` where `n` is a member of the base.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct B { string n = "bn"; };\n'
+            'struct D : B { string mine() const { return "[" + this->n + "]"; } }; int main() { D d; cout << d.mine() << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '[bn]\n')
+
+    def test_base_calls_as_operands(self) -> None:
+        "A base's method that answers an object: kept in a variable, added to a literal, asked for its size, through two levels of base."
+        printed = _built_and_run(
+            "// A base's method that answers an object: kept in a variable, added to a literal, asked for its size, through two levels of base.\n"
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct B { virtual ~B() {} virtual string name() const { return "base"; } virtual string pad(const string &s, int n) const { return s + string(n, \'.\'); } };\n'
+            'struct M : B { string name() const override { return "mid<" + B::name() + ">"; } };\n'
+            'struct D : M {\n'
+            '    string name() const override { string inner = M::name(); string far = B::name(); return inner + "/" + far; }\n'
+            '    string pad(const string &s, int n) const override { return "[" + B::pad(s, n) + "]" + B::pad("x", 1); }\n'
+            '    int len() const { return (int)M::name().size(); }\n'
+            '};\n'
+            'int main() { D d; B &b = d; cout << b.name() << " " << b.pad("ab", 2) << " " << d.len() << "\\n"; return 0; }\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'mid<base>/base [ab..]x. 9\n')
+
+    def test_brace_lists_returned_from_free_functions(self) -> None:
+        '`return {a, b};` from a function at file scope: an aggregate, a class with a constructor, a vector.'
+        printed = _built_and_run(
+            '// `return {a, b};` from a function at file scope: an aggregate, a class with a constructor, a vector.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'struct Vec2 { double x, y; };\n'
+            'struct Named { string name; int n; };\n'
+            'struct Built { int a; Built(int x, int y) : a(x + y) {} };\n'
+            'Vec2 mk(int k) { if (k < 0) return {0, 0}; return {k + 0.5, k * 2.0}; }\n'
+            'Named label(const string &s) { return {s + "!", (int)s.size()}; }\n'
+            'Built add(int x, int y) { return {x, y}; }\n'
+            'vector<int> three(int k) { return {k, k + 1, k + 2}; }\n'
+            'int main() {\n'
+            '    Vec2 a = mk(1), z = mk(-1); Named n = label("hi"); Built b = add(2, 3); vector<int> v = three(7);\n'
+            '    cout << a.x << a.y << z.x << " " << n.name << n.n << " " << b.a << " " << v[0] << v[2] << v.size() << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '1.520 hi!2 5 793\n')
+
+    def test_inherited_constructors_beside_its_own(self) -> None:
+        'Two inherited constructors beside one the class writes itself, which hands the base a literal for a `const string &`.'
+        printed = _built_and_run(
+            '// Two inherited constructors beside one the class writes itself, which hands the base a literal for a `const string &`.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'class Animal {\n'
+            'protected: string name; int legs;\n'
+            'public:\n'
+            '    explicit Animal(string n) : name(n), legs(4) { cout << "+" << name << " "; }\n'
+            '    Animal(const string &n, int l) : name(n), legs(l) { cout << "+" << name << l << " "; }\n'
+            '    virtual ~Animal() { cout << "-" << name << " "; }\n'
+            '    virtual string speak() const = 0;\n'
+            '};\n'
+            'class Dog : public Animal {\n'
+            'public:\n'
+            '    using Animal::Animal;\n'
+            '    string speak() const override { return name + " woofs"; }\n'
+            '};\n'
+            'struct Bird : Animal {\n'
+            '    using Animal::Animal;\n'
+            '    Bird() : Animal("bird", 2) {}\n'
+            '    string speak() const override { return name + " sings on " + to_string(legs); }\n'
+            '};\n'
+            'int main() {\n'
+            '    { Dog d("rex"); Dog e("tri", 3); Bird b; Bird c("owl", 2); cout << d.speak() << " " << e.speak() << " " << b.speak() << " " << c.speak() << " "; }\n'
+            '    cout << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '+rex +tri3 +bird2 +owl2 rex woofs tri woofs bird sings on 2 owl sings on 2 -owl -bird -tri -rex \n')
+
+    def test_number_first_operators(self) -> None:
+        'Operators with a number on the left, each answering from a brace list, beside the members that take the number on the right.'
+        printed = _built_and_run(
+            '// Operators with a number on the left, each answering from a brace list, beside the members that take the number on the right.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct Vec2 {\n'
+            '    double x, y;\n'
+            '    Vec2 operator*(double k) const { return {x * k, y * k}; }\n'
+            '    Vec2 operator+(const Vec2 &o) const { return {x + o.x, y + o.y}; }\n'
+            '};\n'
+            'Vec2 operator*(double k, const Vec2 &v) { return v * k; }\n'
+            'Vec2 operator-(int k, const Vec2 &v) { return {k - v.x, k - v.y}; }\n'
+            'double dot(const Vec2 &a, const Vec2 &b) { return a.x * b.x + a.y * b.y; }\n'
+            'int main() {\n'
+            '    Vec2 a{1, 2}; double h = 0.5; int n = 3;\n'
+            '    Vec2 b = 2.0 * a;\n'
+            '    Vec2 c = h * a + b;\n'
+            '    Vec2 d = (h + 1) * a;\n'
+            '    Vec2 e = n - a;\n'
+            '    Vec2 f = a * 3.0 + 2 * b;\n'
+            '    double plain = h * 2.0 * n;\n'
+            '    cout << b.x << b.y << " " << c.x << c.y << " " << d.x << d.y << " " << e.x << e.y << " " << f.x << f.y << " " << plain << " " << dot(2.0 * a, b) << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '24 2.55 1.53 21 714 3 20\n')
+
+    def test_references_bound_through_a_table(self) -> None:
+        'Through a table: an object by reference, and numbers of other widths bound to `const double &` and `const long &`.'
+        printed = _built_and_run(
+            '// Through a table: an object by reference, and numbers of other widths bound to `const double &` and `const long &`.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            'using namespace std;\n'
+            'struct Shape;\n'
+            'struct Visitor { virtual ~Visitor() {} virtual void visit(Shape &s) = 0; virtual double scale(const double &by, const long &n) const { return by * (double)n; } };\n'
+            'struct Shape { int sides; string name; };\n'
+            'struct Counter : Visitor { int total = 0; void visit(Shape &s) override { total += s.sides; s.sides = 0; } };\n'
+            'int main() {\n'
+            '    Counter c; Visitor &v = c; Shape a{3, "tri"}, b{4, "quad"}; Shape *pb = &b;\n'
+            '    v.visit(a); v.visit(*pb);\n'
+            '    int i = 3; float f = 1.5f; short sh = 2;\n'
+            '    cout << c.total << a.sides << b.sides << " " << v.scale(i, sh) << " " << v.scale(f, i) << " " << v.scale(2, 3) << " " << v.scale(i + 0.5, i * 2) << "\\n";\n'
+            '    for (int k = 0; k < 2; ++k) cout << v.scale(k, k + 1) << " ";\n'
+            '    cout << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '700 6 4.5 6 21\n0 2 \n')
+
+    def test_virtual_methods_taking_references(self) -> None:
+        'Virtual methods whose parameters are references - to a string, a vector, an int that is written to, a number bound from a literal.'
+        printed = _built_and_run(
+            '// Virtual methods whose parameters are references - to a string, a vector, an int that is written to, a number bound from a literal.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <vector>\n'
+            'using namespace std;\n'
+            'struct Sink {\n'
+            '    virtual ~Sink() {}\n'
+            '    virtual void take(const string &s, int &count) const = 0;\n'
+            '    virtual string join(const vector<string> &parts, const string &sep) const { string out; for (size_t i = 0; i < parts.size(); ++i) { if (i) out += sep; out += parts[i]; } return out; }\n'
+            '    virtual void bump(int &n, const double &by) { n += (int)by; }\n'
+            '};\n'
+            'struct Loud : Sink {\n'
+            '    void take(const string &s, int &count) const override { cout << s << "! "; ++count; }\n'
+            '    string join(const vector<string> &parts, const string &sep) const override { return "<" + Sink::join(parts, sep) + ">"; }\n'
+            '};\n'
+            'int main() {\n'
+            '    Loud l; Sink &s = l; int n = 0; vector<string> v = {"a", "b", "c"};\n'
+            '    s.take("hey", n); s.take(v[1], n); s.bump(n, 2.9);\n'
+            '    cout << n << " " << s.join(v, "-") << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'hey! b! 4 <a-b-c>\n')
+
+    def test_a_copy_read_through_a_cast(self) -> None:
+        '`Rect copy = *static_cast<Rect *>(&b);` - a copy of the base part is an object of its own: copied as one, and destroyed.'
+        printed = _built_and_run(
+            '// `Rect copy = *static_cast<Rect *>(&b);` - a copy of the base part is an object of its own: copied as one, and destroyed.\n'
+            '#include <iostream>\n'
+            'using namespace std;\n'
+            'struct A { int n; A(int k) : n(k) {} virtual ~A() { cout << "~A" << n << " "; } };\n'
+            'struct B : A { B() : A(7) {} ~B() { cout << "~B "; } };\n'
+            'int main() {\n'
+            '    B b;\n'
+            '    { A copy = *static_cast<A *>(&b); cout << copy.n << " "; }\n'
+            '    { A *p = &b; A two = *p; cout << two.n << " "; }\n'
+            '    { A three = *(A *)&b; cout << three.n << " "; }\n'
+            '    { A four = static_cast<A &>(b); cout << four.n << " "; }\n'
+            '    { A five = b; cout << five.n << " "; }\n'
+            '    cout << "| ";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '7 ~A7 7 ~A7 7 ~A7 7 ~A7 7 ~A7 | ~B ~A7 ')
 
