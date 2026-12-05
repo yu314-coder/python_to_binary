@@ -2759,6 +2759,57 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - a generator expression in a loop
+
+`compile-capi` refused a generator expression written in a function's
+loop: `next((x for x in xs if x == r), None)` where the loop assigns `r`
+stopped with `this closure captures r, which the enclosing scope binds
+again afterwards`. A genexp is a closure - it reads `r` when it is asked
+for a value, not when it is written - and a capture by value would be
+right for the one used at once and wrong for one kept and run later. So
+it was refused. What a genexp reads and its scope goes on changing is a
+cell now, as it already was for a `lambda`: both are right, and the
+answer for `kept.append(x + r for x in xs)` read after the loop is the
+last `r`, as it is in Python.
+
+The same in four more places, all of them refused or wrong before:
+
+- **One genexp inside another.** `tuple(tuple(round(v, 1) for v in p) for
+  p in pts)` in a loop was refused naming `_py2bin_ge1`, a name the
+  program never wrote. And where the inner one reads the outer one's
+  variable - `tuple(tuple(v * p[0] for v in p) for p in rows)` - it
+  compiled, outside a loop, and raised `NameError: name 'p' is not
+  defined` when run. The outer one makes a cell for that variable and
+  hands it to the inner one.
+- **Inside a list, set or dict comprehension**, reading the
+  comprehension's variable: `[sum(v * k for v in row) for k in ks]`.
+- **Inside a generator or a coroutine**, reading its names. Every closure
+  there is refused, because a generator's names are kept on the object
+  that runs it; a genexp is handed what it reads instead. A `lambda` or a
+  `def` there that reads the generator's names is still refused, by name.
+- **A name a comprehension also binds** - `list(r for r in xs)` beside a
+  captured `r` - keeps the two apart, as Python does.
+
+**What only a cycle keeps alive is freed.** Measuring the above found
+something larger. CPython schedules a collection when enough has been
+allocated and runs it the next time its interpreter loop looks up - and a
+compiled program never enters that loop by itself. A class made in a
+loop, a tree whose nodes point at their parent, a generator expression
+(which is a class): none was ever freed unless the program happened to
+call something written in Python. `class A: pass` three hundred thousand
+times held 712 MB, and holds 18 MB now. Every so many turns of a loop a
+Python function that does nothing is called, which is what lets the
+collector look. A loop of arithmetic on machine numbers alone makes
+nothing a cycle could keep and is left exactly as it was: the same speed,
+measured. A loop over objects pays one load and compare a turn.
+
+Still open: a recursion that builds cycles without ever looping is not
+counted; and a generator expression still makes its class each time it is
+evaluated, which is slower than it need be.
+
+Two new programs against CPython on the host, built for all seven
+targets; the Windows and Linux binaries were not run.
+
 ### 0.9.13 - a slice among the indices
 
 `compile-capi` refused `a[:, :n]` - how every two-dimensional numpy array

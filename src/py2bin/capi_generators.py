@@ -55,6 +55,8 @@ from __future__ import annotations
 import ast
 import copy
 
+from .capi_cells import _Named, _bound_here
+
 #: The attribute holding which block to run next. Prefixed because it shares a
 #: namespace with the function's own locals, which become attributes too.
 STATE = "_py2bin_state"
@@ -2229,6 +2231,10 @@ def _refuse_capturing_the_target(node: ast.GeneratorExp) -> None:
             )
 
 
+#: The cell a genexp makes for a variable of its own that one inside reads.
+_GENEXP_CELL = "_py2bin_gecell"
+
+
 class _Genexps(ast.NodeTransformer):
     """`(elt for x in it)` written as the generator function it is.
 
@@ -2246,6 +2252,9 @@ class _Genexps(ast.NodeTransformer):
     def __init__(self) -> None:
         self.made: list[ast.stmt] = []
         self.count = 0
+        self.cells = 0
+        # The names of the generator this statement is in, if it is in one.
+        self.held: set[str] = set()
 
     def visit_Lambda(self, node):
         return node
@@ -2256,16 +2265,135 @@ class _Genexps(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_ClassDef = visit_FunctionDef
 
+    def shared_with_inner(self, node: ast.GeneratorExp) -> list[str]:
+        """Give what this genexp binds a cell where a genexp inside reads it.
+
+        `tuple(tuple(v * p[0] for v in p) for p in rows)`: the inner one
+        reads the outer one's `p`, and reads it when it is asked for a value.
+        Each becomes a function of its own, written side by side, so the
+        inner one looked for `p` where there is none - `NameError`, at run
+        time, for a name plainly in scope. The variable becomes a cell the
+        outer one makes and hands to the inner one, which is what Python
+        gives them: one variable, read late.
+        """
+
+        first = node.generators[0].iter
+        own = {
+            name.id
+            for clause in node.generators
+            for name in ast.walk(clause.target)
+            if isinstance(name, ast.Name)
+        }
+        parts: list[ast.AST] = [node.elt]
+        for clause in node.generators:
+            parts.extend(clause.ifs)
+            if clause.iter is not first:
+                parts.append(clause.iter)
+        caught: set[str] = set()
+        rebound: set[str] = set()
+        for part in parts:
+            for inner in ast.walk(part):
+                if isinstance(inner, ast.comprehension):
+                    rebound |= {
+                        name.id
+                        for name in ast.walk(inner.target)
+                        if isinstance(name, ast.Name)
+                    }
+                if not isinstance(inner, ast.GeneratorExp):
+                    continue
+                outside = inner.generators[0].iter
+                skipped = {id(below) for below in ast.walk(outside)}
+                its_own = {
+                    name.id
+                    for below in ast.walk(inner)
+                    if isinstance(below, ast.comprehension)
+                    for name in ast.walk(below.target)
+                    if isinstance(name, ast.Name)
+                }
+                caught |= {
+                    name.id
+                    for name in ast.walk(inner)
+                    if isinstance(name, ast.Name)
+                    and isinstance(name.ctx, ast.Load)
+                    and id(name) not in skipped
+                    and name.id in own
+                    and name.id not in its_own
+                }
+        cells: list[str] = []
+        for name in sorted(caught):
+            if name in rebound:
+                raise GeneratorRewriteError(
+                    node,
+                    f"a generator expression inside this one reads {name}, "
+                    f"and a comprehension inside it binds a {name} of its "
+                    f"own - which of the two each mention means is not "
+                    f"followed here yet",
+                )
+            self.cells += 1
+            cell = f"{_GENEXP_CELL}{self.cells}_{name}"
+            cells.append(cell)
+            for clause in node.generators:
+                clause.target = _Named(name, cell).visit(clause.target)
+                if clause.iter is not first:
+                    clause.iter = _Named(name, cell).visit(clause.iter)
+                clause.ifs = [_Named(name, cell).visit(test) for test in clause.ifs]
+            node.elt = _Named(name, cell).visit(node.elt)
+        return cells
+
     def visit_GeneratorExp(self, node: ast.GeneratorExp) -> ast.AST:
-        # Inner ones first, so a genexp inside another is already a call.
-        self.generic_visit(node)
-        _refuse_capturing_the_target(node)
         if any(clause.is_async for clause in node.generators):
             # An async one is a different animal and is unfolded elsewhere.
+            self.generic_visit(node)
+            _refuse_capturing_the_target(node)
             return node
+        _refuse_capturing_the_target(node)
+        made_here = self.shared_with_inner(node)
+        # Inner ones first, so a genexp inside another is already a call.
+        self.generic_visit(node)
         self.count += 1
         name = f"_py2bin_ge{self.count}"
         source = "_py2bin_ge_src"
+        # A cell an enclosing genexp made, read in here: handed in beside the
+        # iterable, since this function is written out beside that one and
+        # not inside it.
+        first_iterable = {id(below) for below in ast.walk(node.generators[0].iter)}
+        handed = sorted(
+            {
+                inner.id
+                for inner in ast.walk(node)
+                if isinstance(inner, ast.Name)
+                and inner.id.startswith(_GENEXP_CELL)
+                and id(inner) not in first_iterable
+            }
+            - set(made_here)
+        )
+        # And what it reads of a generator it is written in. That one's
+        # names are kept on the object that runs it, so a function written
+        # in its body finds none of them - this was refused, as every
+        # closure there is. A genexp need not be: what it reads is handed in
+        # beside the iterable. By value, which is right, because a name
+        # whose value could still change by the time it is read has been
+        # given a cell before this, and the cell is what is handed in.
+        if self.held:
+            its_own = {
+                name.id
+                for below in ast.walk(node)
+                if isinstance(below, ast.comprehension)
+                for name in ast.walk(below.target)
+                if isinstance(name, ast.Name)
+            }
+            handed += sorted(
+                {
+                    inner.id
+                    for inner in ast.walk(node)
+                    if isinstance(inner, ast.Name)
+                    and isinstance(inner.ctx, ast.Load)
+                    and id(inner) not in first_iterable
+                    and inner.id in self.held
+                    and inner.id not in its_own
+                }
+                - set(handed)
+            )
         body: list[ast.stmt] = [ast.Expr(value=ast.Yield(value=node.elt))]
         for index, clause in enumerate(reversed(node.generators)):
             for condition in reversed(clause.ifs):
@@ -2284,10 +2412,17 @@ class _Genexps(ast.NodeTransformer):
                     type_comment=None,
                 )
             ]
+        body = [
+            ast.Assign(
+                targets=[ast.Name(id=cell, ctx=ast.Store())],
+                value=ast.List(elts=[ast.Constant(value=None)], ctx=ast.Load()),
+            )
+            for cell in made_here
+        ] + body
         self.made.append(
             ast.FunctionDef(
                 name=name,
-                args=_arguments([source]),
+                args=_arguments([source, *handed]),
                 body=body,
                 decorator_list=[],
                 type_params=[],
@@ -2297,25 +2432,42 @@ class _Genexps(ast.NodeTransformer):
         return ast.copy_location(
             ast.Call(
                 func=ast.Name(id=name, ctx=ast.Load()),
-                args=[node.generators[0].iter],
+                args=[
+                    node.generators[0].iter,
+                    *(ast.Name(id=cell, ctx=ast.Load()) for cell in handed),
+                ],
                 keywords=[],
             ),
             node,
         )
 
 
-def expand_genexps(body: list[ast.stmt]) -> list[ast.stmt]:
-    """Write out every generator expression in these statements."""
+def expand_genexps(
+    body: list[ast.stmt], names: "set[str] | None" = None
+) -> list[ast.stmt]:
+    """Write out every generator expression in these statements.
+
+    `names` is what the generator these statements are in binds, when they
+    are in one: a genexp there is handed what it reads of them.
+    """
 
     rebuilt: list[ast.stmt] = []
     for statement in body:
+        inside = names
+        if isinstance(statement, ast.AsyncFunctionDef) or (
+            isinstance(statement, ast.FunctionDef) and is_generator(statement)
+        ):
+            inside = _bound_here(statement)
+        elif isinstance(statement, (ast.FunctionDef, ast.ClassDef)):
+            inside = None
         for field in _NESTED:
             held = getattr(statement, field, None)
             if isinstance(held, list) and held and isinstance(held[0], ast.stmt):
-                setattr(statement, field, expand_genexps(held))
+                setattr(statement, field, expand_genexps(held, inside))
         for handler in getattr(statement, "handlers", ()):
-            handler.body = expand_genexps(handler.body)
+            handler.body = expand_genexps(handler.body, inside)
         maker = _Genexps()
+        maker.held = set(names or ())
         statement = maker.visit(statement)
         if maker.made:
             for made in maker.made:

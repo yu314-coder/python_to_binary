@@ -124,6 +124,17 @@ def _declared_nonlocal(function: ast.AST) -> set[str]:
     return found
 
 
+def _comprehension_targets_of(node: ast.AST) -> set[str]:
+    """The names this one comprehension's own `for` clauses bind."""
+
+    return {
+        name.id
+        for clause in node.generators
+        for name in ast.walk(clause.target)
+        if isinstance(name, ast.Name)
+    }
+
+
 class _ToCell(ast.NodeTransformer):
     """Rewrite one name into a subscript of its cell, wherever it is used."""
 
@@ -142,6 +153,22 @@ class _ToCell(ast.NodeTransformer):
             ),
             node,
         )
+
+    def _comprehension(self, node):
+        # A comprehension that binds a name of this spelling has a variable
+        # of its own: `list(r for r in xs)` leaves the function's `r` alone.
+        # Written through the cell it would have set it. Only its first
+        # iterable is read out here, before that variable exists.
+        if self.name not in _comprehension_targets_of(node):
+            return self.generic_visit(node)
+        first = node.generators[0]
+        first.iter = self.visit(first.iter)
+        return node
+
+    visit_GeneratorExp = _comprehension
+    visit_ListComp = _comprehension
+    visit_SetComp = _comprehension
+    visit_DictComp = _comprehension
 
     def visit_Nonlocal(self, node: ast.Nonlocal) -> ast.AST | None:
         remaining = [name for name in node.names if name != self.name]
@@ -175,6 +202,18 @@ def _read_by(closure: ast.AST) -> set[str]:
     }
 
 
+def _comprehension_targets(node: ast.AST) -> set[str]:
+    """Every name a comprehension's `for` clause binds, anywhere under this."""
+
+    return {
+        name.id
+        for inner in ast.walk(node)
+        if isinstance(inner, ast.comprehension)
+        for name in ast.walk(inner.target)
+        if isinstance(name, ast.Name)
+    }
+
+
 def _still_moving(function: ast.AST) -> set[str]:
     """Locals a closure captures whose value has not settled yet.
 
@@ -204,9 +243,21 @@ def _still_moving(function: ast.AST) -> set[str]:
         if isinstance(node, (ast.For, ast.While))
     ]
 
-    for closure in _nested(function):
+    # A generator expression is a closure too - it becomes a function, and
+    # what it reads from here it reads when it is asked for a value, not when
+    # it is written. `next((x for x in xs if x == r), None)` in a loop that
+    # assigns `r` each turn was refused: by value it would have been right
+    # there, and wrong for one kept and run later. A cell is right for both.
+    # What its own clauses bind is its own and is not captured.
+    closures = [(closure, set()) for closure in _nested(function)]
+    closures += [
+        (node, _comprehension_targets(node))
+        for node in _in_this_scope(function)
+        if isinstance(node, ast.GeneratorExp)
+    ]
+    for closure, its_own in closures:
         line = getattr(closure, "lineno", 0)
-        captured = _read_by(closure) & local
+        captured = (_read_by(closure) - its_own) & local
         if not captured:
             continue
         for node, bound_at in bindings:
@@ -388,6 +439,27 @@ def _closure_reads(node: ast.expr, wanted: set[str]) -> set[str]:
 
     found: set[str] = set()
     for inner in ast.walk(node):
+        if (
+            isinstance(inner, ast.GeneratorExp)
+            and inner is not node
+            and not isinstance(node, ast.GeneratorExp)
+        ):
+            # A genexp inside a list, set or dict comprehension is a closure
+            # as well: `[sum(v * k for v in row) for k in ks]` reads `k`
+            # when it is asked for a value. What it binds itself is its own,
+            # and its first iterable is read out here, not in it. (One
+            # inside another genexp is settled where the two are written
+            # out, since the outer one is itself a function by then.)
+            outside = {id(below) for below in ast.walk(inner.generators[0].iter)}
+            found |= {
+                name.id
+                for name in ast.walk(inner)
+                if isinstance(name, ast.Name)
+                and isinstance(name.ctx, ast.Load)
+                and name.id in wanted
+                and id(name) not in outside
+            } - _comprehension_targets(inner)
+            continue
         if not isinstance(
             inner, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)
         ):

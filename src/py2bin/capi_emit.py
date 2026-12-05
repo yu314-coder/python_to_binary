@@ -1205,6 +1205,36 @@ class _Protected:
 #: none. Every early return here leaves an exception set - a failed attribute
 #: lookup sets AttributeError, a failed allocation sets MemoryError - so the
 #: caller never answers NULL with nothing pending.
+#: The collector's turn. CPython frees what only a cycle keeps alive - a class,
+#: a closure that names itself, a tree whose nodes point at their parent - in
+#: a collection it *schedules* when enough has been allocated and *runs* the
+#: next time the interpreter loop looks up. A compiled program never enters
+#: that loop on its own, so the collection stayed scheduled for good: `class
+#: A: pass` in a loop kept every class it made, two thousand bytes a turn.
+#: Calling any function written in Python is what looks up, so every so many
+#: turns of a loop one that does nothing is called.
+_COLLECTOR_TURN = r"""
+static long long _py2bin_gc_turns = 0;
+static PyObject *_py2bin_gc_step = 0;
+static void _py2bin_gc_turn(void) {
+    PyObject *answer;
+    _py2bin_gc_turns = 0;
+    if (PyErr_Occurred()) return;
+    if (!_py2bin_gc_step) {
+        PyObject *builtins;
+        PyRun_SimpleString("__import__('builtins')._py2bin_gc_step = lambda: None\n");
+        builtins = PyImport_ImportModule("builtins");
+        if (!builtins) { PyErr_Clear(); return; }
+        _py2bin_gc_step = PyObject_GetAttrString(builtins, "_py2bin_gc_step");
+        Py_DecRef(builtins);
+        PyRun_SimpleString("del __import__('builtins')._py2bin_gc_step\n");
+        if (!_py2bin_gc_step) { PyErr_Clear(); return; }
+    }
+    answer = PyObject_CallNoArgs(_py2bin_gc_step);
+    if (answer) Py_DecRef(answer); else PyErr_Clear();
+}
+"""
+
 _UNBOUND_HELPER = """
 static void _py2bin_unbound(int local, PyObject *message, PyObject *named) {
     /* The strings arrive already built. A `const char *` parameter could not
@@ -1512,6 +1542,8 @@ class CApiEmitter:
         #: True once a name read needs the unbound-name helper, which is then
         #: written into the C once rather than at each of a thousand sites.
         self.needs_unbound = False
+        # Whether any loop was written, and so the collector's turn with it.
+        self.takes_turns = False
         #: Module names an unconditional top-level statement binds. A function
         #: body runs after the module body in every arrangement this compiles,
         #: so one of these is bound by the time any function can read it.
@@ -1529,6 +1561,57 @@ class CApiEmitter:
         self.value_functions: list[tuple[str, int]] = []
 
     # --- helpers ---------------------------------------------------------
+
+    #: How many turns of a loop pass between two looks at the collector.
+    _TURNS = 256
+
+    def only_counts(self, body: "list[ast.stmt]") -> bool:
+        """Whether these statements are arithmetic on machine numbers alone.
+
+        Such a loop makes no object that a cycle could keep, and it is the
+        loop where one more load and compare a turn can be measured. Anything
+        else - a call, a literal that builds a container, a name held as an
+        object, whose operators are methods somebody wrote - takes its turn.
+        """
+
+        plain = (
+            ast.BinOp, ast.UnaryOp, ast.Compare, ast.BoolOp, ast.IfExp,
+            ast.Constant, ast.operator, ast.unaryop, ast.cmpop, ast.boolop,
+            ast.expr_context,
+        )
+
+        def counts(node: ast.AST) -> bool:
+            if isinstance(node, ast.Name):
+                return self.is_unboxed(node.id)
+            if isinstance(node, ast.Constant):
+                return isinstance(node.value, (int, float, bool))
+            if isinstance(node, plain):
+                return all(counts(child) for child in ast.iter_child_nodes(node))
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.Expr, ast.If, ast.While)):
+                return all(counts(child) for child in ast.iter_child_nodes(node))
+            if isinstance(node, (ast.Pass, ast.Break, ast.Continue)):
+                return True
+            if isinstance(node, ast.For):
+                return (
+                    counts(node.target)
+                    and narrow_range(node.iter) is not None
+                    and "range" not in self.shadowed_builtins
+                    and all(counts(bound) for bound in node.iter.args)
+                    and all(counts(inner) for inner in (*node.body, *node.orelse))
+                )
+            return False
+
+        return all(counts(statement) for statement in body)
+
+    def collector_turn(self, indent: int, body: "list[ast.stmt] | None" = None) -> None:
+        """One turn of a loop, counted towards the collector's next look."""
+
+        if body is not None and self.only_counts(body):
+            return
+        self.takes_turns = True
+        self.emit(
+            f"if (++_py2bin_gc_turns >= {self._TURNS}) _py2bin_gc_turn();", indent
+        )
 
     def fail(self, node: ast.AST, message: str) -> CApiEmitError:
         line = getattr(node, "lineno", 1)
@@ -6977,6 +7060,7 @@ class CApiEmitter:
 
         broke = self.begin_loop(node, indent)
         self.emit("while (1) {", indent)
+        self.collector_turn(indent + 1, node.body)
         decision = self.truth(node.test, indent + 1)
         self.emit(f"if (!{decision}) break;", indent + 1)
         self.loop_depth += 1
@@ -7050,6 +7134,7 @@ class CApiEmitter:
         # broke.
         broke = self.begin_loop(node, indent)
         self.emit("while (1) {", indent)
+        self.collector_turn(indent + 1, node.body)
         self.emit(f"{item} = PyIter_Next({iterator});", indent + 1)
         # NULL means the sequence ended, or that producing the next item
         # failed. Asking whether an exception is set is what tells them apart.
@@ -7167,6 +7252,7 @@ class CApiEmitter:
         # never reaches the body, and the flag lives in a reused slot.
         broke = self.begin_loop(node, indent)
         self.emit("while (1) {", indent)
+        self.collector_turn(indent + 1, node.body)
         self.emit(f"if ({counting}) {{", indent + 1)
         self.emit(f"if ({step} > 0) {{", indent + 2)
         self.emit(f"if ({counter} >= {stop}) break;", indent + 3)
@@ -7412,6 +7498,22 @@ class CApiEmitter:
         """
 
         line = getattr(node, "lineno", 0)
+        # A generator expression written inside another is a function the
+        # outer one calls, and both are made in front of the statement that
+        # holds them, on every turn that reaches it. The outer one's copy of
+        # the inner is the one made a moment before, each time - there is no
+        # later value to disagree with, and the name is not the program's.
+        captures = tuple(
+            name
+            for name in captures
+            if not (name.startswith("_py2bin_ge") and name[10:].isdigit())
+            # Nor is a comprehension's cell: it is made new in front of the
+            # statement holding the comprehension, each time that statement
+            # runs, and nothing outside the comprehension mentions it - so
+            # what is in hand when a closure there is made is the only one
+            # there will be for it.
+            and not name.startswith("_py2bin_cell_comp")
+        )
         moving: set[str] = set()
         for name, bound_at in self.bindings_in(self.scope):
             if bound_at > line and name in captures:
@@ -9881,6 +9983,8 @@ class CApiEmitter:
             out.append(_CRASH_REPORT)
         if self.needs_unbound:
             out.append(_UNBOUND_HELPER)
+        if self.takes_turns:
+            out.append(_COLLECTOR_TURN)
         out.append("")
         for function in self.functions:
             if function.name == _ENTRY_BODY:

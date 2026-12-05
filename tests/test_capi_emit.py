@@ -4033,18 +4033,16 @@ class CApiEmitTests(unittest.TestCase):
             )
         self.assertIn("belongs to the generator around it", str(caught.exception))
 
-        # A generator expression reaches the same wall by another road: it
-        # becomes a function of its own, and the check that refuses a capture
-        # still moving gets there first. Refused either way, which is what
-        # matters - it used to compile and fail at the call.
-        with self.assertRaises(CApiEmitError):
-            python_to_capi_c(
-                "def g():\n"
-                "    def helper(n):\n"
-                "        return n * 2\n"
-                "    yield list(helper(v) for v in (1, 2))\n"
-                "print(list(g()))\n"
-            )
+        # A generator expression is not a closure written in place: it
+        # becomes a function of its own, and what it reads of the generator
+        # is handed to it. It was refused with the rest and no longer is.
+        python_to_capi_c(
+            "def g():\n"
+            "    def helper(n):\n"
+            "        return n * 2\n"
+            "    yield list(helper(v) for v in (1, 2))\n"
+            "print(list(g()))\n"
+        )
 
         # A list comprehension is written out where it stands rather than
         # becoming a function of its own, so it reads the generator's names
@@ -7922,3 +7920,113 @@ class ARefusalNamesItsOwnFileTests(unittest.TestCase):
                 python_program_to_capi_c(entry)
         self.assertIn("helper.py:61:", str(caught.exception))
         self.assertNotIn("entry.py", str(caught.exception))
+
+
+class GenexpsReadLateTests(unittest.TestCase):
+    """A generator expression reads a variable, not the value it had.
+
+    In a function's loop it was refused - `this closure captures r, which the
+    enclosing scope binds again afterwards` - for being the closure it is.
+    What it reads and the scope goes on changing is a cell now, as it is for
+    a `lambda`, so one used at once and one kept for later are both right.
+    """
+
+    def test_one_in_a_loop_reads_through_a_cell(self):
+        written = python_to_capi_c(
+            "def pick(items):\n"
+            "    out = []\n"
+            "    for n in items:\n"
+            "        r = n * 2\n"
+            "        out.append(next((x for x in [2, 4, 6] if x == r), None))\n"
+            "    return out\n"
+            "print(pick([1, 2]))\n",
+            "program.py",
+        )
+        self.assertIn("_py2bin_cell_r", written)
+
+    def test_one_inside_another_is_not_named_in_a_refusal(self):
+        python_to_capi_c(
+            "def quads(spans):\n"
+            "    out = []\n"
+            "    for x0, x1 in spans:\n"
+            "        pts = ((x0, x1), (x1, x0))\n"
+            "        out.append(tuple(tuple(round(v, 1) for v in p) for p in pts))\n"
+            "    return out\n"
+            "print(quads([(1.25, 2.35)]))\n",
+            "program.py",
+        )
+
+    def test_the_inner_one_is_handed_the_outer_ones_variable(self):
+        written = python_to_capi_c(
+            "rows = [(1, 2)]\n"
+            "print(tuple(tuple(v * p[0] for v in p) for p in rows))\n",
+            "program.py",
+        )
+        self.assertIn("_py2bin_gecell1_p", written)
+
+    def test_its_own_variable_is_left_out_of_the_cell(self):
+        written = python_to_capi_c(
+            "def f(xs):\n"
+            "    r = 5\n"
+            "    a = list(r for r in xs)\n"
+            "    for q in xs:\n"
+            "        r = q + 1\n"
+            "        a.append(sum(y for y in xs if y < r))\n"
+            "    return a, r\n"
+            "print(f([1, 2]))\n",
+            "program.py",
+        )
+        self.assertIn("_py2bin_cell_r", written)
+
+    def test_one_in_a_comprehension_reads_its_variable(self):
+        python_to_capi_c(
+            "def f(rows, ks):\n"
+            "    for s in (1, 2):\n"
+            "        yield [sum(v * k * s for v in row) for k in ks for row in rows]\n"
+            "print(list(f([(1, 2)], [1, 10])))\n",
+            "program.py",
+        )
+
+    def test_a_closure_in_a_generator_is_still_refused_by_name(self):
+        with self.assertRaises(CApiEmitError) as caught:
+            python_to_capi_c(
+                "def g():\n"
+                "    for k in (1, 2):\n"
+                "        yield (lambda n: n * k)(3)\n"
+                "print(list(g()))\n",
+                "program.py",
+            )
+        self.assertIn("belongs to the generator around it", str(caught.exception))
+
+
+class TheCollectorsTurnTests(unittest.TestCase):
+    """A loop lets the collector look, and a loop of plain counting does not.
+
+    CPython runs a scheduled collection from its interpreter loop, which a
+    compiled program does not enter by itself - so what only a cycle kept
+    alive was kept for good.
+    """
+
+    def test_a_loop_that_makes_objects_takes_its_turn(self):
+        written = python_to_capi_c(
+            "def f(n):\n"
+            "    for i in range(n):\n"
+            "        class A:\n"
+            "            pass\n"
+            "f(3)\n",
+            "program.py",
+        )
+        self.assertIn("if (++_py2bin_gc_turns >=", written)
+        self.assertIn("static void _py2bin_gc_turn(void)", written)
+
+    def test_a_loop_of_arithmetic_does_not(self):
+        written = python_to_capi_c(
+            "def f(n):\n"
+            "    s = 0\n"
+            "    for i in range(n):\n"
+            "        s += i * 3 % 7\n"
+            "    return s\n"
+            "print(f(10))\n",
+            "program.py",
+        )
+        self.assertNotIn("_py2bin_gc_turns", written)
