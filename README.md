@@ -2760,6 +2760,54 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - a worker process
+
+**A program that starts worker processes can be one.** `multiprocessing`
+starts a worker - under `spawn`, the only way on Windows and the default
+on macOS - by running `sys.executable` again with `-c "from
+multiprocessing.spawn import spawn_main; spawn_main(...)"`. An interpreter
+runs that command. `sys.executable` in a `compile-capi` program is the
+program, which looked at none of it and ran itself again from the top;
+each copy started its own workers, and the number of processes grew until
+the machine stopped.
+
+A program that imports `multiprocessing` or `concurrent.futures` now looks
+for that command when it starts:
+
+- the resource tracker's is run at once, in place of the program;
+- a worker's is run after the program's modules - it is asked to run a
+  function named by the module it is in, so that has to exist - with the
+  entry module called `__mp_main__`, as Python calls it there. That is
+  what makes `if __name__ == "__main__":` false in a worker;
+- a program with no such guard gets Python's own `RuntimeError` about
+  starting a process while bootstrapping, not a worker that starts
+  workers.
+
+`Pool.map` over a function, over an instance with `__call__` and a bound
+method, an exception raised in a worker, `Process` with a `Queue`,
+`ProcessPoolExecutor`, and functions defined in an imported module answer
+as CPython does, and nothing is left running. A program that imports
+neither package is unchanged and pays nothing.
+
+Not covered: a library that starts processes its own way (`loky`, behind
+`joblib`) or a program whose only use of `multiprocessing` is inside a
+package that is not compiled with it - nothing there says to look. And
+only macOS has been run: on Linux `sys.executable` is pointed at the
+program for this, and on Windows the command line is asked of the system;
+neither has been tried on the machine it is for.
+
+**A closure's own name.** `sorted(boxes, key=lambda b: b[0])` ahead of
+`for b in items:` raised `'NoneType' object is not subscriptable`, with
+nothing refused. The loop's `b` was taken for a variable the lambda reads
+before it is bound again, and made a cell; the lambda's own parameter was
+rewritten with it, and read the empty cell where its argument was. What a
+`lambda` or a `def` binds for itself - a parameter, or a name it assigns
+without `nonlocal` - is its own: it is not counted as a capture, and is
+left alone when a name of the same spelling around it does become a cell.
+
+Two new programs against CPython on the host, built for all seven
+targets; the Windows and Linux binaries were not run.
+
 ### 0.9.13 - a frame for a module
 
 A compiled function makes no Python frame, so a `compile-capi` program

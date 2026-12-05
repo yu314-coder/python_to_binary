@@ -8074,3 +8074,69 @@ class AModuleHasAFrameTests(unittest.TestCase):
             written, _ = python_program_to_capi_c(entry)
         self.assertIn("_py2bin_under_frame(f__module_helper, m_helper,", written)
         self.assertIn('PyUnicode_FromString("helper.py")', written)
+
+
+class AClosuresOwnNamesTests(unittest.TestCase):
+    """A closure's parameter is not a capture of the name around it.
+
+    `key=lambda b: b[0]` ahead of `for b in items:` made the loop's `b` a
+    cell - a closure "read" it before it was bound again - and the lambda's
+    own parameter with it, which then read an empty cell where its argument
+    was: `'NoneType' object is not subscriptable`, with nothing refused.
+    """
+
+    SOURCE = (
+        "def order(boxes):\n"
+        "    items = sorted(boxes, key=lambda b: b[0])\n"
+        "    out = []\n"
+        "    for b in items:\n"
+        "        out.append(b)\n"
+        "    return out\n"
+        "print(order([(3, 1), (1, 2)]))\n"
+    )
+
+    def test_a_parameter_makes_no_cell(self):
+        self.assertNotIn("_py2bin_cell_b", python_to_capi_c(self.SOURCE, "program.py"))
+
+    def test_a_name_really_captured_still_does(self):
+        written = python_to_capi_c(
+            "def both(xs):\n"
+            "    pick = lambda b: b * 2\n"
+            "    use = lambda: b\n"
+            "    for b in xs:\n"
+            "        pass\n"
+            "    return pick(5), use()\n"
+            "print(both([1, 2]))\n",
+            "program.py",
+        )
+        self.assertIn("_py2bin_cell_b", written)
+
+
+class WorkerProcessTests(unittest.TestCase):
+    """A program that starts worker processes can be one.
+
+    `sys.executable -c "from multiprocessing.spawn import spawn_main; ..."`
+    is how a worker is started, and `sys.executable` is the compiled program,
+    which ran itself again from the top.
+    """
+
+    def test_a_program_that_imports_it_looks_for_the_command(self):
+        written = python_to_capi_c(
+            "import multiprocessing\nprint(multiprocessing.cpu_count() > 0)\n",
+            "program.py",
+        )
+        self.assertIn("from multiprocessing.", written)
+        self.assertIn("__mp_main__", written)
+        self.assertIn("_inheriting = True", written)
+
+    def test_so_does_one_that_uses_an_executor(self):
+        written = python_to_capi_c(
+            "from concurrent.futures import ProcessPoolExecutor\nprint(1)\n",
+            "program.py",
+        )
+        self.assertIn("__mp_main__", written)
+
+    def test_a_program_that_does_not_pays_nothing(self):
+        written = python_to_capi_c("print(1)\n", "program.py")
+        self.assertNotIn("__mp_main__", written)
+        self.assertNotIn("_py2bin_argv", written)

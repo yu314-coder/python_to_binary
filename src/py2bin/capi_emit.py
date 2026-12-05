@@ -1337,6 +1337,55 @@ static int _py2bin_under_frame(_py2bin_body_fn body, PyObject *owner, PyObject *
 }
 """
 
+#: The packages whose import says a program starts worker processes.
+_STARTS_PROCESSES = ("multiprocessing", "concurrent")
+
+#: A worker process. `multiprocessing` starts one - under `spawn`, which is
+#: the only way on Windows and the default on macOS - by running
+#: `sys.executable` again with `-c "from multiprocessing.spawn import
+#: spawn_main; spawn_main(...)"`. An interpreter runs that command.
+#: `sys.executable` here is the compiled program, which looked at none of it
+#: and ran itself again from the top; each copy started its own workers, and
+#: the number of processes grew until the machine stopped.
+#:
+#: So the command is looked for, where a program imports what would send it.
+#: The resource tracker's is run at once, in place of the program, and needs
+#: nothing of it. A worker's needs what the program defines - the function
+#: it was asked to run is named by the module it is in - so the program's
+#: modules are run first, the entry as `__mp_main__` as Python has it there,
+#: and then the command. `sys.executable` is made this program's own path
+#: where the interpreter answered with something else, since a worker has
+#: to be this program too.
+_SPAWNED_CHILD = (
+    "if _p:\n"
+    "    sys.executable = _p\n"
+    "for _i in range(1, len(sys.argv) - 1):\n"
+    "    if sys.argv[_i] == '-c' and sys.argv[_i + 1].startswith("
+    "'from multiprocessing.'):\n"
+    "        _cmd = sys.argv[_i + 1]\n"
+    "        sys.argv = ['-c'] + sys.argv[_i + 2:]\n"
+    "        if 'resource_tracker' in _cmd:\n"
+    "            exec(_cmd, {'__name__': '__main__'})\n"
+    "            sys.exit(0)\n"
+    "        builtins._py2bin_spawn = _cmd\n"
+    "        sys.modules['__mp_main__'] = sys.modules['__main__']\n"
+    # What Python sets while a worker is loading the program, and what
+    # makes starting a process from there an error rather than a worker
+    # that starts workers: the program with no `__main__` guard.
+    "        import multiprocessing.process as _mpp\n"
+    "        _mpp.current_process()._inheriting = True\n"
+    "        break\n"
+)
+
+#: What a worker does once the program's modules have been run.
+_RUN_AS_CHILD = (
+    "def _py2bin_child():\n"
+    "    import builtins, sys\n"
+    "    exec(builtins._py2bin_spawn, {'__name__': '__main__'})\n"
+    "    sys.exit(0)\n"
+    "_py2bin_child()\n"
+)
+
 _UNBOUND_HELPER = """
 static void _py2bin_unbound(int local, PyObject *message, PyObject *named) {
     /* The strings arrive already built. A `const char *` parameter could not
@@ -1503,6 +1552,8 @@ class CApiEmitter:
         #: True when the program reads `sys.argv`, which is what decides
         #: whether the recovery for it is emitted at all.
         self.reads_argv = False
+        # Whether any module imports what starts worker processes.
+        self.spawns = False
         #: Serial for the unique spelling a counted comprehension gives
         #: its target. Never wound back: two comprehensions in one
         #: function must not share slots.
@@ -9631,6 +9682,25 @@ class CApiEmitter:
                 )
                 for node in ast.walk(tree)
             )
+            # Does the program start worker processes? `multiprocessing`
+            # starts one by running `sys.executable` again with a command
+            # after `-c`, and `sys.executable` is this program - see
+            # `_SPAWNED_CHILD`.
+            self.spawns = self.spawns or any(
+                (
+                    isinstance(node, ast.Import)
+                    and any(
+                        alias.name.split(".")[0] in _STARTS_PROCESSES
+                        for alias in node.names
+                    )
+                )
+                or (
+                    isinstance(node, ast.ImportFrom)
+                    and not node.level
+                    and (node.module or "").split(".")[0] in _STARTS_PROCESSES
+                )
+                for node in ast.walk(tree)
+            )
             tree = expand_generators(tree)
         except GeneratorRewriteError as error:
             raise self.fail(
@@ -9789,6 +9859,22 @@ class CApiEmitter:
                 self.emit(f"{slot} = PyNumber_Add({where}, {separator});", indent)
                 self.emit(f"Py_DecRef({where});", indent)
                 self.emit(f"Py_DecRef({separator});", indent)
+            elif entry and self.spawns:
+                # A worker process runs this body to have what it defines,
+                # and is not the program: Python calls the module
+                # `__mp_main__` there, which is what makes `if __name__ ==
+                # "__main__":` false in a worker and keeps it from starting
+                # the program again.
+                self.emit("if (_py2bin_spawned) {", indent)
+                self.emit(
+                    f'{slot} = PyUnicode_FromString("__mp_main__");', indent + 1
+                )
+                self.emit("} else {", indent)
+                self.emit(
+                    f"{slot} = PyUnicode_FromString({_c_string(text)});",
+                    indent + 1,
+                )
+                self.emit("}", indent)
             else:
                 self.emit(
                     f"{slot} = PyUnicode_FromString({_c_string(text)});", indent
@@ -10086,6 +10172,7 @@ class CApiEmitter:
             out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(repr(names)[:40])} */")
         for value, slot in self.pooled.values():
             out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(repr(value)[:40])} */")
+        out.append("static int _py2bin_spawned = 0;")
         if self.crash_log:
             out.append(_CRASH_REPORT)
         if self.needs_unbound:
@@ -10171,7 +10258,7 @@ class CApiEmitter:
             "if not sys.argv or not sys.argv[0]:\n"
             "    sys.argv = [_p or (sys.executable or '')]\n"
         )
-        if self.reads_argv:
+        if self.reads_argv or self.spawns:
             # The arguments the process was started with, which the embedded
             # interpreter never saw: it is handed no argument vector, so
             # `sys.argv` holds one entry this compiler put there and a
@@ -10220,6 +10307,8 @@ class CApiEmitter:
                 "if _found:\n"
                 "    sys.argv = _found\n"
             )
+        if self.spawns:
+            anchor += _SPAWNED_CHILD
         # Run inside a function, so that what it needs to do its job -
         # `sys`, `os`, `builtins`, the couple of working names - does not stay
         # bound in the program's own module. Nothing could see the difference
@@ -10234,6 +10323,17 @@ class CApiEmitter:
             "del _py2bin_boot\n"
         )
         out.append(f"    PyRun_SimpleString({_c_string(anchor)});")
+        if self.spawns:
+            out.append("    {")
+            out.append(
+                "        PyObject *asked = PyObject_GetAttrString("
+                '_py2bin_builtins, "_py2bin_spawn");'
+            )
+            out.append(
+                "        if (asked) { _py2bin_spawned = 1; Py_DecRef(asked); } "
+                "else { PyErr_Clear(); }"
+            )
+            out.append("    }")
         # Before the builtins, and before any body runs: an interned name
         # is what those lookups are about to be spelled with.
         for text, slot in self.interned_names.items():
@@ -10368,6 +10468,10 @@ class CApiEmitter:
         )
         out.append("        PyErr_Print(); Py_Finalize(); exit(1);")
         out.append("    }")
+        if self.spawns:
+            out.append("    if (_py2bin_spawned) {")
+            out.append(f"        PyRun_SimpleString({_c_string(_RUN_AS_CHILD)});")
+            out.append("    }")
         out.append("    Py_Finalize();")
         out.append("    return 0;")
         out.append("}")

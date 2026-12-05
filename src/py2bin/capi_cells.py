@@ -165,6 +165,27 @@ class _ToCell(ast.NodeTransformer):
         first.iter = self.visit(first.iter)
         return node
 
+    def _closure(self, node):
+        # A function with a name of its own of this spelling means its own
+        # wherever it says it - `lambda b: b[0]`, a `def` with a parameter or
+        # an assignment of that name and no `nonlocal`. Its defaults and
+        # decorators are evaluated out here and do mean this one.
+        if self.name not in _bound_here(node):
+            return self.generic_visit(node)
+        arguments = node.args
+        arguments.defaults = [self.visit(default) for default in arguments.defaults]
+        arguments.kw_defaults = [
+            None if default is None else self.visit(default)
+            for default in arguments.kw_defaults
+        ]
+        if hasattr(node, "decorator_list"):
+            node.decorator_list = [self.visit(one) for one in node.decorator_list]
+        return node
+
+    visit_Lambda = _closure
+    visit_FunctionDef = _closure
+    visit_AsyncFunctionDef = _closure
+
     visit_GeneratorExp = _comprehension
     visit_ListComp = _comprehension
     visit_SetComp = _comprehension
@@ -249,7 +270,12 @@ def _still_moving(function: ast.AST) -> set[str]:
     # assigns `r` each turn was refused: by value it would have been right
     # there, and wrong for one kept and run later. A cell is right for both.
     # What its own clauses bind is its own and is not captured.
-    closures = [(closure, set()) for closure in _nested(function)]
+    # Nor is what a `lambda` or a `def` binds for itself - its parameters
+    # above all. `sorted(boxes, key=lambda b: b[0])` ahead of `for b in
+    # items:` reads no `b` of this function's: counted as a capture, the
+    # loop's `b` became a cell and so did the lambda's own parameter, which
+    # then read an empty cell where its argument was.
+    closures = [(closure, _bound_here(closure)) for closure in _nested(function)]
     closures += [
         (node, _comprehension_targets(node))
         for node in _in_this_scope(function)
