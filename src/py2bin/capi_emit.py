@@ -2521,6 +2521,11 @@ class CApiEmitter:
             return self.make_closure(node, "lambda", indent)
         if isinstance(node, ast.NamedExpr):
             return self.named(node, indent)
+        if isinstance(node, ast.Slice):
+            # A slice reaches here only as one index of several - `a[:, :n]`
+            # is a subscript by a tuple, and a slice inside it is the same
+            # slice object a lone one is.
+            return self.slice_object(node, indent)
         raise self.fail(
             node, f"{type(node).__name__} has no C-API translation here yet"
         )
@@ -9268,6 +9273,13 @@ class CApiEmitter:
         origin: str = "",
     ) -> None:
         """Compile one module's functions, then its body."""
+
+        # A refusal names the file it is in. One emitter writes every module
+        # of the program, and it was made with the entry's path - so a
+        # construct refused in an imported module was reported at its own
+        # line of the entry file, which may not have that many lines.
+        if origin:
+            self.path = Path(origin)
 
         # Per-module state. A name is a global *of its own module*, and a
         # function of one module is not callable by bare name from another.

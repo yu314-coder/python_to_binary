@@ -7877,3 +7877,48 @@ class SyntaxWarningTests(unittest.TestCase):
             ),
             [],
         )
+
+
+class SlicesAmongTheIndicesTests(unittest.TestCase):
+    """`a[:, :n]` is a subscript by a tuple, and a slice in it is a slice.
+
+    A lone slice compiled; one written beside another index - how every
+    two-dimensional array is read - was refused as a `Slice` with no
+    translation.
+    """
+
+    def test_two_slices_are_two_slice_objects_in_a_tuple(self):
+        written = python_to_capi_c("a = {}\nn = 2\nprint(a[:, :n])\n", "program.py")
+        self.assertEqual(written.count(" = PySlice_New("), 2)
+
+    def test_they_are_stored_to_deleted_and_changed_in_place(self):
+        python_to_capi_c(
+            "def f(a, n):\n"
+            "    a[:, :n] = 0\n"
+            "    a[1:, ..., None] += 1\n"
+            "    del a[::2, n]\n"
+            "    return a[*n, 1:]\n",
+            "program.py",
+        )
+
+
+class ARefusalNamesItsOwnFileTests(unittest.TestCase):
+    """What is refused in an imported module is reported in that module.
+
+    One emitter writes the whole program and was made with the entry's path,
+    so a two-line entry file was reported as wrong at its line 60.
+    """
+
+    def test_the_imported_module_is_the_one_named(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            entry = Path(folder) / "entry.py"
+            entry.write_text("import helper\nprint(1)\n")
+            (Path(folder) / "helper.py").write_text(
+                "\n" * 59 + "def bad(a):\n    return [x async for x in a]\n"
+            )
+            with self.assertRaises(CApiEmitError) as caught:
+                python_program_to_capi_c(entry)
+        self.assertIn("helper.py:61:", str(caught.exception))
+        self.assertNotIn("entry.py", str(caught.exception))

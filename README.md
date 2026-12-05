@@ -2759,6 +2759,26 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - a slice among the indices
+
+`compile-capi` refused `a[:, :n]` - how every two-dimensional numpy array
+is read and written - with `Slice has no C-API translation here yet`. A
+lone slice, `a[1:2]`, compiled. A subscript holding a comma is a subscript
+by a tuple, and a slice inside that tuple had nowhere to go. It is the
+slice object a lone one already was, built with `PySlice_New` and put in
+the tuple: read, stored to, deleted, changed in place (`a[1:, 2:] += 1`),
+beside `...`, `None`, a starred index or a plain number. Reported from a
+PDF editor that writes it in over a hundred and eighty places.
+
+A refusal names the file it is in. One emitter writes every module of a
+program and was made with the entry file's path, so a construct refused
+at line 60 of an imported module was reported as `entry.py:60:51` - in a
+file two lines long. It is reported as the module it is in.
+
+One new program against CPython on the host, built for all seven targets;
+the Windows and Linux binaries were not run. The two-run memory check
+finds no leak on the new path.
+
 ### 0.9.13 - what an expression is
 
 Forty programs were written the way a C++ programmer writes them - a word
