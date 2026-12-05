@@ -91,7 +91,7 @@ class WindowsArm64Tests(unittest.TestCase):
         tvsize, tvaddr, trsize, traddr = pe.sections[".text"]
         dvsize, dvaddr, _dr, _drs = pe.sections[".data"]
         code = image[traddr:traddr + trsize]
-        pairs = landed = 0
+        pairs = landed = functions = 0
         for index in range(0, len(code) - 4, 4):
             word = struct.unpack_from("<I", code, index)[0]
             if word & 0x9F000000 != 0x90000000:  # ADRP
@@ -107,8 +107,15 @@ class WindowsArm64Tests(unittest.TestCase):
             target = (here & ~0xFFF) + (pages << 12) + ((following >> 10) & 0xFFF)
             if pe.base + dvaddr <= target < pe.base + dvaddr + dvsize:
                 landed += 1
+            elif pe.base + tvaddr <= target < pe.base + tvaddr + tvsize:
+                # The address of a function, which is in the code and is the
+                # same whoever called in: the entry's body, handed to the
+                # frame it runs under.
+                landed += 1
+                functions += 1
         self.assertGreater(pairs, 0, "no static references were emitted")
         self.assertEqual(landed, pairs, "a static reference left the data section")
+        self.assertLess(functions, pairs, "nothing was read from the data section")
 
     def test_calls_go_through_the_import_table(self):
         image = _image(self.SOURCE)

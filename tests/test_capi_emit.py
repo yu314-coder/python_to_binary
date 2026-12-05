@@ -8030,3 +8030,47 @@ class TheCollectorsTurnTests(unittest.TestCase):
             "program.py",
         )
         self.assertNotIn("_py2bin_gc_turns", written)
+
+
+class ACommentEndInAConstantTests(unittest.TestCase):
+    """A constant is noted in a comment beside its slot, whatever it holds.
+
+    `r"/Base\\s*/(\\w+)"` has `*/` in it, which ended the comment there and
+    left the rest of the pattern to be compiled as C.
+    """
+
+    def test_no_comment_is_ended_by_what_it_quotes(self):
+        written = python_to_capi_c(
+            "import re\n"
+            "print(re.search(r'/Base\\s*/(\\w+)', '/Base /N'), {'*/': 1}['*/'])\n",
+            "program.py",
+        )
+        for line in written.splitlines():
+            if line.startswith("static PyObject *") and "/*" in line:
+                self.assertEqual(line.count("*/"), 1, line)
+                self.assertTrue(line.rstrip().endswith("*/"), line)
+
+
+class AModuleHasAFrameTests(unittest.TestCase):
+    """Each module's body runs under a frame named `<module>`.
+
+    A compiled function makes no frame, so a program had none, and
+    `sys._getframe(2)` in a class library raised `call stack is not deep
+    enough` as every class was made.
+    """
+
+    def test_the_entry_runs_under_one(self):
+        written = python_to_capi_c("print(1)\n", "program.py")
+        self.assertIn("_py2bin_under_frame(f__py2bin_entry_run,", written)
+        self.assertIn('PyUnicode_FromString("program.py")', written)
+
+    def test_so_does_each_imported_module(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as folder:
+            entry = Path(folder) / "entry.py"
+            entry.write_text("import helper\nprint(helper.N)\n")
+            (Path(folder) / "helper.py").write_text("N = 1\n")
+            written, _ = python_program_to_capi_c(entry)
+        self.assertIn("_py2bin_under_frame(f__module_helper, m_helper,", written)
+        self.assertIn('PyUnicode_FromString("helper.py")', written)

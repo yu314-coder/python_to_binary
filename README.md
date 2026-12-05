@@ -2246,7 +2246,8 @@ CPython, and requiring identical stdout and exit status.
 | `importlib.import_module("pkg.thing")` with the name written down | ✅ |
 | a program that puts its own `src/` on `sys.path` | ✅ |
 | CPython's compile-time `SyntaxWarning`s, at compile time | ✅ |
-| `type(f).__name__`, `sys._getframe()` | ❌ |
+| `type(f).__name__` | ❌ |
+| `sys._getframe()` | ⚠️ the module's frame only - a compiled function makes none |
 | generators: `yield`, `send`, `yield from`, `return value` | ✅ |
 | `async def` / `await`, driven by a real event loop | ✅ |
 | `match`: starred sequence patterns (`[a, *rest]`) | ✅ |
@@ -2585,7 +2586,7 @@ CPython's semantics rather than restricting them. Where the two differ:
 | `type(f).__name__` | ✗ | ✗ | **neither** says `function`: py2bin says `builtin_function_or_method`, Nuitka says `compiled_function` ([its own `tp_name`](https://github.com/Nuitka/Nuitka/blob/develop/nuitka/build/static_src/CompiledFunctionType.c)) |
 | `f.__code__.co_code` | ✗ | ✗ | **neither** has bytecode to give. Nuitka [says so](https://nuitka.net/user-documentation/user-manual.html); py2bin has no code object at all |
 | a debugger attached to a compiled function | ✗ | ✗ | **neither**: there is no tracing to attach to |
-| `sys._getframe()`, `sys.settrace` | ✗ | ✓ | Nuitka builds real frames; a py2bin function makes none, which is part of why its calls are faster |
+| `sys._getframe()`, `sys.settrace` | module frame only | ✓ | Nuitka builds real frames; a py2bin function makes none, which is part of why its calls are faster. Each module body runs under one real `<module>` frame, which is what pydantic and `namedtuple` look for |
 | a traceback naming a source line | ✗ | ✓ | Nuitka carries code objects with filenames; py2bin prints the exception line alone |
 | `inspect.getsource` | ✗ | ✓ | there is no source beside the binary to read |
 | `locals()` inside a generator | refused | ✓ | its names live on the object that runs it, so an answer would be the wrong one |
@@ -2758,6 +2759,54 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - a frame for a module
+
+A compiled function makes no Python frame, so a `compile-capi` program
+had none at all - and anything that looks up the stack for who is calling
+it found nobody. pydantic does, as every model class is made:
+`sys._getframe(2)` raised `ValueError: call stack is not deep enough`, at
+import, for any program with a `BaseModel` in it.
+
+What such callers want from the frame is nearly always the *module*: its
+name, its globals, that it is a `<module>` and not a function. That much
+is now given exactly. Each module's body - the entry's and every imported
+module's - is run from one line of Python evaluated in that module's own
+dictionary. That is a real frame, named `<module>`, with the module's
+globals as its globals and its locals, under everything the body does.
+
+- `class M(BaseModel): a: int` builds, validates and dumps as it does in
+  CPython - forward references, a model made inside a function, a model
+  in an imported module, `model_validate_json` (pydantic 2.14.4, by hand:
+  it is not a dependency of the tests).
+- `collections.namedtuple`, `typing.NamedTuple`, `Enum` and `TypeVar` find
+  the module they are made in, which is what they are pickled by.
+- `warnings.warn` has somewhere to say it was called from.
+
+A failure in a body does not travel through that line - it would gain a
+traceback entry for a line the program never wrote. It is set aside and
+put back once the frame is gone, so what an uncaught error prints, and
+the exit status, are what they were.
+
+**What it is not.** A compiled *function* still makes no frame. Inside
+one, `sys._getframe(0)` is the frame of the module whose body is running -
+the entry's, once the imports are done - not the function's: its
+`f_code.co_name` is `<module>` where CPython says the function's name, and
+`sys._getframe(1)` is still not deep enough. A named tuple made by a
+function of an imported module, after the imports are done, is told it is
+in `__main__`. A program that reads its own callers' frames is not served
+by this; a library that asks which module it was called from, at import,
+is.
+
+**A constant that ends a comment.** Each constant a program uses is noted
+in a C comment beside the slot that holds it, and a constant is whatever
+the program wrote: `re.search(r"/Base\s*/(\w+)", ...)` has `*/` in it,
+which ended the comment there and left the rest of the pattern to be
+compiled as C - `unsupported character '\\'`. The two characters are
+written apart in the comment. The constant itself was never wrong.
+
+Two new programs against CPython on the host, built for all seven
+targets; the Windows and Linux binaries were not run.
 
 ### 0.9.13 - a generator expression in a loop
 

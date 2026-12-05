@@ -721,6 +721,18 @@ static void _py2bin_crash_report(void) {
 _ENTRY_BODY = "_py2bin_entry_body"
 
 
+def _in_a_comment(text: str) -> str:
+    """Text from the program, safe to put between `/*` and `*/`.
+
+    The constants a program uses are noted beside the slots that hold them,
+    and a constant is whatever the program wrote: `r"/Base\\s*/(\\w+)"` has
+    a `*/` in it, which ended the comment there and left the rest of the
+    pattern to be read as C. The two characters are kept, apart.
+    """
+
+    return text.replace("*/", "* /").replace("\n", " ").replace("\r", " ")
+
+
 class CApiEmitError(SyntaxError):
     """Something in the program has no C-API translation here yet."""
 
@@ -1235,6 +1247,96 @@ static void _py2bin_gc_turn(void) {
 }
 """
 
+#: A frame for a module's body to run under. A compiled function makes no
+#: frame, so a program had none at all, and anything that looks up the stack
+#: for who is calling it found nobody: `sys._getframe(2)` in pydantic, as
+#: every model class is made, raised `call stack is not deep enough`.
+#:
+#: What those callers want from the frame is nearly always the module -
+#: its name, its globals, that it is a `<module>` and not a function. That
+#: much can be given exactly: each module's body is run from one line of
+#: Python evaluated in that module's own dictionary, which is a real frame
+#: named `<module>` with the right globals under everything the body does.
+#: A compiled *function* still makes none, so a caller further up than the
+#: module is not there to find.
+#:
+#: A failure in the body does not travel through that line - it would gain
+#: a traceback entry for a line the program never wrote. It is set aside and
+#: put back once the frame is gone.
+_MODULE_FRAME = r"""
+typedef PyObject *(*_py2bin_body_fn)(void);
+static _py2bin_body_fn _py2bin_frame_body = 0;
+static PyObject *_py2bin_frame_error = 0;
+static int _py2bin_frame_bad = 0;
+static struct PyMethodDef _py2bin_frame_def;
+static PyObject *_py2bin_frame_enter(
+    PyObject *self, PyObject **arguments, long long count, PyObject *names) {
+    if (!_py2bin_frame_body()) {
+        _py2bin_frame_bad = 1;
+        _py2bin_frame_error = PyErr_GetRaisedException();
+    }
+    return PyLong_FromLongLong(0LL);
+}
+static int _py2bin_under_frame(_py2bin_body_fn body, PyObject *owner, PyObject *file) {
+    /* `owner` is borrowed; `file` is taken. */
+    /* `exec(compile(line, file, "exec"), names)`, asked of the builtins by
+       name: nothing this program links that it did not link already. */
+    PyObject *compiler;
+    PyObject *runner;
+    PyObject *given;
+    PyObject *code;
+    PyObject *names;
+    PyObject *answer;
+    _py2bin_frame_body = body;
+    _py2bin_frame_bad = 0;
+    code = 0;
+    names = 0;
+    answer = 0;
+    compiler = PyObject_GetAttrString(_py2bin_builtins, "compile");
+    runner = PyObject_GetAttrString(_py2bin_builtins, "exec");
+    if (owner) names = PyObject_GetAttrString(owner, "__dict__");
+    given = PyTuple_New(3LL);
+    if (compiler && runner && names && given) {
+        PyTuple_SetItem(given, 0LL, PyUnicode_FromString("_py2bin_frame_enter()\n"));
+        PyTuple_SetItem(given, 1LL, file);
+        file = 0;
+        PyTuple_SetItem(given, 2LL, PyUnicode_FromString("exec"));
+        code = PyObject_Call(compiler, given, 0);
+    }
+    if (given) Py_DecRef(given);
+    if (file) Py_DecRef(file);
+    if (compiler) Py_DecRef(compiler);
+    if (!code) {
+        /* No frame to be had: the body runs as it always did. */
+        PyErr_Clear();
+        if (runner) Py_DecRef(runner);
+        if (names) Py_DecRef(names);
+        return body() != 0;
+    }
+    given = PyTuple_New(2LL);
+    if (given) {
+        PyTuple_SetItem(given, 0LL, code);
+        Py_IncRef(names);
+        PyTuple_SetItem(given, 1LL, names);
+        answer = PyObject_Call(runner, given, 0);
+        Py_DecRef(given);
+    } else {
+        Py_DecRef(code);
+    }
+    Py_DecRef(runner);
+    Py_DecRef(names);
+    if (_py2bin_frame_bad) {
+        if (answer) Py_DecRef(answer); else PyErr_Clear();
+        PyErr_SetRaisedException(_py2bin_frame_error);
+        _py2bin_frame_error = 0;
+        return 0;
+    }
+    if (!answer) return 0;
+    Py_DecRef(answer);
+    return 1;
+}
+"""
+
 _UNBOUND_HELPER = """
 static void _py2bin_unbound(int local, PyObject *message, PyObject *named) {
     /* The strings arrive already built. A `const char *` parameter could not
@@ -1542,6 +1644,9 @@ class CApiEmitter:
         #: True once a name read needs the unbound-name helper, which is then
         #: written into the C once rather than at each of a thousand sites.
         self.needs_unbound = False
+        # What the entry's frame says its file is: the name, not the path it
+        # was built from.
+        self.entry_file = "__main__.py"
         # Whether any loop was written, and so the collector's turn with it.
         self.takes_turns = False
         #: Module names an unconditional top-level statement binds. A function
@@ -9376,6 +9481,8 @@ class CApiEmitter:
     ) -> None:
         """Compile one module's functions, then its body."""
 
+        if entry and origin:
+            self.entry_file = Path(origin).name
         # A refusal names the file it is in. One emitter writes every module
         # of the program, and it was made with the entry's path - so a
         # construct refused in an imported module was reported at its own
@@ -9972,13 +10079,13 @@ class CApiEmitter:
         for _name, key in self.linked:
             out.append(f"static PyObject *m_{key} = 0;")
         for name, slot in self.cached_builtins.items():
-            out.append(f"static PyObject *{slot} = 0;  /* {name} */")
+            out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(name)} */")
         for text, slot in self.interned_names.items():
-            out.append(f"static PyObject *{slot} = 0;  /* {text!r} */")
+            out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(repr(text))} */")
         for names, slot in self.keyword_tuples.items():
-            out.append(f"static PyObject *{slot} = 0;  /* {names!r:.40} */")
+            out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(repr(names)[:40])} */")
         for value, slot in self.pooled.values():
-            out.append(f"static PyObject *{slot} = 0;  /* {value!r:.40} */")
+            out.append(f"static PyObject *{slot} = 0;  /* {_in_a_comment(repr(value)[:40])} */")
         if self.crash_log:
             out.append(_CRASH_REPORT)
         if self.needs_unbound:
@@ -9995,6 +10102,16 @@ class CApiEmitter:
             out.append("}")
             out.append("")
         entry = self.functions[-1]
+        # The entry's body as a function of its own, so that it can be run
+        # under a frame like any other module's. It leaves the process itself
+        # when something fails, so what it answers is only ever "done".
+        out.append("static PyObject *f__py2bin_entry_run(void) {")
+        out.extend(self.declarations(entry, 1))
+        out.extend(entry.body)
+        out.append("    return _py2bin_builtins;")
+        out.append("}")
+        out.append("")
+        out.append(_MODULE_FRAME)
         out.append("int main(void) {")
         out.append("    Py_Initialize();")
         out.append('    _py2bin_builtins = PyImport_ImportModule("builtins");')
@@ -10215,8 +10332,27 @@ class CApiEmitter:
                 f"{_c_string(last)}, m_{key}) < 0) "
                 f"{{ {self._report()}; Py_Finalize(); exit(1); }}"
             )
+        out.append('    _py2bin_frame_def.ml_name = "_py2bin_frame_enter";')
+        out.append("    _py2bin_frame_def.ml_meth = _py2bin_frame_enter;")
+        out.append("    _py2bin_frame_def.ml_flags = 130;")
+        out.append("    _py2bin_frame_def.ml_doc = 0;")
+        out.append("    {")
+        out.append(
+            "        PyObject *enter = PyCFunction_New(&_py2bin_frame_def, 0);"
+        )
+        out.append(
+            "        if (!enter || PyObject_SetAttrString(_py2bin_builtins, "
+            '"_py2bin_frame_enter", enter) < 0) '
+            "{ PyErr_Print(); Py_Finalize(); exit(1); }"
+        )
+        out.append("        Py_DecRef(enter);")
+        out.append("    }")
         for name, key in self.linked:
-            out.append(f"    if (!f__module_{key}()) {{")
+            shown = name.replace(".", "/") + ".py"
+            out.append(
+                f"    if (!_py2bin_under_frame(f__module_{key}, m_{key}, "
+                f"PyUnicode_FromString({_c_string(shown)}))) {{"
+            )
             out.append("        PyErr_Print(); Py_Finalize(); exit(1);")
             out.append("    }")
             for bound in sorted(self.module_globals.get(key, ())):
@@ -10225,9 +10361,12 @@ class CApiEmitter:
                     f"    if ({slot}) PyObject_SetAttrString("
                     f"m_{key}, {_c_string(bound)}, {slot});"
                 )
-        out.append("    {")
-        out.extend(self.declarations(entry, 2))
-        out.extend(entry.body)
+        out.append(
+            "    if (!_py2bin_under_frame(f__py2bin_entry_run, "
+            'PyImport_AddModule("__main__"), '
+            f"PyUnicode_FromString({_c_string(self.entry_file)}))) {{"
+        )
+        out.append("        PyErr_Print(); Py_Finalize(); exit(1);")
         out.append("    }")
         out.append("    Py_Finalize();")
         out.append("    return 0;")
