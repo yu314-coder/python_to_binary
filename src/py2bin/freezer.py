@@ -30,7 +30,7 @@ from .runtime_packs import (
     inspect_runtime_pack,
     write_runtime_manifest,
 )
-from .windows_icon import install_windows_icon, install_windows_identity
+from .windows_icon import Identity, install_windows_icon, install_windows_identity
 
 # CPython version fetched for a cross-target bundle when none is requested.
 # It is pinned rather than "latest" so an unattended build is reproducible.
@@ -1892,7 +1892,7 @@ def freeze(
     app: bool = False,
     name: str | None = None,
     icon: Path | None = None,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
     compact: bool = False,
     runtime_pack: Path | None = None,
     target: str | None = None,
@@ -1967,8 +1967,10 @@ def freeze(
         # Said rather than dropped: a name somebody chose and then cannot
         # find anywhere in what was built looks like a bug in the build.
         raise ValueError(
-            "--publisher is the company a Windows executable names; "
-            f"{bundle_target} has nowhere to say it"
+            "a publisher, product, description, version and copyright are "
+            "what a Windows executable says of itself; "
+            f"{bundle_target} has nowhere to say them (--publisher and its "
+            "neighbours)"
         )
     if icon is not None:
         icon = icon.expanduser().resolve()

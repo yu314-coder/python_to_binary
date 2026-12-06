@@ -16,7 +16,7 @@ from .native.compiler import UNIVERSAL_SLICES, UNIVERSAL_TARGET
 from .native.formats.pe import write_pe_shell_launcher
 from .native.formats.universal import write_universal
 from .native.launcher import linux_shell_launcher, macos_shell_launcher
-from .windows_icon import install_windows_identity
+from .windows_icon import Identity, install_windows_identity
 
 
 _MARKER_PREFIX = b"\nPY2BIN-ONEFILE-PAYLOAD-V1:"
@@ -242,7 +242,7 @@ def _windows_stub(
     icon: Path | None,
     temporary_root: Path,
     windowed: bool,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
 ) -> bytes:
     image = write_pe_shell_launcher(
         command_prefix,
@@ -294,7 +294,7 @@ def create_onefile(
     target: str,
     launcher: Path,
     icon: Path | None = None,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
     info_plist: bytes | None = None,
     code_resources: bytes | None = None,
     windows_windowed: bool = False,
@@ -634,7 +634,7 @@ def pack_beside_executable(
     program: Path,
     target: str,
     carried: list[str],
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
 ) -> tuple[int, int]:
     """Fold a program and what it carries into one self-extracting file.
 

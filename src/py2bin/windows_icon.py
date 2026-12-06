@@ -189,11 +189,105 @@ def _version_string(key: str, value: str) -> bytes:
 DEFAULT_PUBLISHER = "python-to-binary"
 
 
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """What a Windows executable says of itself, as far as somebody chose.
+
+    Each is a string in the file's version resource, and each is shown
+    somewhere: `publisher` is `CompanyName` (Company in Explorer, Publisher
+    in Task Manager's start-up list), `product` is `ProductName`,
+    `description` is `FileDescription` - the name Task Manager gives the
+    running process - `version` is both `FileVersion` and `ProductVersion`
+    and the four numbers beside them, and `copyright` is `LegalCopyright`.
+    Anything left unsaid is what it was before there was a choice: the
+    program's name, version 1.0.0.0, and no copyright line at all.
+    """
+
+    publisher: str | None = None
+    product: str | None = None
+    description: str | None = None
+    version: str | None = None
+    copyright: str | None = None
+
+    #: The option each is given by, in the order `--help` lists them.
+    OPTIONS = (
+        ("publisher", "--publisher"),
+        ("product", "--product"),
+        ("description", "--description"),
+        ("version", "--app-version"),
+        ("copyright", "--copyright"),
+    )
+
+    @classmethod
+    def chosen(cls, **said: "str | None") -> "Identity | None":
+        """An identity out of what was said, or None when nothing was."""
+
+        if all(value is None for value in said.values()):
+            return None
+        return cls(**said).checked()
+
+    @classmethod
+    def of(cls, given: "Identity | str | None") -> "Identity | None":
+        """A bare name is a publisher: the one thing most builds say."""
+
+        if given is None or isinstance(given, Identity):
+            return given.checked() if given is not None else None
+        return cls(publisher=given).checked()
+
+    def checked(self) -> "Identity":
+        cleaned = {}
+        for field, option in self.OPTIONS:
+            value = getattr(self, field)
+            if value is None:
+                cleaned[field] = None
+                continue
+            value = value.strip()
+            if not value:
+                raise ValueError(f"{option} needs something after it")
+            if any(ord(character) < 32 for character in value):
+                raise ValueError(f"{option} is one line of text")
+            cleaned[field] = value
+        version = cleaned["version"]
+        if version is not None:
+            pieces = version.split(".")
+            if len(pieces) > 4 or not all(
+                piece.isdigit() and int(piece) <= 0xFFFF for piece in pieces
+            ):
+                # The resource holds four 16-bit numbers. A version that does
+                # not fit would be written as something else without a word.
+                raise ValueError(
+                    f"--app-version is up to four numbers, each at most 65535, "
+                    f"with dots between - not {version!r}"
+                )
+        return Identity(**cleaned)
+
+    def arguments(self) -> list[str]:
+        """This, spelled as the options that would say it again."""
+
+        spelled: list[str] = []
+        for field, option in self.OPTIONS:
+            value = getattr(self, field)
+            if value is not None:
+                spelled += [option, value]
+        return spelled
+
+    def said(self) -> str:
+        """What was chosen, for the line a build prints about it."""
+
+        return ", ".join(
+            f"{field} {getattr(self, field)}"
+            for field, _ in self.OPTIONS
+            if getattr(self, field) is not None
+        )
+
+
 def _version_resources(
     name: str,
     version: str,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
 ) -> dict[tuple[int, int, int], ResourceBlob]:
+    identity = Identity.of(publisher) or Identity()
+    version = identity.version or version
     parts = []
     for value in version.split(".")[:4]:
         match = ""
@@ -222,12 +316,17 @@ def _version_resources(
         0,
     )
     strings = (
-        _version_string("CompanyName", publisher or DEFAULT_PUBLISHER),
-        _version_string("FileDescription", name),
+        _version_string("CompanyName", identity.publisher or DEFAULT_PUBLISHER),
+        _version_string("FileDescription", identity.description or name),
         _version_string("FileVersion", version),
         _version_string("InternalName", name),
+        *(
+            (_version_string("LegalCopyright", identity.copyright),)
+            if identity.copyright
+            else ()
+        ),
         _version_string("OriginalFilename", f"{name}.exe"),
-        _version_string("ProductName", name),
+        _version_string("ProductName", identity.product or name),
         _version_string("ProductVersion", version),
     )
     string_table = _version_block(
@@ -392,11 +491,12 @@ def install_windows_identity(
     *,
     version: str,
     icon: Path | None = None,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
 ) -> None:
     """Give a PE its own icon and version-resource identity.
 
-    `publisher` is the version resource's `CompanyName`: what Explorer's
+    `publisher` is a name, or an `Identity` saying more than a name. The
+    name is the version resource's `CompanyName`: what Explorer's
     tooltip calls Company and Task Manager's start-up list calls Publisher.
     It is a statement the file makes about itself. The publisher Windows
     names when it asks whether to run a downloaded program comes from a
@@ -404,13 +504,7 @@ def install_windows_identity(
     "Unknown publisher" there whatever it says here.
     """
 
-    if publisher is not None:
-        publisher = publisher.strip()
-        if not publisher:
-            raise ValueError("--publisher needs a name")
-        if any(ord(character) < 32 for character in publisher):
-            raise ValueError("--publisher is one line of text")
-    replacements = _version_resources(name, version, publisher)
+    replacements = _version_resources(name, version, Identity.of(publisher))
     if icon is not None:
         icon = icon.expanduser().resolve()
         if icon.suffix.lower() != ".ico":

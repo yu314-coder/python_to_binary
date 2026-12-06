@@ -135,16 +135,99 @@ class ThePublisherOfAnExecutable(unittest.TestCase):
             self.assertEqual(_string(blob, "CompanyName"), "Example Studio")
 
     def test_the_commands_take_it(self):
-        from py2bin.cli import _parser
+        from py2bin.cli import _identity_from, _parser
 
         parser = _parser()
+        said = [
+            "--publisher", "Example Studio",
+            "--product", "Example",
+            "--description", "Example editor",
+            "--app-version", "2.1.0",
+            "--copyright", "(c) 2026 Example Studio",
+        ]
         for command in (
             ["freeze", "app.py", "-o", "out.exe"],
             ["compile-capi", "app.py", "-o", "out.exe"],
             ["make"],
         ):
-            options = parser.parse_args([*command, "--publisher", "Example Studio"])
-            self.assertEqual(options.publisher, "Example Studio")
+            identity = _identity_from(parser.parse_args([*command, *said]))
+            # Spelled back as the options that said it, which is how the
+            # three questions hand it on to the command underneath.
+            self.assertEqual(identity.arguments(), said)
+            self.assertIsNone(_identity_from(parser.parse_args(command)))
+
+    def test_all_of_what_it_says_of_itself(self):
+        from py2bin.windows_icon import Identity
+
+        blob = _version_resources(
+            "app",
+            "1.0.0.0",
+            Identity(
+                publisher="Example Studio",
+                product="Example",
+                description="Example editor",
+                version="2.1.0",
+                copyright="(c) 2026 Example Studio",
+            ),
+        )[(RT_VERSION, 1, 0x0409)].data
+        self.assertEqual(_string(blob, "CompanyName"), "Example Studio")
+        self.assertEqual(_string(blob, "ProductName"), "Example")
+        self.assertEqual(_string(blob, "FileDescription"), "Example editor")
+        self.assertEqual(_string(blob, "FileVersion"), "2.1.0")
+        self.assertEqual(_string(blob, "ProductVersion"), "2.1.0")
+        self.assertEqual(_string(blob, "LegalCopyright"), "(c) 2026 Example Studio")
+        # The name the file was built under is not something to choose.
+        self.assertEqual(_string(blob, "OriginalFilename"), "app.exe")
+        # And the numbers a reader compares, beside the text it shows.
+        signature = blob.index(struct.pack("<I", 0xFEEF04BD))
+        most, least = struct.unpack_from("<II", blob, signature + 8)
+        self.assertEqual((most >> 16, most & 0xFFFF, least >> 16, least & 0xFFFF), (2, 1, 0, 0))
+
+    def test_no_copyright_line_unless_one_is_given(self):
+        blob = _version_resources("app", "1.0.0.0", "Example Studio")[
+            (RT_VERSION, 1, 0x0409)
+        ].data
+        self.assertNotIn("LegalCopyright".encode("utf-16-le"), blob)
+
+    def test_a_version_that_does_not_fit_is_refused(self):
+        from py2bin.windows_icon import Identity
+
+        for version in ("2.1-beta", "1.2.3.4.5", "70000.1", "v2", "1..2"):
+            with self.assertRaises(ValueError, msg=version):
+                Identity(version=version).checked()
+        self.assertEqual(Identity(version="2.1").checked().version, "2.1")
+
+    def test_build_py_takes_every_one_and_explains_it(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "py2bin_build_script", Path(__file__).resolve().parents[1] / "build.py"
+        )
+        script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(script)
+        answers = script._read_arguments(
+            [
+                "app.cpp",
+                "--publisher", "Example Studio",
+                "--product", "Example",
+                "--description", "Example editor",
+                "--app-version", "2.1.0",
+                "--copyright", "(c) 2026 Example Studio",
+            ]
+        )
+        self.assertEqual(answers["publisher"], "Example Studio")
+        self.assertEqual(answers["app_version"], "2.1.0")
+        self.assertEqual(answers["copyright"], "(c) 2026 Example Studio")
+        # Every option it takes is one --help explains, and the other way.
+        explained = {
+            piece.rstrip(",")
+            for _heading, options in script._EXPLAINED
+            for spelled, _why in options
+            for piece in spelled.split()
+            if piece.startswith("-")
+        }
+        taken = set(script._TAKES_A_VALUE) | set(script._SWITCHES)
+        self.assertEqual(explained, taken)
 
     @unittest.skipIf(sys.platform == "win32", "Windows has somewhere to say it")
     def test_a_target_with_nowhere_to_say_it_is_told(self):

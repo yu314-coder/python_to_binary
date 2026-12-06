@@ -299,7 +299,11 @@ def main(
     libraries: "tuple[str, ...]" = (),
     watch: bool = True,
     onefile: bool = True,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
+    product: str | None = None,
+    description: str | None = None,
+    app_version: str | None = None,
+    copyright: str | None = None,
 ) -> int:
     """The three questions, with any of them answered in advance.
 
@@ -326,8 +330,11 @@ def main(
     it may write, send, or want a password.
 
     `publisher` is the company a Windows executable names in its version
-    resource. It is not asked: most programs have no answer, and the ones
-    that do know it before they start.
+    resource - or an `Identity`, which says the product, description, version
+    and copyright as well. It is not asked: most programs have no answer, and
+    the ones that do know it before they start. `product`, `description`,
+    `app_version` and `copyright` are those same things given one at a time,
+    which is how a command line has them.
 
     `onefile` folds whatever is carried beside a compiled program into the
     program, so there is one thing to send. `onefile=False` leaves the
@@ -392,12 +399,31 @@ def main(
     else:
         say(f"\n  building for {target}")
 
+    from .windows_icon import Identity
+
+    try:
+        if isinstance(publisher, Identity):
+            publisher = Identity.of(publisher)
+        else:
+            publisher = Identity.chosen(
+                publisher=publisher,
+                product=product,
+                description=description,
+                version=app_version,
+                copyright=copyright,
+            )
+    except ValueError as refused:
+        # Before anything is built: an hour of compiling that ends in "that
+        # version is not four numbers" is an hour nobody gets back.
+        say(f"  {refused}")
+        return 2
     if publisher and not target.startswith("windows-"):
         # Said rather than dropped: a name somebody chose and cannot find in
         # what was built looks like a fault in the build.
         say(
-            f"  --publisher is the company a Windows executable names; "
-            f"{target} has nowhere to say it, so it is left out"
+            f"  {publisher.said()} - these are what a Windows executable "
+            f"says of itself; {target} has nowhere to say them, so they are "
+            f"left out"
         )
 
     if program.suffix in _SOURCE_SUFFIXES:
@@ -544,7 +570,7 @@ def main(
         if icon is not None:
             arguments += ["--icon", str(icon)]
         if publisher and windows:
-            arguments += ["--publisher", publisher]
+            arguments += publisher.arguments()
         arguments += ["-o", str(output)]
 
         say(f"\nFreezing {output.name} for {target}.")
@@ -606,7 +632,7 @@ def main(
     if icon is not None:
         arguments += ["--icon", str(icon)]
     if publisher and windows:
-        arguments += ["--publisher", publisher]
+        arguments += publisher.arguments()
     for path in carried:
         arguments += ["--include", str(path)]
     for path in native:
@@ -1241,7 +1267,7 @@ def _build_c(
     defines: "tuple[str, ...]" = (),
     libraries: "tuple[str, ...]" = (),
     onefile: bool = True,
-    publisher: str | None = None,
+    publisher: "Identity | str | None" = None,
 ) -> int:
     """Compile a C or C++ program, and everything beside it, into one binary.
 
@@ -1340,7 +1366,7 @@ def _build_c(
         install_windows_identity(
             result.artifact, program.stem, version="1.0.0.0", publisher=publisher
         )
-        say(f"  {result.artifact.name} names {publisher} as its publisher")
+        say(f"  {result.artifact.name} says of itself: {publisher.said()}")
     beside = _carry_libraries(
         program, result.artifact, target, libraries, auto_fetch
     )

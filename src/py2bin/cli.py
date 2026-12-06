@@ -37,6 +37,58 @@ from .source_fetch import fetch_sources_for_entry
 from .wheel_builder import build_payload_wheel
 
 
+def _identity_options(parser: argparse.ArgumentParser) -> None:
+    """What a Windows executable says of itself, on every command that makes one."""
+
+    said = parser.add_argument_group(
+        "what a Windows executable says of itself",
+        "Strings in the version resource. None of it is a signature: Windows "
+        "still calls an unsigned download's publisher unknown.",
+    )
+    said.add_argument(
+        "--publisher",
+        metavar="NAME",
+        help="the company - Company in Explorer, Publisher in Task Manager",
+    )
+    said.add_argument(
+        "--product",
+        metavar="NAME",
+        help="the product's name (default: the program's)",
+    )
+    said.add_argument(
+        "--description",
+        metavar="TEXT",
+        help=(
+            "the file description - what Task Manager calls the running "
+            "process (default: the program's name)"
+        ),
+    )
+    said.add_argument(
+        "--app-version",
+        metavar="N.N.N.N",
+        help="file and product version, up to four numbers (default: 1.0.0.0)",
+    )
+    said.add_argument(
+        "--copyright",
+        metavar="TEXT",
+        help="the copyright line (default: none)",
+    )
+
+
+def _identity_from(args: argparse.Namespace):
+    """The identity the options spell, or None when none of them was given."""
+
+    from .windows_icon import Identity
+
+    return Identity.chosen(
+        publisher=args.publisher,
+        product=args.product,
+        description=args.description,
+        version=args.app_version,
+        copyright=args.copyright,
+    )
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="py2bin",
@@ -182,10 +234,7 @@ def _parser() -> argparse.ArgumentParser:
         nargs="?",
         help="the program, or the folder holding it (default: this directory)",
     )
-    ask_parser.add_argument(
-        "--publisher",
-        help="the company a Windows executable names in its version resource",
-    )
+    _identity_options(ask_parser)
     capi_parser = commands.add_parser(
         "compile-capi",
         help=(
@@ -372,15 +421,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     capi_parser.add_argument("--icon", type=Path, help="app icon (.icns, .ico, .png)")
-    capi_parser.add_argument(
-        "--publisher",
-        help=(
-            "the company a Windows executable names in its version "
-            "resource - Company in Explorer, Publisher in Task Manager. "
-            "Not a signature: Windows still calls an unsigned download's "
-            "publisher unknown"
-        ),
-    )
+    _identity_options(capi_parser)
     capi_parser.add_argument("--clean", action="store_true")
     via_c_parser = commands.add_parser(
         "compile-via-c",
@@ -533,15 +574,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     freeze_parser.add_argument("--name", help="application display and executable name")
     freeze_parser.add_argument("--icon", type=Path, help="app icon (.ico, .png, or .icns)")
-    freeze_parser.add_argument(
-        "--publisher",
-        help=(
-            "the company a Windows executable names in its version "
-            "resource - Company in Explorer, Publisher in Task Manager. "
-            "Not a signature: Windows still calls an unsigned download's "
-            "publisher unknown"
-        ),
-    )
+    _identity_options(freeze_parser)
     freeze_parser.add_argument(
         "--compact",
         "--optimize-size",
@@ -950,7 +983,7 @@ def _main(argv: list[str] | None = None) -> int:
         # for them instead of being given them.
         from .interactive import main as interactive
 
-        return interactive(args.where, publisher=args.publisher)
+        return interactive(args.where, publisher=_identity_from(args))
     if args.command == "targets":
         print("\n".join(supported_targets()))
         return 0
@@ -1778,13 +1811,15 @@ def _main(argv: list[str] | None = None) -> int:
                     f"({carried} bytes)",
                     file=sys.stderr,
                 )
-            if args.publisher and not chosen.startswith("windows-"):
+            identity = _identity_from(args)
+            if identity and not chosen.startswith("windows-"):
                 print(
-                    "py2bin: --publisher is the company a Windows executable "
-                    f"names; {chosen} has nowhere to say it",
+                    f"py2bin: {identity.said()} - these are what a Windows "
+                    f"executable says of itself; {chosen} has nowhere to say "
+                    "them",
                     file=sys.stderr,
                 )
-            if chosen.startswith("windows-") and (args.icon or args.publisher):
+            if chosen.startswith("windows-") and (args.icon or identity):
                 from .windows_icon import install_windows_identity
 
                 # A Windows executable carries its icon as a resource inside
@@ -1795,16 +1830,16 @@ def _main(argv: list[str] | None = None) -> int:
                     args.name or output.stem,
                     version="1.0.0",
                     icon=Path(args.icon) if args.icon else None,
-                    publisher=args.publisher,
+                    publisher=identity,
                 )
                 if args.icon:
                     print(
                         f"put {Path(args.icon).name} inside {output.name}",
                         file=sys.stderr,
                     )
-                if args.publisher:
+                if identity:
                     print(
-                        f"{output.name} names {args.publisher} as its publisher",
+                        f"{output.name} says of itself: {identity.said()}",
                         file=sys.stderr,
                     )
 
@@ -1906,7 +1941,7 @@ def _main(argv: list[str] | None = None) -> int:
                     output,
                     chosen,
                     carried_names,
-                    args.publisher if chosen.startswith("windows-") else None,
+                    identity if chosen.startswith("windows-") else None,
                 )
                 print(
                     f"packed the program and what it carries into one file "
@@ -2033,7 +2068,7 @@ def _main(argv: list[str] | None = None) -> int:
                 app=args.app,
                 name=args.name,
                 icon=args.icon,
-                publisher=args.publisher,
+                publisher=_identity_from(args),
                 compact=args.compact,
                 clean=args.clean,
                 onefile=args.onefile,
@@ -2058,7 +2093,7 @@ def _main(argv: list[str] | None = None) -> int:
                 app=args.app,
                 name=args.name,
                 icon=args.icon,
-                publisher=args.publisher,
+                publisher=_identity_from(args),
                 compact=args.compact,
                 runtime_pack=args.runtime_pack,
                 target=_target_from_args(args),

@@ -649,7 +649,8 @@ py2bin compile-capi app.py --target windows-x86_64 --crash-log \
 | `--crash-log` | write `crash.txt` beside the program if it dies |
 | `--auto-fetch` | download the interpreter instead of being told where one is |
 | `--icon FILE.ico` | the icon the executable carries |
-| `--publisher NAME` | the company the executable names in its version resource - see below |
+| `--publisher NAME` | the company the executable names in its version resource |
+| `--product`, `--description`, `--app-version`, `--copyright` | the other things it says of itself - see *who an executable says it is from* |
 | `--fetch-package NAME` | download that project's wheel for the target and unpack it in; repeatable |
 
 ### C, and a project of several files
@@ -3001,10 +3002,45 @@ publisher" there whatever its version resource says. And it is Windows
 only - a target with nowhere to say it is told so rather than passed
 over. `py2bin cc` does not take it yet.
 
-Seven new tests. Each route was built for windows-x86_64 and the name
-read back out of the file by walking its resource directory - an ASCII
-name and one with CJK characters. None of these executables was run or
-looked at on Windows.
+**And the rest of what it says.** A publisher is one string of several,
+and the others were fixed too: the product and the description were the
+program's file name, the version was 1.0.0.0, and there was no copyright
+line. Each has an option, on the same commands and on `build.py`:
+
+| option | the string | where Windows shows it |
+|---|---|---|
+| `--publisher NAME` | `CompanyName` | Company in Explorer; Publisher in Task Manager's start-up list |
+| `--product NAME` | `ProductName` | Product name, in a file's Details |
+| `--description TEXT` | `FileDescription` | the name Task Manager gives the running process |
+| `--app-version N.N.N.N` | `FileVersion`, `ProductVersion`, and the four numbers beside them | File version, Product version |
+| `--copyright TEXT` | `LegalCopyright` | Copyright, in a file's Details |
+
+    python3 build.py app.cpp --target windows-x86_64 \
+        --publisher "Example Studio" --product "Example" \
+        --description "Example editor" --app-version 2.1.0 \
+        --copyright "(c) 2026 Example Studio"
+
+What is not given stays what it was. A version that is not up to four
+numbers of at most 65535 each is refused before anything is built: the
+resource holds four 16-bit numbers, and one that did not fit would have
+been written as something else. `OriginalFilename` and `InternalName` are
+the name the file was built under and are not offered.
+
+**`build.py --help` says what a build does.** It listed nine options in
+nine lines. It now groups them - any program, a Python program, a C or
+C++ program, what a Windows executable says of itself - and goes on to
+what no one-line description holds: that every source beside the one
+named is part of the program, that a `static` name stays one file's,
+what C++ is translated and that the rest is refused by name, which
+folders are searched for headers unasked, what is carried and folded in,
+and worked examples for each kind. A test holds the help to the options:
+one that is taken and not explained fails it, and so does the reverse.
+
+Twelve new tests. Each route was built for windows-x86_64 through
+`build.py` with all five given and every string read back out of the
+file by walking its resource directory - with CJK characters and a
+copyright sign in them. None of these executables was run or looked at
+on Windows.
 
 ### 0.9.13 - what is left of an exception, and what C99 braces say
 
