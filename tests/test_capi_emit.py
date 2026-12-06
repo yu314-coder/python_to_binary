@@ -8300,6 +8300,50 @@ class WhatABundleKeepsTests(unittest.TestCase):
             self.assertFalse((library / "one.py").exists())
             self.assertTrue((library / "one.pyc").is_file())
 
+    def test_a_packages_own_config_file_is_carried(self):
+        """`config-*` is a directory of the installation, not a file of cv2.
+
+        The pattern that leaves `lib/python3.12/config-3.12-darwin` behind was
+        also held against every file of every package, and OpenCV's
+        `cv2/config-3.py` matched it. The loader reads that file at import.
+        """
+
+        from py2bin.freezer import _baggage, copy_site_packages
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = root / "venv"
+            (site / "cv2" / "tests").mkdir(parents=True)
+            (site / "cv2" / "__init__.py").write_text("")
+            (site / "cv2" / "config.py").write_text("")
+            (site / "cv2" / "config-3.py").write_text("")
+            (site / "cv2" / "config-3.12.py").write_text("")
+            (site / "cv2" / "tests" / "test_it.py").write_text("")
+            (site / "config-tool.py").write_text("")
+            copy_site_packages(root / "out", (site,))
+            carried = sorted(
+                p.relative_to(root / "out").as_posix()
+                for p in (root / "out").rglob("*.py")
+            )
+            self.assertEqual(
+                carried,
+                [
+                    "config-tool.py",
+                    "cv2/__init__.py",
+                    "cv2/config-3.12.py",
+                    "cv2/config-3.py",
+                    "cv2/config.py",
+                ],
+            )
+            # The installation's own directory of that name still stays behind.
+            library = root / "lib"
+            (library / "config-3.12-darwin").mkdir(parents=True)
+            (library / "config-x.py").write_text("")
+            self.assertEqual(
+                _baggage(True)(str(library), ["config-3.12-darwin", "config-x.py", "os.py"]),
+                {"config-3.12-darwin"},
+            )
+
     def test_the_flag_is_one_compile_capi_takes(self):
         from py2bin.cli import _parser
 

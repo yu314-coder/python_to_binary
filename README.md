@@ -3106,7 +3106,19 @@ packages has most of its imports further down, so `import sqlite3` in
 `sqlite3` or `_sqlite3`: `ModuleNotFoundError` at the first query. Every
 module of the program that is compiled into the executable is read now.
 
-Six new programs against CPython on the host, 125 in all, and 467 unit
+**And `cv2/config-3.py` was never copied in the first place.** What is
+left behind when an installation is copied includes `config-*`, which is
+`lib/python3.12/config-3.12-darwin` - a directory of static libraries for
+building extensions. The same list was held against every file of every
+carried package, where OpenCV's `config-3.py` matched it, so the file the
+loader reads was dropped before any of the above could keep it. The names
+that describe the installation's own layout apply to the standard library
+only now, and only to directories. Reported against opencv-python-headless
+5.1; checked here on a package that loads its configuration the way
+`cv2/__init__.py` does, carried with `--bundle-site` into an app and run -
+not on OpenCV itself.
+
+Six new programs against CPython on the host, 125 in all, and 468 unit
 tests; a real `.app` with `import sqlite3` two packages down was built with
 `--prune-unused` and run, with and without `--zip-stdlib`. Built for
 darwin-arm64 only this time: the other targets were not built or run. The

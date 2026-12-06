@@ -102,6 +102,40 @@ _UNUSED_AT_RUNTIME = (
     "*.exe",
 )
 
+#: The ones that describe the *installation's* layout and mean nothing inside
+#: somebody's package. `config-*` is `lib/python3.12/config-3.12-darwin`, a
+#: directory; matched against a package's files it also took OpenCV's
+#: `cv2/config-3.py`, which the package reads at import and cannot start
+#: without.
+_ONLY_OF_THE_INSTALLATION = ("config-*", "site-packages")
+
+
+def _baggage(names_a_directory_only: bool):
+    """What a copy leaves behind, as `shutil.copytree` asks for it.
+
+    For the standard library the installation's own names apply, and only to
+    directories - which is what they are. For a package they do not apply.
+    """
+
+    import fnmatch
+
+    def ignored(directory: str, names: list[str]) -> set[str]:
+        skipped: set[str] = set()
+        for name in names:
+            for pattern in _UNUSED_AT_RUNTIME:
+                if not fnmatch.fnmatch(name, pattern):
+                    continue
+                if pattern in _ONLY_OF_THE_INSTALLATION and not (
+                    names_a_directory_only
+                    and (Path(directory) / name).is_dir()
+                ):
+                    continue
+                skipped.add(name)
+                break
+        return skipped
+
+    return ignored
+
 
 def bundle_site_packages(bundle: Path, sources: tuple[Path, ...]) -> None:
     """Copy the application's packages into a macOS bundle, without baggage."""
@@ -131,6 +165,7 @@ def copy_site_packages(destination: Path, sources: tuple[Path, ...]) -> None:
             if any(
                 item.match(pattern)
                 for pattern in (*_UNUSED_AT_RUNTIME, "pip", "*Test", "*.dist-info")
+                if pattern not in _ONLY_OF_THE_INSTALLATION
             ):
                 continue
             target = destination / item.name
@@ -139,7 +174,7 @@ def copy_site_packages(destination: Path, sources: tuple[Path, ...]) -> None:
                     item,
                     target,
                     dirs_exist_ok=True,
-                    ignore=shutil.ignore_patterns(*_UNUSED_AT_RUNTIME),
+                    ignore=_baggage(False),
                     symlinks=True,
                 )
             else:
@@ -641,7 +676,7 @@ def embed_cpython_in_app(
     shutil.copytree(
         standard_library,
         destination,
-        ignore=shutil.ignore_patterns(*_UNUSED_AT_RUNTIME),
+        ignore=_baggage(True),
     )
     # The shared libraries python.org's own extension modules link against -
     # OpenSSL for `ssl` and `hashlib`, and the compression libraries - are
