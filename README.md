@@ -10,6 +10,59 @@ pip install python-to-binary
 py2bin compile-capi app.py --target darwin-arm64 -o app
 ```
 
+## At a glance
+
+What goes in, what each kind of file passes through, and what comes out.
+Source is compiled, headers are read, and everything else is carried -
+[each kind of file in detail](#what-happens-to-each-kind-of-file).
+
+```mermaid
+flowchart TD
+    PY["<b>.py</b><br/>your program and the<br/>modules it imports"]
+    CPP["<b>.cpp .cc .cxx</b><br/>C++ source"]
+    C["<b>.c</b><br/>C source"]
+    H["<b>.h .hpp</b><br/>headers, yours and the shipped ones"]
+    WEB["<b>.html .css .js .wasm</b><br/>images, fonts, templates, data"]
+    PKG["third-party packages<br/>NumPy, Pillow, pywebview"]
+
+    subgraph FRONT["Front ends - each one ends in C"]
+        CAPI["capi_emit<br/>Python AST to C that calls<br/>the CPython C API"]
+        CXX["cpp_frontend<br/>C++ to C: classes, templates,<br/>exceptions written out"]
+        UNITY["unity_source<br/>every .c joined into<br/>one translation unit"]
+    end
+
+    subgraph CC["py2bin's own C compiler"]
+        PRE["c_preprocessor<br/>include, macros, conditionals"]
+        CFE["c_frontend<br/>C to py2bin IR"]
+        OPT["native.optimizer<br/>folding, dead code"]
+        GEN["native.arm64 or native.x86_64<br/>IR to instructions"]
+        FMT["native.formats<br/>Mach-O, PE, ELF"]
+    end
+
+    EXE(["executable<br/>machine code"])
+
+    subgraph BUNDLE["The bundle - a folder, a .app, or one file"]
+        OUT["your executable"]
+        HELPER["C and C++ helper executables"]
+        RT["CPython runtime and site-packages<br/>freeze, or compile-capi with embed-python"]
+        DATA["carried files, byte for byte"]
+    end
+
+    PY -->|compile-capi| CAPI
+    PY -.->|"freeze: copied as it is"| RT
+    CPP --> CXX
+    C --> UNITY
+    CXX --> PRE
+    UNITY --> PRE
+    CAPI --> PRE
+    H -->|"pasted in where an include names it"| PRE
+    PRE --> CFE --> OPT --> GEN --> FMT --> EXE
+    EXE --> OUT
+    EXE --> HELPER
+    PKG -->|never translated| RT
+    WEB -->|"named, or found by reading the<br/>program and by one watched run"| DATA
+```
+
 **Where it stands.** 2,030 tests; a 110-program corpus whose output matches
 CPython character for character; 886 of an 889-program corpus likewise, with
 the other three not comparable by anything; 1,494 of 1,500 randomly generated
@@ -380,56 +433,11 @@ So `compile-capi` on a program is five stages, all of them here:
 
 A project is rarely one language. This is what py2bin does with each kind of
 file it is handed, and where each one ends up. The short version: **source is
-compiled, headers are read, and everything else is carried.**
+compiled, headers are read, and everything else is carried.** The diagram is
+[at the top of this page](#at-a-glance).
 
-```mermaid
-flowchart TD
-    PY["<b>.py</b><br/>your program and the<br/>modules it imports"]
-    CPP["<b>.cpp .cc .cxx</b><br/>C++ source"]
-    C["<b>.c</b><br/>C source"]
-    H["<b>.h .hpp</b><br/>headers, yours and the shipped ones"]
-    WEB["<b>.html .css .js .wasm</b><br/>images, fonts, templates, data"]
-    PKG["third-party packages<br/>NumPy, Pillow, pywebview"]
 
-    subgraph FRONT["Front ends - each one ends in C"]
-        CAPI["capi_emit<br/>Python AST to C that calls<br/>the CPython C API"]
-        CXX["cpp_frontend<br/>C++ to C: classes, templates,<br/>exceptions written out"]
-        UNITY["unity_source<br/>every .c joined into<br/>one translation unit"]
-    end
-
-    subgraph CC["py2bin's own C compiler"]
-        PRE["c_preprocessor<br/>include, macros, conditionals"]
-        CFE["c_frontend<br/>C to py2bin IR"]
-        OPT["native.optimizer<br/>folding, dead code"]
-        GEN["native.arm64 or native.x86_64<br/>IR to instructions"]
-        FMT["native.formats<br/>Mach-O, PE, ELF"]
-    end
-
-    EXE(["executable<br/>machine code"])
-
-    subgraph BUNDLE["The bundle - a folder, a .app, or one file"]
-        OUT["your executable"]
-        HELPER["C and C++ helper executables"]
-        RT["CPython runtime and site-packages<br/>freeze, or compile-capi with embed-python"]
-        DATA["carried files, byte for byte"]
-    end
-
-    PY -->|compile-capi| CAPI
-    PY -.->|"freeze: copied as it is"| RT
-    CPP --> CXX
-    C --> UNITY
-    CXX --> PRE
-    UNITY --> PRE
-    CAPI --> PRE
-    H -->|"pasted in where an include names it"| PRE
-    PRE --> CFE --> OPT --> GEN --> FMT --> EXE
-    EXE --> OUT
-    EXE --> HELPER
-    PKG -->|never translated| RT
-    WEB -->|"named, or found by reading the<br/>program and by one watched run"| DATA
-```
-
-Every arrow in the upper half is a module in `src/py2bin/` written in Python.
+Every arrow in the upper half of that diagram is a module in `src/py2bin/` written in Python.
 There is no step where a file is handed to `clang`, `gcc`, a linker or an
 SDK, on any of the six targets.
 
