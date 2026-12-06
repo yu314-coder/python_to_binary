@@ -16,52 +16,9 @@ What goes in, what each kind of file passes through, and what comes out.
 Source is compiled, headers are read, and everything else is carried -
 [each kind of file in detail](#what-happens-to-each-kind-of-file).
 
-```mermaid
-flowchart TD
-    PY["<b>.py</b><br/>your program and the<br/>modules it imports"]
-    CPP["<b>.cpp .cc .cxx</b><br/>C++ source"]
-    C["<b>.c</b><br/>C source"]
-    H["<b>.h .hpp</b><br/>headers, yours and the shipped ones"]
-    WEB["<b>.html .css .js .wasm</b><br/>images, fonts, templates, data"]
-    PKG["third-party packages<br/>NumPy, Pillow, pywebview"]
-
-    subgraph FRONT["Front ends - each one ends in C"]
-        CAPI["capi_emit<br/>Python AST to C that calls<br/>the CPython C API"]
-        CXX["cpp_frontend<br/>C++ to C: classes, templates,<br/>exceptions written out"]
-        UNITY["unity_source<br/>every .c joined into<br/>one translation unit"]
-    end
-
-    subgraph CC["py2bin's own C compiler"]
-        PRE["c_preprocessor<br/>include, macros, conditionals"]
-        CFE["c_frontend<br/>C to py2bin IR"]
-        OPT["native.optimizer<br/>folding, dead code"]
-        GEN["native.arm64 or native.x86_64<br/>IR to instructions"]
-        FMT["native.formats<br/>Mach-O, PE, ELF"]
-    end
-
-    EXE(["executable<br/>machine code"])
-
-    subgraph BUNDLE["The bundle - a folder, a .app, or one file"]
-        OUT["your executable"]
-        HELPER["C and C++ helper executables"]
-        RT["CPython runtime and site-packages<br/>freeze, or compile-capi with embed-python"]
-        DATA["carried files, byte for byte"]
-    end
-
-    PY -->|compile-capi| CAPI
-    PY -.->|"freeze: copied as it is"| RT
-    CPP --> CXX
-    C --> UNITY
-    CXX --> PRE
-    UNITY --> PRE
-    CAPI --> PRE
-    H -->|"pasted in where an include names it"| PRE
-    PRE --> CFE --> OPT --> GEN --> FMT --> EXE
-    EXE --> OUT
-    EXE --> HELPER
-    PKG -->|never translated| RT
-    WEB -->|"named, or found by reading the<br/>program and by one watched run"| DATA
-```
+<p align="center">
+  <img src="docs/file-kinds.svg" alt="What py2bin does with each kind of file: Python, C and C++ source are translated to C and compiled to machine code by py2bin's own compiler; headers are pasted in where an include names them; packages, html, css, js and other files are carried into the bundle unchanged." width="900">
+</p>
 
 **Where it stands.** 2,030 tests; a 110-program corpus whose output matches
 CPython character for character; 886 of an 889-program corpus likewise, with
