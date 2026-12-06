@@ -228,7 +228,10 @@ def _module_imports(source: str) -> set[str]:
 
 
 def prune_unreachable(
-    bundle: Path, entry: Path, excluded: tuple[str, ...] = ()
+    bundle: Path,
+    entry: Path,
+    excluded: tuple[str, ...] = (),
+    sources: tuple[Path, ...] = (),
 ) -> int:
     """Drop bundled modules the program cannot import.
 
@@ -251,6 +254,12 @@ def prune_unreachable(
     only it referred to. The consequence belongs to whoever passes it: a format
     whose plugin is gone stops being readable, which for Pillow is an
     `UnidentifiedImageError` rather than a crash.
+
+    `sources` is the rest of the program: every module of its own that was
+    compiled into the executable. They are not in the bundle to be found by
+    the walk, and the files beside the entry are only the top of a program
+    laid out in packages - `import sqlite3` written in `app/store/db.py` was
+    read by nobody, and the bundle came out without sqlite3.
     """
 
     import shutil
@@ -272,7 +281,11 @@ def prune_unreachable(
 
     seen: set[str] = set()
     queue = set(_REACHED_BY_NAME)
-    for source in (entry, *(p for p in entry.parent.glob("*.py"))):
+    own = {entry, *entry.parent.glob("*.py"), *sources}
+    for source in sorted(own):
+        if not source.is_file():
+            # A namespace package of the program's is a directory.
+            continue
         queue |= _module_imports(source.read_text(encoding="utf-8", errors="replace"))
     while queue:
         name = queue.pop()
@@ -343,7 +356,81 @@ def prune_unreachable(
     return freed
 
 
-def compile_bundle_sources(bundle: Path) -> int:
+def _sources_read_by_name(directory: Path) -> set[Path]:
+    """The `.py` files under `directory` that something opens as a *file*.
+
+    Replacing a source with its bytecode is invisible to `import`, and to
+    nothing else. OpenCV is the case that showed it: `cv2/__init__.py` joins
+    its own directory to `'config.py'` and `'config-3.py'`, checks the path
+    exists, and `exec`s what it reads - so a bundle holding `config.pyc`
+    stopped at "missing configuration file".
+
+    Two things are asked of the files themselves, and no package is named:
+
+    * a file whose name is not an identifier (`config-3.py`) cannot be
+      imported under any spelling, so it is only ever a file to someone;
+    * a string in a package's code that ends in `.py` and names a file of that
+      package is taken as that file about to be opened. A `{}` in it stands
+      for anything, which is how `'config-{}.py'.format(major)` is read.
+    """
+
+    import ast
+    import re
+    import warnings
+
+    kept: set[Path] = set()
+    by_package: dict[Path, list[Path]] = {}
+    for source in directory.rglob("*.py"):
+        if not source.stem.isidentifier():
+            kept.add(source)
+        by_package.setdefault(source.parent, []).append(source)
+    for package, members in by_package.items():
+        names = {member.name: member for member in members}
+        for member in members:
+            try:
+                text = member.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if ".py" not in text:
+                continue
+            try:
+                with warnings.catch_warnings():
+                    # Somebody else's `"\s"` is theirs to hear about, and not
+                    # in the middle of a build of something that imports it.
+                    warnings.simplefilter("ignore")
+                    tree = ast.parse(text)
+            except (SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if not (
+                    isinstance(node, ast.Constant)
+                    and isinstance(node.value, str)
+                    and node.value.endswith(".py")
+                    and len(node.value) > 3
+                ):
+                    continue
+                # Only the last component: `os.path.join(here, 'sub/x.py')` is
+                # rare, and a literal with a directory in it is as likely to
+                # be about somebody else's tree.
+                spelled = node.value.replace("\\", "/").rsplit("/", 1)[-1]
+                if "{" in spelled or "%" in spelled:
+                    shape = re.compile(
+                        ".*".join(
+                            re.escape(piece)
+                            for piece in re.split(r"\{[^{}]*\}|%\w", spelled)
+                        )
+                    )
+                    kept.update(
+                        found
+                        for name, found in names.items()
+                        if shape.fullmatch(name)
+                    )
+                elif spelled in names:
+                    kept.add(names[spelled])
+    return kept
+
+
+def compile_bundle_sources(bundle: Path, keep_source: bool = False) -> int:
     """Replace the bundled `.py` files with bytecode, in place.
 
     Python imports a lone `.pyc` sitting where the `.py` would be, so nothing
@@ -352,16 +439,59 @@ def compile_bundle_sources(bundle: Path) -> int:
 
     The application's own modules are not here at all - they are machine code
     inside the executable. This is only what the program *imports*.
+
+    A source that is read as a file stays a source - see
+    `_sources_read_by_name` - with its bytecode in `__pycache__`, since it may
+    be imported as well. `keep_source` is for what that cannot see: a
+    package that finds its files through a name built at run time, or shows
+    its own code with `inspect.getsource`. The carried packages then keep
+    every `.py`, and the bytecode goes where the interpreter looks for it
+    beside a source, `__pycache__/name.cpython-XY.pyc`, so nothing is compiled
+    again at startup. The standard library is not included: it is the larger
+    half, and it does not look for itself.
     """
 
     import compileall
     import py_compile
 
     saved = 0
-    for directory in (bundle / "Contents" / "lib", bundle / "Contents" / "Resources"):
+    packages = bundle / "Contents" / "Resources"
+    for directory in (bundle / "Contents" / "lib", packages):
         if not directory.is_dir():
             continue
+        # What the installation it was copied from had cached, which is for
+        # another optimisation level and checked against times that no longer
+        # hold. First, because a kept source's bytecode goes to this place.
+        for cache in list(directory.rglob("__pycache__")):
+            shutil.rmtree(cache, ignore_errors=True)
+        by_name = _sources_read_by_name(directory)
         for source in list(directory.rglob("*.py")):
+            if source in by_name and not source.stem.isidentifier():
+                # Nothing can import it, so it has no use for bytecode.
+                continue
+            if source in by_name or (keep_source and directory == packages):
+                # Spelled out rather than asked of importlib, which answers
+                # with the *building* interpreter's cache directory when it
+                # has been told to keep one elsewhere.
+                cached = (
+                    source.parent
+                    / "__pycache__"
+                    / f"{source.stem}.{sys.implementation.cache_tag}.pyc"
+                )
+                try:
+                    cached.parent.mkdir(exist_ok=True)
+                    py_compile.compile(
+                        str(source),
+                        cfile=str(cached),
+                        doraise=True,
+                        optimize=0,
+                        invalidation_mode=(
+                            py_compile.PycInvalidationMode.UNCHECKED_HASH
+                        ),
+                    )
+                except (py_compile.PyCompileError, SyntaxError, ValueError, OSError):
+                    pass
+                continue
             target = source.with_suffix(".pyc")
             try:
                 py_compile.compile(
@@ -378,8 +508,6 @@ def compile_bundle_sources(bundle: Path) -> int:
                 continue
             saved += source.stat().st_size - target.stat().st_size
             source.unlink()
-        for cache in list(directory.rglob("__pycache__")):
-            shutil.rmtree(cache, ignore_errors=True)
     return saved
 
 

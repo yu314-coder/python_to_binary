@@ -606,6 +606,7 @@ What each part does:
 | `--bundle-site DIR` | copy a virtualenv's packages into the bundle |
 | `--site DIR` | where the program looks for them, relative to the executable |
 | `--prune-unused` | drop modules the program cannot import, plus `.dSYM` debug companions |
+| `--keep-source` | leave the carried packages' `.py` files in the bundle, bytecode beside them in `__pycache__` |
 | `--zip-stdlib` | pack the carried library into the `pythonXY.zip` the interpreter already reads |
 | `--exclude MODULE` | drop something the static walk had to keep - see below |
 | `--crash-log` | write `<name>-crash.txt` beside the app if it dies, so a failure on someone else's Mac leaves evidence |
@@ -3054,6 +3055,62 @@ were brought up to date. None of this round's Windows or Linux binaries
 has been run on the machine it is for.
 
 2531 tests, 965 programs against clang++ (and 5 with no reference), 12 projects, 6348 builds across six targets. SidecarBridge rebuilt to `main.exe` from a clone, its unit differing only in the stream library. `compile-capi` was changed in the notes above this one, each pushed and checked on its own.
+
+### 0.9.13 - a generator inside a method
+
+Three things reported from the same PDF editor, once it built and ran.
+
+**`self` in a generator expression was the generator.**
+
+    class Codec:
+        code_len = 2
+        def encode(self, codes):
+            return b"".join(c.to_bytes(self.code_len, "big") for c in codes)
+
+answered `AttributeError: '_py2bin_gen1__py2bin_ge1' object has no
+attribute 'code_len'`. A generator is compiled as an object with a method
+that runs it, and that method has a `self` of its own. A generator that
+took `self` as a parameter had it renamed; one that only *read* the
+`self` of the method around it - every generator expression in a method,
+and every generator or coroutine defined inside one - did not, and read
+its own machine. The name is handed in and renamed like the other.
+
+The same reading found what sat beside it. A function, lambda or class
+made inside a generator or coroutine reads the generator's names where
+they are kept - on the suspended object - so `lambda: total` sees the
+value `total` has when it is called, not when it was made, and `nonlocal`
+writes back. A default (`lambda v, k=k: v + k`), a decorator and a base
+class are evaluated in the generator's scope. A `def`, `class` or `import`
+written in a generator is still bound after the next `yield` or `await`;
+it was a C local before, and gone. A function made there may call itself.
+
+**A source a package opens by name stays a source.** A bundle carries
+bytecode in place of each `.py`, which `import` cannot tell apart and
+nothing else can miss. OpenCV misses it: `cv2/__init__.py` joins its
+directory to `'config.py'` and `'config-3.py'`, asks whether the path
+exists and executes what it reads, so the app stopped at `OpenCV loader:
+missing configuration file: ['config.py']`. Two things are now read from
+the carried files themselves, and no package is named: a file whose name
+is not an identifier cannot be imported under any spelling, so it is left
+as it is; and a string in a package's code that ends in `.py` and names a
+file of that package (a `{}` in it standing for anything) keeps that file.
+For what no reading finds - a name built at run time, `inspect.getsource`
+- there is `--keep-source`: the carried packages keep every `.py`, with
+their bytecode in `__pycache__` where the interpreter looks, so nothing is
+compiled again at each start. The standard library is not included.
+
+**`--prune-unused` read only the top of the program.** It walked the
+imports of the entry and of the files beside it. A program laid out in
+packages has most of its imports further down, so `import sqlite3` in
+`app/store/db.py` was seen by nobody, and the bundle came out without
+`sqlite3` or `_sqlite3`: `ModuleNotFoundError` at the first query. Every
+module of the program that is compiled into the executable is read now.
+
+Six new programs against CPython on the host, 125 in all, and 467 unit
+tests; a real `.app` with `import sqlite3` two packages down was built with
+`--prune-unused` and run, with and without `--zip-stdlib`. Built for
+darwin-arm64 only this time: the other targets were not built or run. The
+two-run memory check finds no leak in a generator that makes closures.
 
 ### 0.9.13 - a worker process
 

@@ -4014,24 +4014,28 @@ class CApiEmitTests(unittest.TestCase):
         self.assertNotIn("_py2bin_cls0_", first)
         self.assertIn("_py2bin_cls1_", first)
 
-    def test_a_closure_over_a_generators_own_name_is_refused(self):
+    def test_a_closure_over_a_generators_own_name_reads_it(self):
         """A generator's names are kept on the object that runs it.
 
-        So a `lambda` compiled in place looks for a plain local that is not
+        So a `lambda` compiled in place looked for a plain local that is not
         there. What came out was a `NameError` at the moment the closure was
         called, naming a variable written plainly two lines above it - and
         for a comprehension, a `SystemError` about a function returning NULL
-        without setting an exception, which says nothing to anybody.
+        without setting an exception, which says nothing to anybody. It was
+        refused by name for a while; the closure now reads the name where it
+        is kept, and sees what it holds when called.
         """
 
-        with self.assertRaises(CApiEmitError) as caught:
-            python_to_capi_c(
-                "def g():\n"
-                "    base = 10\n"
-                "    yield (lambda: base)()\n"
-                "print(list(g()))\n"
-            )
-        self.assertIn("belongs to the generator around it", str(caught.exception))
+        self._run(
+            "def g():\n"
+            "    base = 10\n"
+            "    late = lambda: base\n"
+            "    yield (lambda: base)()\n"
+            "    base = 11\n"
+            "    yield late()\n"
+            "print(list(g()))\n",
+            b"[10, 11]\n",
+        )
 
         # A generator expression is not a closure written in place: it
         # becomes a function of its own, and what it reads of the generator
@@ -7987,16 +7991,15 @@ class GenexpsReadLateTests(unittest.TestCase):
             "program.py",
         )
 
-    def test_a_closure_in_a_generator_is_still_refused_by_name(self):
-        with self.assertRaises(CApiEmitError) as caught:
-            python_to_capi_c(
-                "def g():\n"
-                "    for k in (1, 2):\n"
-                "        yield (lambda n: n * k)(3)\n"
-                "print(list(g()))\n",
-                "program.py",
-            )
-        self.assertIn("belongs to the generator around it", str(caught.exception))
+    def test_a_closure_in_a_generator_reads_the_loop_name(self):
+        written = python_to_capi_c(
+            "def g():\n"
+            "    for k in (1, 2):\n"
+            "        yield (lambda n: n * k)(3)\n"
+            "print(list(g()))\n",
+            "program.py",
+        )
+        self.assertIn("_py2bin_frame", written)
 
 
 class TheCollectorsTurnTests(unittest.TestCase):
@@ -8140,3 +8143,167 @@ class WorkerProcessTests(unittest.TestCase):
         written = python_to_capi_c("print(1)\n", "program.py")
         self.assertNotIn("__mp_main__", written)
         self.assertNotIn("_py2bin_argv", written)
+
+
+class WhatABundleKeepsTests(unittest.TestCase):
+    """What is carried beside a compiled program, and in what form.
+
+    None of this needs a compiler: a bundle is a directory, and these are the
+    two steps that decide what is left in it.
+    """
+
+    def _bundle(self, root: Path) -> Path:
+        bundle = root / "Program.app"
+        (bundle / "Contents" / "lib" / "python3.12" / "lib-dynload").mkdir(
+            parents=True
+        )
+        (bundle / "Contents" / "Resources" / "site-packages").mkdir(parents=True)
+        return bundle
+
+    def test_a_module_imported_deep_in_the_program_is_kept(self):
+        """`import sqlite3` in `app/store/db.py`, and a bundle without it.
+
+        Only the files beside the entry were read, so a program laid out in
+        packages lost every module that only its packages named.
+        """
+
+        from py2bin.capi_emit import local_modules
+        from py2bin.freezer import prune_unreachable
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = self._bundle(root)
+            library = bundle / "Contents" / "lib" / "python3.12"
+            for package, body in (
+                ("sqlite3", "from sqlite3.dbapi2 import *\n"),
+                ("tkinter", "import _tkinter\n"),
+            ):
+                (library / package).mkdir()
+                (library / package / "__init__.py").write_text(body)
+            (library / "sqlite3" / "dbapi2.py").write_text(
+                "from _sqlite3 import *\n"
+            )
+            for extension in ("_sqlite3", "_tkinter"):
+                (
+                    library / "lib-dynload" / f"{extension}.cpython-312-darwin.so"
+                ).write_bytes(b"\0" * 64)
+            program = root / "source"
+            (program / "app" / "store").mkdir(parents=True)
+            (program / "app" / "__init__.py").write_text("")
+            (program / "app" / "store" / "__init__.py").write_text("")
+            (program / "app" / "store" / "db.py").write_text(
+                "import sqlite3\n\ndef opened():\n    return sqlite3.connect(':memory:')\n"
+            )
+            entry = program / "main.py"
+            entry.write_text("from app.store import db\nprint(db.opened())\n")
+
+            prune_unreachable(
+                bundle,
+                entry,
+                (),
+                tuple(path for _, path in local_modules(entry)),
+            )
+            self.assertTrue((library / "sqlite3" / "dbapi2.py").is_file())
+            self.assertTrue(
+                (library / "lib-dynload" / "_sqlite3.cpython-312-darwin.so").is_file()
+            )
+            # And it is still pruning: nothing in the program names tkinter.
+            self.assertFalse((library / "tkinter").exists())
+            self.assertFalse(
+                (library / "lib-dynload" / "_tkinter.cpython-312-darwin.so").exists()
+            )
+
+    def test_a_source_opened_by_name_stays_a_source(self):
+        """OpenCV joins its directory to `config.py` and reads what is there.
+
+        Bytecode in its place is invisible to `import` and to nothing else:
+        the loader stopped at "missing configuration file".
+        """
+
+        from py2bin.freezer import compile_bundle_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = self._bundle(Path(directory))
+            package = bundle / "Contents" / "Resources" / "site-packages" / "cv2"
+            package.mkdir()
+            (package / "__init__.py").write_text(
+                "import os, sys\n"
+                "HERE = os.path.dirname(__file__)\n"
+                "def load(names):\n"
+                "    for name in names:\n"
+                "        path = os.path.join(HERE, name)\n"
+                "        if os.path.exists(path):\n"
+                "            scope = {}\n"
+                "            exec(open(path).read(), scope)\n"
+                "            return scope\n"
+                "    raise ImportError('missing configuration file: %r' % names)\n"
+                "BINARIES = load(['config.py'])['BINARIES']\n"
+                "EXTRA = load(['config-{}.{}.py'.format(*sys.version_info[:2]),\n"
+                "              'config-{}.py'.format(sys.version_info[0])])['EXTRA']\n"
+                "from . import plain\n"
+            )
+            (package / "config.py").write_text("BINARIES = ['here']\n")
+            (package / "config-3.py").write_text("EXTRA = ['three']\n")
+            (package / "plain.py").write_text("VALUE = 7\n")
+
+            compile_bundle_sources(bundle)
+            self.assertTrue((package / "config.py").is_file())
+            self.assertTrue((package / "config-3.py").is_file())
+            self.assertFalse((package / "config.pyc").exists())
+            # What is only ever imported is still bytecode, as before.
+            self.assertFalse((package / "plain.py").exists())
+            self.assertTrue((package / "plain.pyc").is_file())
+            ran = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import cv2; print(cv2.BINARIES, cv2.EXTRA, cv2.plain.VALUE)",
+                ],
+                capture_output=True,
+                cwd=str(package.parent),
+            )
+            self.assertEqual(ran.stdout, b"['here'] ['three'] 7\n", ran.stderr)
+
+    def test_keep_source_leaves_every_source_and_its_bytecode(self):
+        """For what no reading can find: a name built at run time.
+
+        The bytecode goes where the interpreter looks for it beside a source,
+        so keeping the sources does not mean compiling them at every start.
+        The standard library is left out of it.
+        """
+
+        from py2bin.freezer import compile_bundle_sources
+
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = self._bundle(Path(directory))
+            package = bundle / "Contents" / "Resources" / "site-packages" / "kept"
+            package.mkdir()
+            (package / "__init__.py").write_text(
+                "import os\n"
+                "name = 'da' + 'ta'\n"
+                "TEXT = open(os.path.join(os.path.dirname(__file__), name + '.py')).read()\n"
+            )
+            (package / "data.py").write_text("# read as text\n")
+            library = bundle / "Contents" / "lib" / "python3.12"
+            (library / "one.py").write_text("X = 1\n")
+
+            compile_bundle_sources(bundle, keep_source=True)
+            self.assertTrue((package / "data.py").is_file())
+            self.assertTrue((package / "__init__.py").is_file())
+            cached = (
+                package
+                / "__pycache__"
+                / f"__init__.{sys.implementation.cache_tag}.pyc"
+            )
+            self.assertTrue(cached.is_file())
+            self.assertFalse((package / "__init__.pyc").exists())
+            self.assertFalse((library / "one.py").exists())
+            self.assertTrue((library / "one.pyc").is_file())
+
+    def test_the_flag_is_one_compile_capi_takes(self):
+        from py2bin.cli import _parser
+
+        options = _parser().parse_args(
+            ["compile-capi", "main.py", "-o", "out", "--keep-source"]
+        )
+        self.assertTrue(options.keep_source)

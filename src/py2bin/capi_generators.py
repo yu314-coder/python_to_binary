@@ -913,6 +913,8 @@ class _ToAttributes(ast.NodeTransformer):
         self.names = names
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
+        if isinstance(node, _AsWritten):
+            return ast.copy_location(ast.Name(id=node.id, ctx=ast.Load()), node)
         if node.id not in self.names:
             return node
         return ast.copy_location(
@@ -924,9 +926,41 @@ class _ToAttributes(ast.NodeTransformer):
             node,
         )
 
-    def visit_FunctionDef(self, node):  # a nested scope keeps its own names
+    def visit_FunctionDef(self, node):
+        """A nested scope keeps its own names - but not what is around it.
+
+        A default is worked out where the function is *made*, in this scope
+        and with this scope's names, and so are a decorator and a class's
+        bases. Left alone with the body, `lambda v, k=k: v + k` in a
+        generator looked for a plain `k` when it was made - the very form
+        the refusal for a closure over a generator's names tells the author
+        to write.
+        """
+
+        arguments = getattr(node, "args", None)
+        if isinstance(arguments, ast.arguments):
+            arguments.defaults = [self.visit(one) for one in arguments.defaults]
+            arguments.kw_defaults = [
+                None if one is None else self.visit(one)
+                for one in arguments.kw_defaults
+            ]
+        if getattr(node, "decorator_list", None):
+            node.decorator_list = [self.visit(one) for one in node.decorator_list]
+        if isinstance(node, ast.ClassDef):
+            node.bases = [self.visit(one) for one in node.bases]
+            for keyword in node.keywords:
+                keyword.value = self.visit(keyword.value)
+            # And its methods' defaults, which are worked out while the
+            # class body runs - in this scope's reach, as a class body is.
+            # A function written in a generator that is itself a generator
+            # has become a class by now, and what it was handed arrives as
+            # the defaults of that class's methods.
+            for statement in node.body:
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self.visit_FunctionDef(statement)
         return node
 
+    visit_AsyncFunctionDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef
     visit_ClassDef = visit_FunctionDef
 
@@ -1238,6 +1272,29 @@ def rewrite(
         node = _Renamed("self", _RECEIVER).visit(node)
         ast.fix_missing_locations(node)
         parameters = _every_parameter(node.args)
+    # What the machine is handed when one is made: the parameters, and - for
+    # a function written inside a method that reads that method's `self` -
+    # the `self` it reads. The same collision as above, arrived at from the
+    # other side: the name is not this function's own, so nothing renamed
+    # it, and inside the machine `self` is the machine. `def encode(self,
+    # codes): return b"".join(c.to_bytes(self.n, "big") for c in codes)`
+    # asked the generator object for `n`. The maker is written where the
+    # function was, so `self` there is still the method's, and it passes it
+    # in beside the parameters under the name the body now reads.
+    machine_parameters = list(parameters)
+    outer_receiver = False
+    if "self" not in parameters and _mentions_as_its_own(node, "self"):
+        bound_here = any(
+            isinstance(inner, ast.Name)
+            and inner.id == "self"
+            and isinstance(inner.ctx, (ast.Store, ast.Del))
+            for inner in ast.walk(node)
+        )
+        node = _Renamed("self", _RECEIVER).visit(node)
+        ast.fix_missing_locations(node)
+        if not bound_here:
+            outer_receiver = True
+            machine_parameters.append(_RECEIVER)
     if asynchronous:
         # Before the machine is built, and so before the delegation pass turns
         # every `await` into a `yield`: what is marked is what the program
@@ -1255,9 +1312,12 @@ def rewrite(
         for statement in (inner if isinstance(inner, list) else [inner])
     ]
     ast.fix_missing_locations(node)
+    _keep_what_statements_bind(node)
     machine = _Machine(node)
-    machine.names.update(parameters)
+    machine.names.update(machine_parameters)
     machine.build()
+    frame = _frame_name(index)
+    reaches = _reach_through_the_frame(node, machine.names, frame)
     _refuse_closures_over_locals(node, machine.names)
     rename = _ToAttributes(machine.names)
     dispatch: list[ast.stmt] = []
@@ -1410,8 +1470,10 @@ def rewrite(
                     )
                 ],
                 value=(
-                    ast.Name(id=_incoming(parameters.index(name)), ctx=ast.Load())
-                    if name in parameters
+                    ast.Name(
+                        id=_incoming(machine_parameters.index(name)), ctx=ast.Load()
+                    )
+                    if name in machine_parameters
                     else ast.Constant(value=None)
                 ),
             )
@@ -1432,7 +1494,10 @@ def rewrite(
                 # own receiver - two of them in one signature is not a
                 # signature, which is what refused every generator method.
                 args=_arguments(
-                    ["self", *(_incoming(i) for i in range(len(parameters)))]
+                    [
+                        "self",
+                        *(_incoming(i) for i in range(len(machine_parameters))),
+                    ]
                 ),
                 body=setup,
                 decorator_list=[],
@@ -1528,6 +1593,19 @@ def rewrite(
                 name="_py2bin_run",
                 args=_arguments(["self"]),
                 body=[
+                    # What a closure made in this body reads its names
+                    # through: this object, under a name no other
+                    # generator's closures use.
+                    *(
+                        [
+                            ast.Assign(
+                                targets=[ast.Name(id=frame, ctx=ast.Store())],
+                                value=ast.Name(id="self", ctx=ast.Load()),
+                            )
+                        ]
+                        if reaches
+                        else []
+                    ),
                     *_edges(),
                     # Anything that leaves the machine leaves it finished.
                     # A `yield` is a `return` from here and never comes this
@@ -1679,7 +1757,14 @@ def rewrite(
             ast.Return(
                 value=ast.Call(
                     func=ast.Name(id=class_name, ctx=ast.Load()),
-                    args=[ast.Name(id=name, ctx=ast.Load()) for name in parameters],
+                    args=[
+                        *(ast.Name(id=name, ctx=ast.Load()) for name in parameters),
+                        *(
+                            [ast.Name(id="self", ctx=ast.Load())]
+                            if outer_receiver
+                            else []
+                        ),
+                    ],
                     keywords=[],
                 )
             )
@@ -1800,6 +1885,40 @@ class _TagYields(ast.NodeTransformer):
 _RECEIVER = "_py2bin_recv"
 
 
+def _mentions_as_its_own(node: ast.AST, name: str) -> bool:
+    """Whether a function's body uses `name` as a name of its own scope.
+
+    Its own, or one it reads from outside: either way the name in this
+    function's text means one thing. A function, lambda or class written
+    inside it that binds the name as a parameter means another, and what
+    is inside that one is not looked at - a generator at module level
+    holding a class whose methods take `self` mentions no `self` at all.
+    """
+
+    def binds(inner: ast.AST) -> bool:
+        arguments = getattr(inner, "args", None)
+        return isinstance(arguments, ast.arguments) and name in _every_parameter(
+            arguments
+        )
+
+    waiting: "list[ast.AST]" = list(ast.iter_child_nodes(node))
+    while waiting:
+        inner = waiting.pop()
+        if isinstance(inner, ast.Name) and inner.id == name:
+            return True
+        if isinstance(
+            inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+        ) and binds(inner):
+            continue
+        if isinstance(inner, ast.ClassDef):
+            # A class body is a scope whose names are not its methods', and
+            # a method reading `self` free is reading its own parameter in
+            # every program that was meant to run.
+            continue
+        waiting.extend(ast.iter_child_nodes(inner))
+    return False
+
+
 class _Renamed(ast.NodeTransformer):
     """Rename one plain name throughout a function, parameters included."""
 
@@ -1827,6 +1946,303 @@ def _raise_thrown() -> list[ast.stmt]:
         f"    self.{THROWN} = None\n"
         f"    raise _py2bin_e\n"
     ).body
+
+
+class _AsWritten(ast.Name):
+    """A name read as the plain local it is, not as the machine's attribute."""
+
+
+def _keep_what_statements_bind(node: ast.AST) -> None:
+    """Keep a `def`, a `class` and an `import` across a suspension.
+
+    A generator's body is cut into blocks, and each run of it is a call of
+    its own: a plain local set in one is gone in the next. So every name the
+    body binds is kept on the object that runs it - every name bound by
+    *assignment*, which is what was looked for. A `def` binds one as well,
+    and so do `class` and `import`, without an assignment to find. `def
+    helper(v): ...` followed by a loop that yields `helper(x)` raised
+    `UnboundLocalError` on the second value, and a helper `async def` inside
+    a coroutine did at its first `await`.
+
+    Each such statement is followed by the assignment it implies, from the
+    plain name it bound to the kept one.
+    """
+
+
+    def names_of(statement: ast.stmt) -> "list[str]":
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return [statement.name]
+        if isinstance(statement, ast.Import):
+            return [
+                one.asname or one.name.split(".")[0] for one in statement.names
+            ]
+        if isinstance(statement, ast.ImportFrom):
+            return [
+                one.asname or one.name for one in statement.names if one.name != "*"
+            ]
+        return []
+
+    def walk(body: "list[ast.stmt]") -> "list[ast.stmt]":
+        rebuilt: "list[ast.stmt]" = []
+        for statement in body:
+            bound = names_of(statement)
+            if not isinstance(
+                statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                for field in _NESTED:
+                    held = getattr(statement, field, None)
+                    if isinstance(held, list) and held and isinstance(held[0], ast.stmt):
+                        setattr(statement, field, walk(held))
+                for handler in getattr(statement, "handlers", ()):
+                    handler.body = walk(handler.body)
+                for case in getattr(statement, "cases", ()):
+                    case.body = walk(case.body)
+            rebuilt.append(statement)
+            for name in bound:
+                rebuilt.append(
+                    ast.copy_location(
+                        ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=_AsWritten(id=name, ctx=ast.Load()),
+                        ),
+                        statement,
+                    )
+                )
+        return rebuilt
+
+    node.body = walk(node.body)
+    ast.fix_missing_locations(node)
+
+
+def _frame_name(index: int) -> str:
+    """What a closure calls the generator it was made in."""
+
+    return f"_py2bin_frame{index}"
+
+
+def _own_bindings(scope: ast.AST) -> "set[str]":
+    """The names a function, lambda or class body binds as its own.
+
+    Everything Python makes local to it: what it assigns, deletes, defines,
+    imports, loops over, catches and takes from `with` - and not what a
+    function, class or comprehension written inside it binds, which is
+    theirs. A name it declares `nonlocal` or `global` is not its own.
+    """
+
+    bound: "set[str]" = set()
+    released: "set[str]" = set()
+    arguments = getattr(scope, "args", None)
+    if isinstance(arguments, ast.arguments):
+        bound.update(_every_parameter(arguments))
+    body = scope.body if isinstance(scope.body, list) else [scope.body]
+    waiting: "list[ast.AST]" = list(body)
+    while waiting:
+        inner = waiting.pop()
+        if isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(inner.name)
+            # Its decorators and defaults are worked out in this scope, and
+            # a walrus in one binds here.
+            for outside in (
+                *getattr(inner, "decorator_list", ()),
+                *(inner.args.defaults if hasattr(inner, "args") else ()),
+                *(
+                    one for one in (
+                        inner.args.kw_defaults if hasattr(inner, "args") else ()
+                    )
+                    if one is not None
+                ),
+            ):
+                waiting.append(outside)
+            continue
+        if isinstance(inner, ast.Lambda):
+            continue
+        if isinstance(inner, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # Its targets are its own; a walrus inside it binds here.
+            for below in ast.walk(inner):
+                if isinstance(below, ast.NamedExpr) and isinstance(
+                    below.target, ast.Name
+                ):
+                    bound.add(below.target.id)
+            continue
+        if isinstance(inner, ast.Name) and isinstance(inner.ctx, (ast.Store, ast.Del)):
+            bound.add(inner.id)
+        elif isinstance(inner, (ast.Import, ast.ImportFrom)):
+            for one in inner.names:
+                if one.name != "*":
+                    bound.add(one.asname or one.name.split(".")[0])
+        elif isinstance(inner, ast.ExceptHandler) and inner.name:
+            bound.add(inner.name)
+        elif isinstance(inner, (ast.Global, ast.Nonlocal)):
+            released.update(inner.names)
+        elif isinstance(inner, (ast.MatchAs, ast.MatchStar)) and inner.name:
+            bound.add(inner.name)
+        elif isinstance(inner, ast.MatchMapping) and inner.rest:
+            bound.add(inner.rest)
+        waiting.extend(ast.iter_child_nodes(inner))
+    return bound - released
+
+
+class _ThroughTheFrame(ast.NodeTransformer):
+    """Inside a closure, read a generator's names off the generator.
+
+    `held` is what is still the generator's at the point being read: its
+    names, less whatever a scope on the way in has bound for itself.
+    """
+
+    def __init__(self, held: "set[str]", frame: str) -> None:
+        self.held = set(held)
+        self.frame = frame
+        self.reached = False
+
+    def within(self, node: ast.AST, held: "set[str]") -> ast.AST:
+        """Visit `node` with a different set of names still the generator's."""
+
+        before = self.held
+        self.held = held
+        try:
+            return self.visit(node)
+        finally:
+            self.held = before
+
+    def body_of(self, scope: ast.AST) -> None:
+        """Rewrite a function's or a lambda's body, which is a scope."""
+
+        inside = self.held - _own_bindings(scope)
+        if isinstance(scope.body, list):
+            rebuilt: "list[ast.stmt]" = []
+            for statement in scope.body:
+                if isinstance(statement, ast.Nonlocal):
+                    # What it named is reached through the generator now,
+                    # and a `nonlocal` for a name that is no enclosing
+                    # function's local is not Python.
+                    kept = [one for one in statement.names if one not in self.held]
+                    if not kept:
+                        rebuilt.append(ast.copy_location(ast.Pass(), statement))
+                        continue
+                    statement.names = kept
+                rebuilt.append(self.within(statement, inside))
+            scope.body = rebuilt
+        else:
+            scope.body = self.within(scope.body, inside)
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:
+        if node.id not in self.held or isinstance(node, _AsWritten):
+            return node
+        self.reached = True
+        return ast.copy_location(
+            ast.Attribute(
+                value=ast.Name(id=self.frame, ctx=ast.Load()),
+                attr=node.id,
+                ctx=node.ctx,
+            ),
+            node,
+        )
+
+    def _function(self, node):
+        # Worked out where the function is made: this scope, these names.
+        node.args.defaults = [self.visit(one) for one in node.args.defaults]
+        node.args.kw_defaults = [
+            None if one is None else self.visit(one) for one in node.args.kw_defaults
+        ]
+        if getattr(node, "decorator_list", None):
+            node.decorator_list = [self.visit(one) for one in node.decorator_list]
+        self.body_of(node)
+        return node
+
+    visit_FunctionDef = _function
+    visit_AsyncFunctionDef = _function
+    visit_Lambda = _function
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> ast.AST:
+        node.bases = [self.visit(one) for one in node.bases]
+        for keyword in node.keywords:
+            keyword.value = self.visit(keyword.value)
+        node.decorator_list = [self.visit(one) for one in node.decorator_list]
+        # A class body's names are the class body's and nobody else's: its
+        # methods do not see them, so they read the generator's still.
+        own = _own_bindings(node)
+        rebuilt: "list[ast.stmt]" = []
+        for statement in node.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                rebuilt.append(self.visit(statement))
+            else:
+                rebuilt.append(self.within(statement, self.held - own))
+        node.body = rebuilt
+        return node
+
+    def _comprehension(self, node):
+        targets = {
+            name.id
+            for clause in node.generators
+            for name in ast.walk(clause.target)
+            if isinstance(name, ast.Name)
+        }
+        inside = self.held - targets
+        first = node.generators[0]
+        # The first iterable is worked out outside the comprehension.
+        first.iter = self.visit(first.iter)
+        for index, clause in enumerate(node.generators):
+            if index:
+                clause.iter = self.within(clause.iter, inside)
+            clause.ifs = [self.within(test, inside) for test in clause.ifs]
+        for field in ("elt", "key", "value"):
+            if hasattr(node, field):
+                setattr(node, field, self.within(getattr(node, field), inside))
+        return node
+
+    visit_ListComp = _comprehension
+    visit_SetComp = _comprehension
+    visit_DictComp = _comprehension
+    visit_GeneratorExp = _comprehension
+
+
+def _reach_through_the_frame(node: ast.AST, held: "set[str]", frame: str) -> bool:
+    """Let a closure written in a generator read the generator's names.
+
+    They are cut out of the body and kept as attributes of the object that
+    runs it, so a `lambda` compiled in place looked for a plain local that
+    is not there - and was refused, every time, with advice to pass the
+    value in. That is not what Python does either: a closure reads the
+    variable when it is *called*, and sees what the body has done to it
+    since.
+
+    The object that runs the body is what holds the variables, so a closure
+    is given that object and reads them off it: `lambda r: self.rank[r]` in
+    a method that yields, a helper `async def` inside a coroutine, a
+    function that calls itself, `nonlocal total` and a write. Late, as
+    Python reads them, and through a name of this generator's own - not a
+    parameter, so the closure's signature is the one that was written.
+
+    Answers whether anything was reached, which is whether the name has to
+    be bound.
+    """
+
+    reacher = _ThroughTheFrame(held, frame)
+
+    def closures(scope: ast.AST) -> None:
+        """Each closure made in this body, and each method of a class in it."""
+
+        waiting = list(ast.iter_child_nodes(scope))
+        while waiting:
+            inner = waiting.pop()
+            if isinstance(inner, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+                # Its body only: a default and a decorator are this body's
+                # own text, and the pass that keeps this body's names does
+                # those.
+                reacher.body_of(inner)
+                for outside in (
+                    *inner.args.defaults,
+                    *(one for one in inner.args.kw_defaults if one is not None),
+                    *getattr(inner, "decorator_list", ()),
+                ):
+                    waiting.append(outside)
+                continue
+            waiting.extend(ast.iter_child_nodes(inner))
+
+    closures(node)
+    if reacher.reached:
+        ast.fix_missing_locations(node)
+    return reacher.reached
 
 
 def _refuse_closures_over_locals(node: ast.AST, held: set[str]) -> None:
@@ -1864,6 +2280,9 @@ def _refuse_closures_over_locals(node: ast.AST, held: set[str]) -> None:
             for name in ast.walk(statement):
                 if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store):
                     bound.add(name.id)
+        # Its own name is the plain local its `def` bound, in the same call
+        # that made it - a function that calls itself finds itself.
+        bound.add(getattr(inner, "name", ""))
         wanted = sorted(
             {
                 name.id

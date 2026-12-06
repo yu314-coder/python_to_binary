@@ -317,6 +317,17 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     capi_parser.add_argument(
+        "--keep-source",
+        action="store_true",
+        help=(
+            "leave the carried packages' .py files in the bundle, with their "
+            "bytecode beside them in __pycache__. A source some package opens "
+            "by a name written in its code is kept without this; the flag is "
+            "for a package that builds the name at run time or reads its own "
+            "source"
+        ),
+    )
+    capi_parser.add_argument(
         "--prune-unused",
         action="store_true",
         help=(
@@ -1646,8 +1657,13 @@ def _main(argv: list[str] | None = None) -> int:
                         prune_unreachable,
                     )
 
+                    from .capi_emit import local_modules
+
                     freed = prune_unreachable(
-                        output, entry, tuple(args.exclude or ())
+                        output,
+                        entry,
+                        tuple(args.exclude or ()),
+                        tuple(path for _, path in local_modules(entry)),
                     )
                     # Debug companions are nobody's dependency, so the order
                     # against the other two does not matter.
@@ -1662,7 +1678,7 @@ def _main(argv: list[str] | None = None) -> int:
                     )
                 from .freezer import compile_bundle_sources
 
-                compile_bundle_sources(output)
+                compile_bundle_sources(output, keep_source=args.keep_source)
                 if args.zip_stdlib:
                     from .freezer import zip_bytecode
 
