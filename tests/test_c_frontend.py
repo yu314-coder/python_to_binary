@@ -6093,6 +6093,42 @@ class ArgumentsOnWindows(CProgramTestCase):
         self.run_c(source, stdout='[prog][abc][d][e] 4 1\n[prog][a\\\\b][de fg][h] 4 1\n[prog][a\\"b][c][d] 4 1\n[prog][a\\\\b c][d][e] 4 1\n[prog][ab" c d] 2 1\n[C:\\Program Files\\x\\prog.exe][one][two three][][four] 5 1\n[prog] 1 1\n[prog][tabbed][args] 3 1\n[prog][C:\\dir\\][C:\\dir with space\\][end] 4 1\n')
 
 
+class DesignatedInitializers(CProgramTestCase):
+    """`.name = value` and `[index] = value`, which C99 added and C uses."""
+
+    def test_members_elements_and_paths_land_where_clang_puts_them(self):
+        # Checked against clang: every form in one program - out of order,
+        # nested, a path through a member into an array, a union's member,
+        # an array sized by its largest index, a value after a designator.
+        self.run_c('#include <stdio.h>\nenum { RED, GREEN, BLUE, NCOLORS };\nstruct point { int x, y; };\nstruct shape { const char *name; struct point at[2]; double scale; unsigned flag : 3; unsigned mode : 5; char tag[6]; };\nunion value { int i; double d; struct point p; };\nstruct op { const char *name; int (*run)(int, int); };\nstatic int add(int a, int b) { return a + b; }\nstatic int mul(int a, int b) { return a * b; }\nstatic const struct op ops[] = { { .name = "add", .run = add }, { .run = mul, .name = "mul" } };\nstatic const char *const names[NCOLORS] = { [BLUE] = "blue", [RED] = "red", [GREEN] = "green" };\nstruct shape g = { .scale = 2.5, .at[1].y = 9, .at[0] = { .y = 4, .x = 3 }, .name = "g", .mode = 17, .tag = "tg" };\nstatic int sparse[] = { [5] = 50, [2] = 20, 21, [0] = 1 };\nunion value gu = { .d = 1.5 };\nint main(void) {\n    struct point p = { .y = 2, .x = 1 };\n    struct shape s = { .name = "s", .at = { [1] = { 7, 8 } }, .flag = 5 };\n    struct shape t = { "t", { { 1, 2 }, { 3, 4 } }, .tag = { [1] = \'b\', [0] = \'a\' }, .scale = 0.5 };\n    int grid[3][3] = { [1][1] = 5, [2] = { [0] = 6, 7 }, [0][2] = 1 };\n    union value u = { .p = { .y = 6 } };\n    union value w = { .i = 42 };\n    int n = 3;\n    struct point q = { .x = n * 2, .y = add(n, 1) };\n    int i, j;\n    printf("%d %d | %s %d %d %d %d %.1f %u %u [%s]\\n", p.x, p.y, s.name, s.at[0].x, s.at[0].y, s.at[1].x, s.at[1].y, s.scale, s.flag, s.mode, s.tag);\n    printf("%s %d %d %d %d %.1f %s\\n", t.name, t.at[0].x, t.at[0].y, t.at[1].x, t.at[1].y, t.scale, t.tag);\n    printf("%s %d %d %d %d %.1f %u %u %s\\n", g.name, g.at[0].x, g.at[0].y, g.at[1].x, g.at[1].y, g.scale, g.flag, g.mode, g.tag);\n    for (i = 0; i < 3; i++) { for (j = 0; j < 3; j++) printf("%d ", grid[i][j]); }\n    printf("\\n%d %d %d %d\\n", u.p.x, u.p.y, w.i, (int)(gu.d * 10));\n    printf("%d:", (int)(sizeof sparse / sizeof sparse[0]));\n    for (i = 0; i < 6; i++) printf(" %d", sparse[i]);\n    printf("\\n%s %s %s %s=%d %s=%d %d %d\\n", names[0], names[1], names[2], ops[0].name, ops[0].run(2, 3), ops[1].name, ops[1].run(2, 3), q.x, q.y);\n    return 0;\n}\n', stdout='1 2 | s 0 0 7 8 0.0 5 0 []\nt 1 2 3 4 0.5 ab\ng 3 4 0 9 2.5 0 17 tg\n0 0 1 0 5 0 6 7 0 \n0 6 42 15\n6: 1 0 20 21 0 50\nred green blue add=5 mul=6 6 4\n')
+
+    def test_a_member_the_struct_does_not_have_is_named(self):
+        self.reject(
+            "struct p { int x; };\nint main(void) { struct p a = { .y = 1 }; return a.x; }\n",
+            "has no member 'y'",
+        )
+
+    def test_an_index_past_the_end_is_refused(self):
+        self.reject(
+            "int main(void) { int a[2] = { [2] = 1 }; return a[0]; }\n",
+            "past the end of an array of 2",
+        )
+
+    def test_a_member_designator_on_an_array_is_refused(self):
+        self.reject(
+            "int main(void) { int a[2] = { .x = 1 }; return a[0]; }\n",
+            "names a member, and this is an array",
+        )
+
+
+class BitfieldsSharingAUnit(CProgramTestCase):
+    def test_each_takes_its_own_value_and_the_next_member_takes_the_next(self):
+        # Two bitfields in one unit between two ints: the second bitfield was
+        # visited again after the unit was written, took the last int's
+        # value, and the last int took none. Checked against clang.
+        self.run_c('#include <stdio.h>\nstruct s { int a; unsigned flag : 3; unsigned mode : 5; int z; };\nstruct s g = { 1, 5, 17, 9 };\nint second(int n);\nint main(void) {\n    second(3);\n    struct s l = { 1, 5, 17, 9 };\n    printf("%d %u %u %d | %d %u %u %d\\n", g.a, g.flag, g.mode, g.z, l.a, l.flag, l.mode, l.z);\n    return 0;\n}\nstruct f2 { unsigned a : 4; unsigned b : 4; unsigned c : 8; int tail; };\nint second(int n) {\n    struct f2 x = { n, n + 1 };\n    struct f2 y = { 1, 2, n * 3, 77 };\n    struct f2 z = { 15 };\n    printf("%u %u %u %d | %u %u %u %d | %u %u %u %d\\n", x.a, x.b, x.c, x.tail, y.a, y.b, y.c, y.tail, z.a, z.b, z.c, z.tail);\n    return 0;\n}\n', stdout='3 4 0 0 | 1 2 9 77 | 15 0 0 0\n1 5 17 9 | 1 5 17 9\n')
+
+
 class WhatTheCStageSaysOfTranslatedCode(unittest.TestCase):
     def test_the_line_of_c_is_quoted(self) -> None:
         # The line is one of the C the program was translated to, which

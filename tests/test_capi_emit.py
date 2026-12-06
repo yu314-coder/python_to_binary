@@ -8145,6 +8145,73 @@ class WorkerProcessTests(unittest.TestCase):
         self.assertNotIn("_py2bin_argv", written)
 
 
+class FindAssetsTests(unittest.TestCase):
+    """`compile-capi --find-assets` carries what the program says it opens."""
+
+    PROGRAM = (
+        "import os\n"
+        "from pathlib import Path\n"
+        "HERE = Path(__file__).parent\n"
+        'PAGE = os.path.join(os.path.dirname(__file__), "ui", "index.html")\n'
+        'SETTINGS = HERE / "settings.json"\n'
+        "print(open(PAGE).read().strip())\n"
+        "print(open(SETTINGS).read().strip())\n"
+    )
+
+    def _build(self, *flags: str):
+        import contextlib
+        import io
+        from py2bin.cli import main as cli
+
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        room = Path(scratch.name).resolve()
+        project = room / "project"
+        (project / "ui").mkdir(parents=True)
+        (project / "unrelated").mkdir()
+        (project / "unrelated" / "notes.txt").write_text("no\n", encoding="utf-8")
+        (project / "ui" / "index.html").write_text("<h1>hi</h1>\n", encoding="utf-8")
+        (project / "ui" / "app.css").write_text("body{}\n", encoding="utf-8")
+        (project / "settings.json").write_text('{"k": 1}\n', encoding="utf-8")
+        entry = project / "app.py"
+        entry.write_text(self.PROGRAM, encoding="utf-8")
+        out = room / "out"
+        out.mkdir()
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said), contextlib.redirect_stdout(said):
+            code = cli([
+                "compile-capi", str(entry), "--target", "darwin-arm64",
+                "-o", str(out / "app"), *flags,
+            ])
+        return code, said.getvalue(), out
+
+    def test_the_page_its_folder_and_the_loose_file_arrive(self):
+        code, said, out = self._build("--find-assets")
+        self.assertEqual(code, 0, said)
+        # The page comes with the folder holding it - its stylesheet is
+        # asked for by the page, and nothing in the program says so.
+        self.assertTrue((out / "ui" / "index.html").is_file())
+        self.assertTrue((out / "ui" / "app.css").is_file())
+        self.assertTrue((out / "settings.json").is_file())
+        # And nothing the program never named.
+        self.assertFalse((out / "unrelated").exists())
+        self.assertFalse((out / "app.py").exists())
+
+    def test_without_the_flag_nothing_is_carried(self):
+        code, said, out = self._build()
+        self.assertEqual(code, 0, said)
+        self.assertFalse((out / "ui").exists())
+        self.assertFalse((out / "settings.json").exists())
+
+    def test_the_built_program_reads_them(self):
+        if sys.platform != "darwin" or platform.machine() != "arm64":
+            self.skipTest("runs the darwin-arm64 executable it builds")
+        code, said, out = self._build("--find-assets")
+        self.assertEqual(code, 0, said)
+        ran = subprocess.run([str(out / "app")], capture_output=True, text=True)
+        self.assertEqual(ran.stdout, '<h1>hi</h1>\n{"k": 1}\n', ran.stderr)
+
+
 class WhatABundleKeepsTests(unittest.TestCase):
     """What is carried beside a compiled program, and in what form.
 

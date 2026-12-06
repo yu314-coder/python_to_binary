@@ -1478,6 +1478,20 @@ class IntLiteral(Node):
 
 
 @dataclasses.dataclass(slots=True)
+class Designated:
+    """`.name = value` or `[3] = value` in a braced initializer.
+
+    The path is what is written before the `=`: a member's name or an
+    element's index, and more of them where the designator goes on into what
+    it names - `.box.corner[1] = 4`.
+    """
+
+    token: Token
+    path: "list[str | int]"
+    value: object
+
+
+@dataclasses.dataclass(slots=True)
 class FloatLiteral(Node):
     value: float
     ctype: CType
@@ -3215,7 +3229,7 @@ class Parser:
             items: list[object] = []
             if not self.accept("}"):
                 while True:
-                    items.append(self.initializer())
+                    items.append(self.designated_initializer())
                     if self.accept("}"):
                         break
                     self.take(",")
@@ -3223,6 +3237,33 @@ class Parser:
                         break
             return (token, items)
         return self.assignment_expression()
+
+    def designated_initializer(self) -> object:
+        """One entry of a braced list: a value, or a designator and its value.
+
+        Neither `.` nor `[` can begin an expression in C, so one standing
+        where a value goes is a designator and nothing else.
+        """
+
+        if not (self.at(".") or self.at("[")):
+            return self.initializer()
+        token = self.token
+        path: "list[str | int]" = []
+        while True:
+            if self.accept("."):
+                path.append(self.identifier().value)
+            elif self.accept("["):
+                index = ConstantEvaluator(self.filename, self.enumerators).value(
+                    self.conditional_expression()
+                )
+                if index < 0:
+                    self.error("an array designator cannot be negative", token)
+                path.append(int(index))
+                self.take("]")
+            else:
+                break
+        self.take("=")
+        return Designated(token, path, self.initializer())
 
     def for_statement(self) -> For:
         token = self.take("for")
@@ -7930,6 +7971,7 @@ class Lowerer:
         self, ctype: ArrayType, initializer: object, token: Token
     ) -> ArrayType:
         if isinstance(initializer, tuple):
+            self.in_declaration_order(ctype, initializer[1], token)
             return ArrayType(ctype.element, max(1, len(initializer[1])))
         if isinstance(initializer, StringLiteral) and _string_fits(
             initializer, ctype.element, self.target
@@ -7996,8 +8038,14 @@ class Lowerer:
         items: "list[object]",
         index: int,
         token: Token,
+        static: bool = True,
     ) -> "tuple[IntExpression, int]":
-        """One store's worth of bitfields, and how many values it used."""
+        """One store's worth of bitfields, and how many values it used.
+
+        A constant where the object is static, as C asks. An automatic one
+        may be given anything - `struct flags f = { on, mode + 1 };` - and
+        asked for a constant there, that was refused.
+        """
 
         offset = members[position].offset
         combined: IntExpression = IntConstant(0)
@@ -8008,9 +8056,13 @@ class Lowerer:
             if member.name.startswith(_UNNAMED_BITFIELD):
                 position += 1
                 continue
-            value = self.static_value(
-                items[index], member.ctype, token, f"the value for {member.name!r}"
-            )
+            what = f"the value for {member.name!r}"
+            if static:
+                value = self.static_value(items[index], member.ctype, token, what)
+            else:
+                value = self.assign_convert(
+                    self.rvalue(items[index]), member.ctype, token, what
+                )
             mask = (1 << member.width) - 1
             combined = _binary(
                 "or",
@@ -8041,6 +8093,10 @@ class Lowerer:
         if index >= len(items):
             return None, index
         item = items[index]
+        if isinstance(item, Designated):
+            # A designator ends whatever was being filled with the braces
+            # left out: it names its own place in the list it is written in.
+            return None, index
         # Braces that are written are the sub-object's own, whatever it is.
         if isinstance(item, tuple):
             return item, index + 1
@@ -8073,6 +8129,132 @@ class Lowerer:
                 gathered.append(taken)
             return (token, gathered), index
         return item, index + 1
+
+    def in_declaration_order(
+        self, ctype: "CType", items: "list[object]", token: Token
+    ) -> None:
+        """Rewrite a list that uses designators as the list without them.
+
+        `{ .y = 2, .x = 1 }` is `{1, 2}`, and `{ [3] = 7 }` is `{0, 0, 0, 7}`:
+        a designator says where the next value goes, a value without one goes
+        after the last, and what nothing names is zero. Written back in
+        declaration order - in place, so it is done once however many times
+        the list is read - everything below this reads one value per slot and
+        does not have to know a designator was ever written. A union is not
+        done here: which member it names is the whole of what it says.
+        """
+
+        if not any(isinstance(one, Designated) for one in items):
+            return
+        if isinstance(ctype, ArrayType):
+            names: "list[str] | None" = None
+            held_at = lambda position: ctype.element
+            room = ctype.count
+        elif isinstance(ctype, StructType) and ctype.members is not None:
+            members = [
+                one for one in ctype.members
+                if not one.name.startswith(_UNNAMED_BITFIELD)
+            ]
+            names = [one.name for one in members]
+            held_at = lambda position: members[position].ctype
+            room = len(members)
+        else:
+            self.error(
+                f"a designator needs an array or a struct to name a part of, "
+                f"and this initializes {ctype}",
+                token,
+            )
+        placed: "dict[int, object]" = {}
+        cursor = 0
+        index = 0
+        while index < len(items):
+            item = items[index]
+            if isinstance(item, Designated):
+                first, rest = item.path[0], item.path[1:]
+                if names is None:
+                    if not isinstance(first, int):
+                        self.error(
+                            f"`.{first}` names a member, and this is an array; "
+                            f"an element is named `[index]`",
+                            item.token,
+                        )
+                    position = first
+                else:
+                    if isinstance(first, int):
+                        self.error(
+                            f"`[{first}]` names an element, and {ctype} is not "
+                            f"an array; a member is named `.name`",
+                            item.token,
+                        )
+                    if first not in names:
+                        self.error(f"{ctype} has no member {first!r}", item.token)
+                    position = names.index(first)
+                if room is not None and position >= room:
+                    self.error(
+                        f"`[{position}]` is past the end of an array of {room}",
+                        item.token,
+                    )
+                if rest:
+                    # The designator goes on into what it names: that part
+                    # gets a list of its own, or one more entry in the list
+                    # an earlier designator began.
+                    deeper = Designated(item.token, list(rest), item.value)
+                    before = placed.get(position)
+                    if isinstance(before, tuple):
+                        placed[position] = (before[0], [*before[1], deeper])
+                    else:
+                        placed[position] = (item.token, [deeper])
+                else:
+                    placed[position] = item.value
+                cursor = position + 1
+                index += 1
+                continue
+            if room is not None and cursor >= room:
+                self.error(
+                    f"the initializer has a value past the last of the {room} "
+                    f"that {ctype} holds",
+                    token,
+                )
+            taken, index = self.taken_for(held_at(cursor), items, index, token)
+            placed[cursor] = taken
+            cursor += 1
+        ordered: "list[object]" = []
+        for position in range(max(placed) + 1):
+            if position in placed:
+                ordered.append(placed[position])
+                continue
+            held = held_at(position)
+            ordered.append(
+                (token, [])
+                if isinstance(held, (ArrayType, StructType))
+                else IntLiteral(token, 0, INT)
+            )
+        items[:] = ordered
+
+    def union_member_named(
+        self, ctype: StructType, items: "list[object]", token: Token
+    ) -> "tuple[Member, object] | None":
+        """The member `{ .name = value }` gives a union, and what it is given."""
+
+        if not (ctype.is_union and items and isinstance(items[0], Designated)):
+            return None
+        if len(items) != 1:
+            self.error(
+                "a union holds one member at a time, and this initializer "
+                "gives it more than one",
+                token,
+            )
+        item = items[0]
+        first, rest = item.path[0], item.path[1:]
+        for member in ctype.members or ():
+            if member.name == first:
+                value = (
+                    (item.token, [Designated(item.token, list(rest), item.value)])
+                    if rest
+                    else item.value
+                )
+                return member, value
+        self.error(f"{ctype} has no member {first!r}", item.token)
 
     def with_braces_put_back(
         self,
@@ -8137,6 +8319,16 @@ class Lowerer:
         if isinstance(initializer, StringLiteral) or not isinstance(initializer, tuple):
             self.error(f"{ctype} needs a braced initializer", token)
         _brace, items = initializer
+        chosen = self.union_member_named(ctype, items, token)
+        if chosen is not None:
+            member, value = chosen
+            if not static and ctype.size:
+                self.emit_bytes(base, 0, b"\0" * ctype.size)
+            self.aggregate_initializer(
+                base, member.ctype, value, token, static=static
+            )
+            return
+        self.in_declaration_order(ctype, items, token)
         members = list(ctype.members)
         if ctype.is_union:
             members = members[:1]
@@ -8153,12 +8345,24 @@ class Lowerer:
                 token,
             )
         index = 0
+        #: Where the unit of bitfields written last begins, and how far the
+        #: object has been written. One store writes every bitfield sharing a
+        #: unit, so the members after the first in it have had their values
+        #: taken already: visited again, each took the *next* member's value
+        #: and wrote the whole unit over - `{1, 5, 17, 9}` into two bitfields
+        #: between two ints stored 0 and 9 in the bitfields and nothing in
+        #: the last int.
+        packed_at: "int | None" = None
+        written_to = 0
         for position, member in enumerate(members):
             if member.name.startswith(_UNNAMED_BITFIELD):
                 # Padding: C gives it no value, so it takes none of the list.
                 continue
+            if member.width is not None and member.offset == packed_at:
+                continue
             if index >= len(items):
                 break
+            written_to = max(written_to, member.offset + (size_of(member.ctype) or 0))
             where = (
                 base
                 if member.offset == 0
@@ -8168,20 +8372,26 @@ class Lowerer:
                 # Every bitfield sharing this unit is written by one store:
                 # storing them one at a time would each write the whole unit
                 # and the last would be the only one left.
-                taken = self.packed_unit(members, position, items, index, token)
+                taken = self.packed_unit(
+                    members, position, items, index, token, static
+                )
                 self.emit(HeapStore(where, taken[0], size_of(member.ctype)))
                 index = taken[1]
+                packed_at = member.offset
                 continue
+            packed_at = None
             self.aggregate_initializer(
                 where, member.ctype, items[index], token, static=static
             )
             index += 1
         # C zero-fills what the braces leave out; a static object already is.
-        if static or len(items) == len(members):
+        # From the end of the last member written, not from the offset of the
+        # first one left out: a bitfield left out shares its unit with one
+        # that was not, and zeroing from there took the written one with it.
+        if static:
             return
-        filled = members[len(items)].offset if items else 0
-        if ctype.size > filled:
-            self.emit_bytes(base, filled, b"\0" * (ctype.size - filled))
+        if ctype.size > written_to:
+            self.emit_bytes(base, written_to, b"\0" * (ctype.size - written_to))
 
     def array_initializer(
         self,
@@ -8227,6 +8437,7 @@ class Lowerer:
                 "an array needs a braced initializer, not a single value", token
             )
         _brace, items = initializer
+        self.in_declaration_order(ctype, items, token)
         # Only an array *of* aggregates can have braces left out, and asked
         # first so a million-element array of ints does not have a slot
         # written down for each of them to answer a question with one shape.

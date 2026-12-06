@@ -12539,6 +12539,19 @@ _IN_FLIGHT = "__py2bin_in_flight"
 #: part, so `throw 2.5;` was caught as 2.
 _IN_FLIGHT_REAL = "__py2bin_in_flight_real"
 
+#: What a handler holds while it runs: the exception it was entered with.
+#: Two things read it. A bare `throw;` puts it back in flight - a `try`
+#: inside the handler may have caught something else in between, and what
+#: was in flight then was that. And leaving the handler any other way ends
+#: the exception object's life, which is where its destructor runs.
+_HELD = "__py2bin_held"
+_HELD_TYPE = "__py2bin_caught"
+_RELEASE = "__py2bin_release"
+#: Whether this file's handlers hold their exception in an object with a
+#: destructor. True where the file declares classes at all: the passes that
+#: end an object's life on every way out of a block are what end this one.
+_GUARDING = False
+
 #: Declared once, at the top of any file that throws. `long long` and not
 #: `long`: an object in flight is its address, and on Windows a `long` is
 #: half of one.
@@ -12547,7 +12560,57 @@ static int {_THROWN} = 0;
 static int {_KIND} = 0;
 static long long {_IN_FLIGHT} = 0;
 static double {_IN_FLIGHT_REAL} = 0.0;
+static void {_RELEASE}(int __kind, long long __at);
 """
+
+#: The holder in a file with no classes: nothing thrown there has a
+#: destructor, so it is three values and nothing runs when it goes.
+_PLAIN_HOLDER = (
+    f"struct {_HELD_TYPE} {{ long long __at; double __real; int __kind; }};\n"
+)
+
+#: The holder where there are classes, written in C++ and translated with
+#: the program. Its destructor is the end of the handler however the handler
+#: is left - falling off the end, `return`, `break`, or another exception -
+#: and the one way out that keeps the object is the same exception going on.
+_HOLDER_CLASS = (
+    f"\nstruct {_HELD_TYPE} {{ long long __at; double __real; int __kind; "
+    f"{_HELD_TYPE}(long long __a, double __r, int __k) "
+    f"{{ __at = __a; __real = __r; __kind = __k; }} "
+    f"~{_HELD_TYPE}() {{ if (!({_THROWN} && {_IN_FLIGHT} == __at)) "
+    f"{{ {_RELEASE}(__kind, __at); }} }} }};\n"
+)
+
+
+def _emit_release(defined: str, classes) -> str:
+    """The function that ends an exception object's life, by what it is.
+
+    Every type thrown in this file has a number, and they are all known by
+    the time this is written - there is no linker, so nothing is thrown from
+    anywhere else. A class the heap helpers were written for is deleted the
+    way `delete` deletes it; anything else that was copied to the heap is
+    handed back; a number or a pointer the program threw is not this
+    function's to free.
+    """
+
+    arms: "list[str]" = []
+    for key, kind in sorted(_THROWN_KINDS.items(), key=lambda item: item[1]):
+        if key not in classes:
+            continue
+        deleter = _c_name(key, "delete")
+        if re.search(rf"\b{re.escape(deleter)}\(struct ", defined):
+            arms.append(
+                f"    if (__kind == {kind}) {{ {deleter}((struct {key} *)__at); return; }}"
+            )
+        else:
+            arms.append(
+                f"    if (__kind == {kind}) {{ free((void *)__at); return; }}"
+            )
+    body = "\n".join(arms)
+    return (
+        f"static void {_RELEASE}(int __kind, long long __at) {{\n"
+        f"    (void)__kind; (void)__at;\n{body}\n}}\n"
+    )
 
 
 def _zero_for(returns: str, classes: "dict[str, Class]") -> str:
@@ -12896,12 +12959,27 @@ def _constructor_leaving(
     return "".join(out), undo_before(len(order))
 
 
+def _result_spelling(returns: str) -> str:
+    """A return type as written, without the words that are not part of it.
+
+    An access label is one of them. A method that is the first thing after
+    `public:` is read with the label in front of its type, and a free
+    operator moved into its class is written there on purpose - so
+    `ostream &operator<<(ostream &, const Box &)` whose body could throw left
+    with `return &(*(public: ostream *)0);`, which is not C.
+    """
+
+    spelled = re.sub(r"\b(static|inline|virtual|extern)\b", "", returns)
+    spelled = re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", spelled)
+    return spelled.strip()
+
+
 def _result_types(text: str) -> "dict[str, str]":
     """What each function returns, for the temporaries a split call needs."""
 
     found: dict[str, str] = {}
     for _match, _closing, name, returns in _every_body(text):
-        spelled = re.sub(r"\b(static|inline|virtual|extern)\b", "", returns).strip()
+        spelled = _result_spelling(returns)
         # A constructor writes no return type, and what it answers with is
         # the object. Read as a `long`, a lifted `T(x)` went into a temporary
         # the width of a word and the object was cut down to fit.
@@ -12929,7 +13007,7 @@ def _rewrite_exceptions_early(text: str, filename: str) -> str:
     _RESULT_OVERLOADS.clear()
     for match, _closing, name, returns in _every_body(text):
         owner = _enclosing_class(text, match.start())
-        spelled = re.sub(r"\b(static|inline|virtual|extern)\b", "", returns).strip()
+        spelled = _result_spelling(returns)
         if owner is not None and spelled:
             _METHOD_RESULT_TYPES.setdefault((owner, name), spelled)
         if match.re is _ANY_DEFINITION and (spelled or owner is None):
@@ -12948,7 +13026,7 @@ def _rewrite_exceptions_early(text: str, filename: str) -> str:
         if match.start() < at:
             continue
         opening = match.end() - 1
-        spelled = re.sub(r"\b(static|inline|virtual|extern)\b", "", returns).strip()
+        spelled = _result_spelling(returns)
         out.append(text[at:opening])
         _LIFT_SCOPE[0] = text[:closing]
         _LIFT_OWNER[0] = _enclosing_class(text, match.start())
@@ -12980,6 +13058,7 @@ class _Landing:
 
     __slots__ = (
         "label", "returns", "classes", "uncaught", "filename", "braced", "undo",
+        "handling",
     )
 
     def __init__(
@@ -13005,6 +13084,9 @@ class _Landing:
         #: signal, so the program stops with a status of its own instead of
         #: running on as though nothing had happened.
         self.uncaught = uncaught
+        #: Whether what is being walked is written inside a handler, where a
+        #: bare `throw;` has a held exception to put back in flight.
+        self.handling = False
 
     def leave(self) -> str:
         if self.label is not None:
@@ -13153,9 +13235,11 @@ def _extract_tries(
         label = f"__py2bin_catch_{number}"
         after = f"__py2bin_done_{number}"
 
+        inside = _Landing(label, landing.returns, landing.classes, False, filename)
+        inside.handling = landing.handling
         guarded = _guarded(
             body[opening + 1: closing - 1],
-            _Landing(label, landing.returns, landing.classes, False, filename),
+            inside,
             throwing,
             classes,
             filename,
@@ -13163,16 +13247,32 @@ def _extract_tries(
         )
         pieces: "list[str]" = []
         anything = False
-        for spelled, open_at, close_at in clauses:
-            handled = _guarded(
-                body[open_at + 1: close_at - 1],
-                landing,
-                throwing,
-                classes,
-                filename,
-                counter,
+        if _GUARDING:
+            holder = (
+                f"{_HELD_TYPE} {_HELD}({_IN_FLIGHT}, {_IN_FLIGHT_REAL}, {_KIND}); "
             )
-            caught = _catch_binding(spelled, filename, body, open_at, classes)
+        else:
+            holder = (
+                f"struct {_HELD_TYPE} {_HELD} = "
+                f"{{ {_IN_FLIGHT}, {_IN_FLIGHT_REAL}, {_KIND} }}; "
+            )
+        for spelled, open_at, close_at in clauses:
+            was_handling = landing.handling
+            landing.handling = True
+            try:
+                handled = _guarded(
+                    body[open_at + 1: close_at - 1],
+                    landing,
+                    throwing,
+                    classes,
+                    filename,
+                    counter,
+                )
+            finally:
+                landing.handling = was_handling
+            caught = holder + _catch_binding(
+                spelled, filename, body, open_at, classes
+            )
             if spelled in ("...", ""):
                 anything = True
                 pieces.append(f"{{ {caught}{handled} }} goto {after};")
@@ -13255,7 +13355,16 @@ def _thrown(match: "re.Match[str]", landing: "_Landing", body: str) -> str:
 
     spelled = match.group(1).strip()
     if not spelled:
-        # A bare `throw;` inside a handler: what is in flight stays in flight.
+        # A bare `throw;` inside a handler: what the handler was entered with
+        # goes back in flight. Not "what is in flight stays": a `try` inside
+        # the handler may have caught something else since, and then the
+        # words held that one - and the outer handler chose by its number.
+        if landing.handling:
+            return (
+                f"{{ {_IN_FLIGHT} = {_HELD}.__at; "
+                f"{_IN_FLIGHT_REAL} = {_HELD}.__real; {_KIND} = {_HELD}.__kind; "
+                f"{_THROWN} = 1; {landing.leave()} }}"
+            )
         return f"{{ {_THROWN} = 1; {landing.leave()} }}"
     made = _CONSTRUCTED.match(spelled)
     if (
@@ -13608,6 +13717,7 @@ def _split_statements(
     throwing: "set[str]",
     filename: str,
     counter: "list[int]",
+    cut: bool = True,
 ) -> str:
     """Give every call that can throw a statement, and a test, of its own.
 
@@ -13617,7 +13727,23 @@ def _split_statements(
     """
 
     out: list[str] = []
-    for statement in _statements(body):
+    pieces = (
+        _in_the_order_written(_statements(body), throwing)
+        if cut
+        else [(statement, False) for statement in _statements(body)]
+    )
+    for statement, inserted in pieces:
+        if inserted:
+            # One insertion through an `operator<<` that can leave with an
+            # exception in flight, as a statement of its own: the test goes
+            # after it, and after whatever was lifted out of it.
+            out.append(
+                _split_statements(
+                    statement, landing, throwing, filename, counter, cut=False
+                )
+            )
+            out.append(f" if ({_THROWN}) {{ {landing.leave()} }} ")
+            continue
         built = _DECLARED_BUILT.match(statement)
         if built is not None and built.group(1) in throwing:
             # The declaration stays as it is and the test goes after it. What
@@ -13645,6 +13771,16 @@ def _split_statements(
             and len(calls) == 1
             and whole.group(1).strip() == calls[0].strip()
             and len(_throwing_calls(calls[0][calls[0].find("(") + 1: -1], throwing)) == 0
+            # Not where the call answers a reference and this function a
+            # value: the value is read through the reference before the
+            # caller's test, and what a call hands back on its way out with
+            # an exception is a reference to nothing. `int get(int i) const
+            # { return v.at(i); }` read through it and the program died
+            # where C++ would have reached the handler.
+            and not (
+                _call_result_type(calls[0], throwing).rstrip().endswith("&")
+                and not landing.returns.rstrip().endswith("&")
+            )
         ):
             out.append(statement)
             continue
@@ -13689,6 +13825,99 @@ def _split_statements(
         out.append("".join(lifted))
         out.append(statement)
     return "".join(out)
+
+
+#: What a chain of `<<` may start from and be cut after: a name, or a path
+#: of members to one. Not a call and not a temporary - `Log() << a << f()`
+#: is one object for the whole statement, and cut in two it is two.
+_CHAIN_ROOT = re.compile(r"(?:[A-Za-z_]\w*\s*(?:::|\.|->)\s*)*[A-Za-z_]\w*")
+
+
+def _shifted_operands(expression: str) -> "list[str] | None":
+    """The operands of `a << b << c`, or None where it is not only that."""
+
+    code = _without_literals(expression)
+    operands: "list[str]" = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(code):
+        piece = code[index]
+        if piece in "([{":
+            depth += 1
+        elif piece in ")]}":
+            depth -= 1
+        elif depth == 0:
+            if code.startswith("<<", index) and not code.startswith("<<=", index):
+                operands.append(expression[start:index])
+                start = index + 2
+                index += 2
+                continue
+            # Anything else at the top makes this more than a chain: an
+            # assignment, a comma, a choice, or a comparison whose sides are
+            # not the operands they look like.
+            if piece in "=,?;" or (piece in "<>" ):
+                return None
+        index += 1
+    operands.append(expression[start:])
+    return operands
+
+
+def _in_the_order_written(
+    statements: "list[str]", throwing: "set[str]"
+) -> "list[tuple[str, bool]]":
+    """Cut `out << a << f() << b;` ahead of each operand that can throw.
+
+    A call that can throw is lifted to a statement of its own, ahead of the
+    one it was in. In a chain of `<<` that is ahead of everything written to
+    its left - and since C++17 the left is evaluated first, so `cout << "at "
+    << v.at(9)` prints `at ` and then throws. Lifted whole it threw with
+    nothing printed, and a call that prints ran before the text in front of
+    it. Cut into `out << a;` and `out << f() << b;` the call is still lifted,
+    and what it is lifted over has already been written.
+
+    Where an `operator<<` of this file can itself leave with an exception -
+    one that prints an object through a method that throws - every insertion
+    is a statement of its own and is marked, so a test follows it. Left as
+    one statement, the insertion after the one that threw was made into
+    whatever the operator answered on its way out, which is nothing.
+    """
+
+    inserting = "operator<<" in throwing
+    made: "list[tuple[str, bool]]" = []
+    for statement in statements:
+        shaped = re.fullmatch(r"(\s*)(return\s+)?(.*?)(\s*;\s*)", statement, re.S)
+        if shaped is None or "<<" not in statement:
+            made.append((statement, False))
+            continue
+        indent, returning, expression, ending = shaped.groups()
+        operands = _shifted_operands(expression)
+        if operands is None or len(operands) < 2:
+            made.append((statement, False))
+            continue
+        root = operands[0].strip()
+        if _CHAIN_ROOT.fullmatch(root) is None or root in _NOT_A_TYPE:
+            made.append((statement, False))
+            continue
+        groups: "list[list[str]]" = [[]]
+        for operand in operands[1:]:
+            if groups[-1] and (inserting or _throwing_calls(operand, throwing)):
+                groups.append([])
+            groups[-1].append(operand.strip())
+        if len(groups) < 2 and not inserting:
+            made.append((statement, False))
+            continue
+        for index, group in enumerate(groups):
+            last = index == len(groups) - 1
+            made.append((
+                (indent if index == 0 else " ")
+                + ((returning or "") if last else "")
+                + " << ".join([root, *group])
+                + (ending if last else ";"),
+                # A `return` is tested by whoever called this.
+                inserting and not (last and returning),
+            ))
+    return made
 
 
 def _refuse_where_splitting_would_change_it(
@@ -32572,6 +32801,16 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     #: Whether this file throws. Asked before the rewriting below, which is
     #: what takes the word away.
     throws = _THROWS.search(text) is not None
+    global _GUARDING
+    _GUARDING = (
+        re.search(r"\bcatch\b", _without_literals(text)) is not None
+        and _CLASS_HEAD.search(text) is not None
+    )
+    if _GUARDING:
+        # At the end, so no line above it moves: where it is declared does
+        # not matter to a translator that emits classes in an order of its
+        # own.
+        text = text.rstrip("\n") + "\n" + _HOLDER_CLASS
     # Read here whether or not this file throws, and before the classes are
     # taken apart. A pass that runs after that has no class bodies left to
     # read, and asked what `Res` was it answered that it was nothing at all -
@@ -32812,7 +33051,10 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             text = _address_reference_arguments(text, _function_signatures(text))
             text = _rewrite_functions(text, {}, None, text)
             if throws:
-                text = _EXCEPTION_STATE + text
+                text = (
+                    _EXCEPTION_STATE + _PLAIN_HOLDER + text
+                    + "\n" + _emit_release("", {})
+                )
             if allocates:
                 # Asked before the rewriting, which is what turns `new` into
                 # the call to malloc: afterwards the word is gone.
@@ -33346,6 +33588,12 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         definitions += "\n" + "\n".join(tagged_after)
     head = owning_lines + head
     whole = f"{head}\n{typedefs}\n{declarations}\n\n{definitions}\n\n{rewritten}\n"
+    if throws:
+        if not _GUARDING:
+            whole = whole.replace(
+                _EXCEPTION_STATE, _EXCEPTION_STATE + _PLAIN_HOLDER, 1
+            )
+        whole += _emit_release(whole, classes)
     # A call made through a variable, here rather than while each body was
     # rewritten: the variable's type is a typedef that instantiating a
     # template writes, and when the body of `__sift_by` was rewritten the
@@ -35801,10 +36049,18 @@ def _file_scope_objects(
         if _depth_at(text, match.start()) != 0 or match.group(4) is not None:
             continue
         arguments = (match.group(3) or match.group(5) or "").strip()
-        if match.group(3) is not None and _looks_like_parameters(arguments, classes):
+        if match.group(3) is not None and (
+            not arguments or _looks_like_parameters(arguments, classes)
+        ):
             # `string shout(string s);` is a function this file declares, not
             # an object it builds. C++ has the same ambiguity and resolves it
-            # the same way: what can be read as a declaration is one.
+            # the same way: what can be read as a declaration is one. And
+            # `string third();` is never anything else - empty parentheses
+            # declare a function, which is why an object built with no
+            # arguments is written without them. Read as an object, a
+            # function declared ahead of `main` and defined after it - or in
+            # another file - was handed to a constructor at the top of
+            # `main`.
             continue
         if match.group(1) in classes:
             found[match.group(2)] = (match.group(1), arguments)
@@ -45165,6 +45421,12 @@ def _answer_position_macros(text: str, path: Path) -> str:
     return "".join(out)
 
 
+#: The sources of this build whose text was respelled before it was read,
+#: by `translate_unity`: a file's own `static` names that another file's
+#: would have met.
+_RESPELLED_SOURCES: "dict[Path, str]" = {}
+
+
 def inline_local_includes(
     path: Path,
     include_dirs: "tuple[str, ...]" = (),
@@ -45199,7 +45461,10 @@ def inline_local_includes(
     seen.add(settled)
     # Read the way clang reads it before anything here reads it at all: a
     # raw string is one literal, and prose inside an `#if 0` is not code.
-    text = _cook_source(path.read_text(encoding="utf-8", errors="replace"))
+    text = _cook_source(
+        _RESPELLED_SOURCES.get(path)
+        or path.read_text(encoding="utf-8", errors="replace")
+    )
     # What no build compiles is not part of this file, and that has to be
     # settled before the includes are read rather than after. An `#include`
     # inside an `#if 0` was pasted anyway - and, being the first mention of
@@ -45520,6 +45785,21 @@ def translate_unity(
 
     seen: set[Path] = set()
     shared: set[str] = set()
+    # Each file's `static` names are its own, and joined they would meet:
+    # the private ones that would are respelled first, in the text of the
+    # sources themselves and not of the headers they share.
+    _RESPELLED_SOURCES.clear()
+    if len(sources) > 1:
+        from .c_statics import statics_kept_apart
+
+        read = [
+            path.read_text(encoding="utf-8", errors="replace")
+            if path.is_file() else ""
+            for path in sources
+        ]
+        for path, before, after in zip(sources, read, statics_kept_apart(read)):
+            if after != before:
+                _RESPELLED_SOURCES[path] = after
     _SUPPLIED_BY_A_BRANCH.clear()
     _READ_BY_A_BRANCH.clear()
     _DEFINED_BY_A_BRANCH.clear()

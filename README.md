@@ -457,8 +457,9 @@ Python program):
 1. **Every `.c` beside the one holding `main` is joined into one translation
    unit.** py2bin has no linker, so a project of several files is compiled as
    one, and a diagnostic still names the file and line it was written on.
-   The cost is that two files may not each define a `static helper` of the
-   same name: joined, they collide, and the compiler says so.
+   Two files may each keep a `static helper` to themselves, as they may
+   when compiled apart: where a `static` name of one file meets a file-scope
+   name of another, the private one is given a spelling of its own first.
 2. **`c_preprocessor`** resolves `#include`, expands macros and takes `#if`
    branches for the target being built - `_WIN32`, `__APPLE__`, `__aarch64__`
    and the rest are set for the *target*, not for the machine doing the
@@ -548,7 +549,8 @@ the browser that opens it is what reads it.
 What py2bin does do is make sure they are *there*:
 
 - **Named**: `--include web` carries a file or a whole directory.
-- **Found by reading**: `build.py` and `py2bin make` read where the program
+- **Found by reading**: `build.py`, `py2bin make` and `py2bin compile-capi
+  --find-assets` read where the program
   says its files are - `webview.create_window("App", "ui/index.html")`,
   `Path(__file__).parent / "pages" / "index.html"`, a constant built from
   either - and carry that. There is no list of folder names it has to be
@@ -612,6 +614,7 @@ What each part does:
 | `--crash-log` | write `<name>-crash.txt` beside the app if it dies, so a failure on someone else's Mac leaves evidence |
 | `--dmg` | also write a compressed `.dmg` beside the `.app` - see below |
 | `--include PATH` | carry a file or directory beside the program - web assets, templates, anything it opens rather than imports |
+| `--find-assets` | read the program for the files and directories it opens and carry each, as `--include` would; nothing is run |
 | `--onefile` | fold the bundle into its own executable, so the `.app` holds one real file |
 
 `--exclude` is for what the walk cannot work out. Pillow is the case that
@@ -2967,6 +2970,102 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - what is left of an exception, and what C99 braces say
+
+The list of known gaps had one line that mattered more than the
+rest: *a thrown object's destructor never runs.* Following that
+one turned up three more that were wrong without saying so, two in C++ and
+one in C. This is all of them, and three limits that are not limits now.
+
+**Wrong, silently, and now right.**
+
+- **The exception object was never destroyed.** `throw Err(1);` copies the
+  object to the heap, and nothing ever took it apart: its destructor's
+  output was missing and its storage was never handed back. A handler holds
+  what it was entered with now, in an object of its own, and that object's
+  end is the exception's - reached however the handler is left: off its
+  end, by `return`, `break` or `continue`, or by a *different* exception. A
+  rethrow keeps it. This is the same machinery that ends any local, which
+  is why every way out is covered and none was written by hand.
+- **`throw;` after a `try` inside the handler rethrew the wrong thing.** A
+  handler that catches something else on the way - `catch (int n) { try {
+  risky(); } catch (double) {} throw; }` - left the inner exception's type
+  in flight, and the outer handler was chosen by it. A bare `throw;` puts
+  back what its own handler holds.
+- **`cout << "at " << v.at(9)` threw with nothing printed**, and a call
+  that prints ran before the text written to its left. A call that can
+  throw is lifted to a statement of its own, ahead of the statement it was
+  in - which, in a chain of `<<`, is ahead of everything C++17 says is
+  evaluated first. The chain is cut in front of each such operand, so what
+  is lifted is lifted over text that has already been written.
+- **`int get(int i) const { return v.at(i); }` died where `at` threw.**
+  `return f(x);` is left alone when the exception is leaving the function
+  anyway - but `at` answers a reference, the function a value, and the
+  value was read through a reference to nothing before any caller could
+  look. That shape is tested before the read now.
+- **In C, `struct s x = {1, 5, 17, 9};` with two bitfields in the middle
+  stored 0 and 9 in them and nothing in the last member.** Bitfields that
+  share a storage unit are written by one store; the second was then
+  visited again, took the *next* member's value and wrote the unit over.
+  And where the braces stopped partway through a unit, the zero-fill for
+  the rest began at the unit and took the written half with it. An
+  automatic struct's bitfields may also be given values that are not
+  constants, which was refused.
+
+**Refused, and now built.**
+
+- **`std::string third();` ahead of `main`.** Empty parentheses at file
+  scope declare a function - that is why an object built with no arguments
+  is written without them - and this was read as an object and handed to a
+  constructor at the top of `main`. A function answering an object,
+  declared first and defined after `main` or in another file, did not
+  build.
+- **Designated initializers.** `{ .y = 2, .x = 1 }`, `{ [BLUE] = "blue" }`,
+  `.at[1].y = 9`, a union's `{ .d = 1.5 }`, an array sized by its largest
+  index, a value following a designator, and all of them nested. C99 added
+  them and C written since uses them for every table of names and every
+  options struct; py2bin's C stopped at the `.`. A list that uses them is
+  rewritten once as the list without them, in declaration order with zeros
+  where nothing was named, so nothing below the rewrite knows.
+- **An `operator<<` of the program's own whose body can throw** - one that
+  prints an object through a checked accessor. It was refused with C that
+  was not C (`return &(*(public: ostream *)0);`, an access label read as
+  part of the return type), and with that fixed it ran on after the
+  exception into a stream that was not there. Each insertion is a statement
+  with a test after it where the file has such an operator.
+
+**Three limits that went.**
+
+- **Two files may each have a `static helper`**, in C and in C++. py2bin
+  has no linker and joins a project's files into one translation unit,
+  where two private functions of one name were one name defined twice - in
+  C++ refused with "C++ would not accept that either", which it would.
+  Where a `static` name of one file meets a file-scope name of another, the
+  private one is respelled in its own file before the files are joined -
+  every use of it, and not a member of the same name or a name after `::`,
+  which belong to something a header may have given to both.
+- **`compile-capi --find-assets`** reads the program for the files it
+  opens - a page handed to a window, a path built from `__file__` - and
+  carries each as `--include` would. `py2bin make` already did; a build
+  typed out by hand had to name them.
+- **The diagram at the top** shows the three routes it left out: `py2bin
+  compile`, a shared library named with `--library`, and `py2bin cc`
+  stopping at the executable.
+
+**What is still so.** The Python and the C of one application are two
+executables in one bundle, not one image. A system header is never read.
+`sys._getframe(0)` inside a compiled function is its module's frame. A
+name two C++ files each put in an unnamed namespace still meets - only
+`static` is respelled. An operator other than `<<`, a call and a subscript whose body can throw is
+still not followed. None of this round's Windows or Linux binaries has
+been run on the machine it is for.
+
+2576 tests; 972 programs against clang++ on the host, and 5 more with no
+reference to compare; 13 multi-file projects; 6402 builds across the seven
+targets, none failing. The Windows and Linux binaries were built and not
+run. SidecarBridge builds to `main.exe` as before (68 `__stdcall`), its
+generated C differing only in the numbering of three temporaries.
 
 ### 0.9.13 - what a call is handed
 

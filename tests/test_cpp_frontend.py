@@ -3713,8 +3713,13 @@ class ThrownTemporaries(unittest.TestCase):
             "(out_of_range *)__py2bin_in_flight);",
             out,
         )
-        # A copy is an object of its own, and is destroyed on the way out.
-        self.assertIn("out_of_range__dtor(&e); return 1;", out)
+        # A copy is an object of its own, and is destroyed on the way out -
+        # and after it, what was thrown, which the handler held until now.
+        self.assertIn(
+            "out_of_range__dtor(&e); __py2bin_caught__dtor(&__py2bin_held); "
+            "return 1;",
+            out,
+        )
 
 
 class StatementOrder(unittest.TestCase):
@@ -9396,4 +9401,310 @@ class WhatACallIsHandedWhenRun(unittest.TestCase):
         )
         if printed is not None:
             self.assertEqual(printed, '7 ~A7 7 ~A7 7 ~A7 7 ~A7 7 ~A7 | ~B ~A7 ')
+
+
+
+
+class WhatIsLeftOfAnException(unittest.TestCase):
+    """The readers and writers on their own: each answers from the text."""
+
+    def test_a_chain_is_cut_ahead_of_an_operand_that_throws(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        made = F._in_the_order_written(
+            [' cout << "a " << f(1) << " b " << g(2) << "\\n";'], {"f"}
+        )
+        self.assertEqual(
+            [text.strip() for text, _checked in made],
+            ['cout << "a ";', 'cout << f(1) << " b " << g(2) << "\\n";'],
+        )
+        self.assertEqual([checked for _text, checked in made], [False, False])
+
+    def test_a_chain_with_nothing_ahead_of_the_call_is_left(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        statement = ' cout << f(1) << " b\\n";'
+        self.assertEqual(
+            F._in_the_order_written([statement], {"f"}), [(statement, False)]
+        )
+
+    def test_a_shift_that_is_not_a_chain_is_left(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        for statement in (
+            " int r = bits << f(2) << 1;",
+            " x = a << f(1), b << f(2);",
+            " Log() << a << f(1);",
+            " if (a < b) cout << a << f(1);",
+        ):
+            self.assertEqual(
+                F._in_the_order_written([statement], {"f"}), [(statement, False)]
+            )
+
+    def test_a_returned_chain_keeps_its_return_on_the_last_piece(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        made = F._in_the_order_written(
+            [' return os << "[" << b.get(0) << "]";'], {"get"}
+        )
+        self.assertEqual(
+            [text.strip() for text, _checked in made],
+            ['os << "[";', 'return os << b.get(0) << "]";'],
+        )
+
+    def test_every_insertion_is_tested_where_an_inserter_can_throw(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        made = F._in_the_order_written(
+            [' cout << "a" << b << "c";'], {"operator<<"}
+        )
+        self.assertEqual(
+            [(text.strip(), checked) for text, checked in made],
+            [('cout << "a";', True), ("cout << b;", True), ('cout << "c";', True)],
+        )
+
+    def test_an_access_label_is_not_part_of_a_return_type(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        self.assertEqual(F._result_spelling("public: ostream &"), "ostream &")
+        self.assertEqual(F._result_spelling("static inline int"), "int")
+        self.assertEqual(F._result_spelling("std::string"), "std::string")
+
+    def test_empty_parentheses_at_file_scope_declare_a_function(self) -> None:
+        from py2bin import cpp_frontend as F
+
+        text = "string third();\nstring name;\nstring built(3, 'x');\n"
+        found = F._file_scope_objects(text, {"string": None})
+        self.assertEqual(sorted(found), ["built", "name"])
+
+    def test_the_holder_is_declared_ahead_of_what_is_caught(self) -> None:
+        out = translate(
+            "struct Err { int code; Err(int c) : code(c) {} ~Err() {} };\n"
+            "void f() { throw Err(1); }\n"
+            "int main() { try { f(); } catch (const Err &e) { return e.code; } return 0; }\n",
+            "t.cpp",
+        )
+        self.assertIn("__py2bin_caught__ctor(&__py2bin_held, __py2bin_in_flight", out)
+        self.assertIn("static void __py2bin_release(int __kind, long long __at) {", out)
+        self.assertIn("Err__delete((struct Err *)__at)", out)
+        # On the way out by `return`, as on every other.
+        self.assertRegex(out, r"__py2bin_caught__dtor\(&__py2bin_held\);\s*return")
+
+    def test_a_bare_throw_puts_the_handlers_own_back_in_flight(self) -> None:
+        out = translate(
+            "int risky(int k) { if (k > 2) throw (int)k; return k; }\n"
+            "int main() { try { try { risky(3); } catch (int n) { throw; } } catch (int n) { return n; } return 0; }\n",
+            "t.cpp",
+        )
+        self.assertIn("__py2bin_in_flight = __py2bin_held.__at;", out)
+        self.assertIn("__py2bin_kind = __py2bin_held.__kind;", out)
+        # No classes in this file: the holder is three values and no more.
+        self.assertIn("struct __py2bin_caught { long long __at; double __real; int __kind; };", out)
+
+
+class WhatIsLeftOfAnExceptionWhenRun(unittest.TestCase):
+    """What is left of an exception: the object's end, a rethrow's own exception, text ahead of a call that throws, an inserter that throws. Each program's output is clang++'s."""
+
+    def test_thrown_objects_end_with_their_handler(self) -> None:
+        'The exception object is destroyed when the handler that caught it is left - by its end, a return, a break, another exception - and kept by a rethrow.'
+        printed = _built_and_run(
+            '// The exception object is destroyed when the handler that caught it is left - by its end, a return, a break, another exception - and kept by a rethrow.\n'
+            '#include <iostream>\n'
+            '#include <string>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'struct Err {\n'
+            '    int code;\n'
+            '    Err(int c) : code(c) { cout << "ctor " << code << "\\n"; }\n'
+            '    Err(const Err &o) : code(o.code + 100) { cout << "copy " << code << "\\n"; }\n'
+            '    virtual ~Err() { cout << "dtor " << code << "\\n"; }\n'
+            '};\n'
+            'struct Deep : Err {\n'
+            '    string why;\n'
+            '    Deep(int c, string w) : Err(c), why(w) {}\n'
+            '    ~Deep() { cout << "deep gone " << why << "\\n"; }\n'
+            '};\n'
+            'void f(int k) {\n'
+            '    if (k == 1) throw Err(1);\n'
+            '    if (k == 2) throw Deep(2, "two");\n'
+            '    if (k == 3) throw 42;\n'
+            '    if (k == 4) throw runtime_error("four");\n'
+            '}\n'
+            'int by_return(int k) {\n'
+            '    try { f(k); }\n'
+            '    catch (const Err &e) { cout << "ret " << e.code << "\\n"; return e.code * 10; }\n'
+            '    catch (...) { cout << "other\\n"; return -1; }\n'
+            '    return 0;\n'
+            '}\n'
+            'void rethrower(int k) {\n'
+            '    try { f(k); }\n'
+            '    catch (Err &e) {\n'
+            '        try { f(3); } catch (int n) { cout << "inner " << n << "\\n"; }\n'
+            '        cout << "rethrow " << e.code << "\\n";\n'
+            '        throw;\n'
+            '    }\n'
+            '}\n'
+            'void changer(int k) {\n'
+            '    try { f(k); }\n'
+            '    catch (const Err &e) { cout << "change " << e.code << "\\n"; throw runtime_error("changed"); }\n'
+            '}\n'
+            'int main() {\n'
+            '    for (int k = 1; k <= 4; ++k) { int r = by_return(k); cout << "by_return " << r << "\\n"; }\n'
+            '    for (int k = 1; k <= 2; ++k) {\n'
+            '        try { rethrower(k); }\n'
+            '        catch (const Deep &d) { cout << "deep " << d.why << "\\n"; }\n'
+            '        catch (const Err &e) { cout << "err " << e.code << "\\n"; }\n'
+            '        cout << "--\\n";\n'
+            '    }\n'
+            '    try { changer(2); } catch (const exception &e) { cout << "got " << e.what() << "\\n"; }\n'
+            '    for (int i = 0; i < 3; ++i) {\n'
+            '        try { f(1); }\n'
+            '        catch (Err e) { if (i == 1) { cout << "brk\\n"; break; } cout << "cont\\n"; continue; }\n'
+            '    }\n'
+            '    try { f(2); } catch (...) { cout << "any\\n"; }\n'
+            '    try { try { f(1); } catch (...) { cout << "pass\\n"; throw; } }\n'
+            '    catch (Err &e) { e.code = 7; cout << "outer " << e.code << "\\n"; }\n'
+            '    cout << "end\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'ctor 1\nret 1\ndtor 1\nby_return 10\nctor 2\nret 2\ndeep gone two\ndtor 2\nby_return 20\nother\nby_return -1\nother\nby_return -1\nctor 1\ninner 42\nrethrow 1\nerr 1\ndtor 1\n--\nctor 2\ninner 42\nrethrow 2\ndeep two\ndeep gone two\ndtor 2\n--\nctor 2\nchange 2\ndeep gone two\ndtor 2\ngot changed\nctor 1\ncopy 101\ncont\ndtor 101\ndtor 1\nctor 1\ncopy 101\nbrk\ndtor 101\ndtor 1\nctor 2\nany\ndeep gone two\ndtor 2\nctor 1\npass\nouter 7\ndtor 7\nend\n')
+
+    def test_an_exception_releases_what_it_holds(self) -> None:
+        "A thrown object holding a counted member: every one thrown in a loop is taken apart, and the library's own are too."
+        printed = _built_and_run(
+            "// A thrown object holding a counted member: every one thrown in a loop is taken apart, and the library's own are too.\n"
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            '#include <string>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'struct Tracker {\n'
+            '    static int live;\n'
+            '    string tag;\n'
+            '    Tracker(const string &t) : tag(t) { ++live; }\n'
+            '    Tracker(const Tracker &o) : tag(o.tag) { ++live; }\n'
+            '    ~Tracker() { --live; }\n'
+            '};\n'
+            'int Tracker::live = 0;\n'
+            'struct Problem {\n'
+            '    Tracker t; int n;\n'
+            '    Problem(int k) : t("p"), n(k) {}\n'
+            '};\n'
+            'int work(int k) {\n'
+            '    Tracker local("w");\n'
+            '    if (k % 3 == 0) throw Problem(k);\n'
+            '    if (k % 3 == 1) throw out_of_range("r");\n'
+            '    return k;\n'
+            '}\n'
+            'int main() {\n'
+            '    int sum = 0;\n'
+            '    for (int k = 0; k < 9; ++k) {\n'
+            '        try { sum += work(k); }\n'
+            '        catch (const Problem &p) { sum += p.n * 100; }\n'
+            '        catch (const out_of_range &e) { sum += 1000; }\n'
+            '    }\n'
+            '    vector<int> v(3);\n'
+            '    try { v.at(9) = 1; } catch (const out_of_range &) { cout << "at\\n"; }\n'
+            '    try { string s = "abc"; cout << s.substr(10) << "\\n"; } catch (const exception &e) { cout << "substr\\n"; }\n'
+            '    try { cout << stoi("zz") << "\\n"; } catch (const invalid_argument &) { cout << "stoi\\n"; }\n'
+            '    cout << sum << " live " << Tracker::live << "\\n";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'at\nsubstr\nstoi\n3915 live 0\n')
+
+    def test_a_rethrow_after_a_catch_inside_the_handler(self) -> None:
+        "`throw;` after a try inside the handler caught something else puts the handler's own exception back in flight."
+        printed = _built_and_run(
+            "// `throw;` after a try inside the handler caught something else puts the handler's own exception back in flight.\n"
+            '#include <stdio.h>\n'
+            'int risky(int k) { if (k > 2) throw (int)k; if (k == 2) throw 2.5; return k; }\n'
+            'int main() {\n'
+            '    for (int k = 0; k < 5; ++k) {\n'
+            '        try {\n'
+            '            try { printf("%d\\n", risky(k)); }\n'
+            '            catch (int n) { try { risky(2); } catch (double d) { printf("d %.1f\\n", d); } printf("again %d\\n", n); throw; }\n'
+            '        }\n'
+            '        catch (int n) { printf("int %d\\n", n); }\n'
+            '        catch (double d) { printf("double %.1f\\n", d); }\n'
+            '    }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '0\n1\ndouble 2.5\nd 2.5\nagain 3\nint 3\nd 2.5\nagain 4\nint 4\n')
+
+    def test_text_ahead_of_a_call_that_throws(self) -> None:
+        '`cout << "c " << f()` writes `c ` before f runs, and before f throws.'
+        printed = _built_and_run(
+            '// `cout << "c " << f()` writes `c ` before f runs, and before f throws.\n'
+            '#include <iostream>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'int noisy(int k) { cout << "[call " << k << "]"; if (k > 5) throw runtime_error("big"); return k * 2; }\n'
+            'int main() {\n'
+            '    cout << "a " << noisy(1) << " b " << noisy(2) << "\\n";\n'
+            '    try { cout << "c " << noisy(9) << "\\n"; } catch (const exception &e) { cout << "caught " << e.what() << "\\n"; }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'a [call 1]2 b [call 2]4\nc [call 9]caught big\n')
+
+    def test_an_inserter_that_throws(self) -> None:
+        "An `operator<<` of the program's own that leaves with an exception: the chain stops there and the handler runs."
+        printed = _built_and_run(
+            "// An `operator<<` of the program's own that leaves with an exception: the chain stops there and the handler runs.\n"
+            '#include <iostream>\n'
+            '#include <sstream>\n'
+            '#include <vector>\n'
+            '#include <string>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'struct Box { vector<int> v; int get(int i) const { return v.at(i); } };\n'
+            'ostream &operator<<(ostream &os, const Box &b) {\n'
+            '    return os << "[" << b.get(0) << "," << b.get(1) << "]";\n'
+            '}\n'
+            'int loud(int k) { cout << "<" << k << ">"; if (k < 0) throw invalid_argument("neg"); return k; }\n'
+            'int main() {\n'
+            '    Box b; b.v.push_back(4); b.v.push_back(5);\n'
+            '    cout << "box " << b << " end\\n";\n'
+            '    Box c; c.v.push_back(1);\n'
+            '    try { cout << "short " << c << "\\n"; } catch (const out_of_range &) { cout << "|range\\n"; }\n'
+            '    ostringstream os;\n'
+            '    try { os << "x=" << loud(3) << " y=" << loud(-1) << " z"; } catch (const invalid_argument &e) { cout << "\\n" << e.what() << " " << os.str() << "\\n"; }\n'
+            '    int bits = 1;\n'
+            '    int r = bits << loud(2) << 1;\n'
+            '    cout << "\\n" << r << " " << (1 << 3) << " " << loud(1) + loud(2) << "\\n";\n'
+            '    cerr << "";\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, 'box [4,5] end\nshort [1,|range\n<3><-1>\nneg x=3 y=\n<2>\n8 8 <1><2>3\n')
+
+    def test_a_value_returned_through_a_reference_that_threw(self) -> None:
+        '`int get(int i) const { return v.at(i); }` when `at` throws: nothing is read through what it handed back.'
+        printed = _built_and_run(
+            '// `int get(int i) const { return v.at(i); }` when `at` throws: nothing is read through what it handed back.\n'
+            '#include <iostream>\n'
+            '#include <vector>\n'
+            '#include <stdexcept>\n'
+            'using namespace std;\n'
+            'struct Box { vector<int> v; int get(int i) const { return v.at(i); } };\n'
+            'int first(const vector<int> &v) { return v.at(0); }\n'
+            'int main() {\n'
+            '    Box b; b.v.push_back(4);\n'
+            '    cout << b.get(0) << "\\n";\n'
+            '    try { int x = b.get(3); cout << x << "\\n"; } catch (const out_of_range &) { cout << "range\\n"; }\n'
+            '    vector<int> e;\n'
+            '    try { int y = first(e); cout << y << "\\n"; } catch (const out_of_range &) { cout << "empty\\n"; }\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        if printed is not None:
+            self.assertEqual(printed, '4\nrange\nempty\n')
 

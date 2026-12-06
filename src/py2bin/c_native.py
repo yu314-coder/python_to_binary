@@ -35,6 +35,7 @@ def _read_source(path):
 
 
 from .c_frontend import CCompileError, compile_c_to_ir
+from .c_statics import statics_kept_apart as _statics_kept_apart
 from .cpp_frontend import CppTranslationError, is_cpp, translate_unity
 from .csource import compile_to_c
 from .native import NativeResult, compile_native_source
@@ -1292,16 +1293,19 @@ def unity_source(
     the mechanism that makes including one twice harmless, and every `.c` here
     is free to include the same ones.
 
-    What this cannot fix is two files that each define the same name. Separate
-    translation units may each have their own `static helper`; joined, they
-    collide, and the compiler says so against the real file and line.
+    Two files that each keep a `static helper` to themselves are the one
+    thing joining would break: separate translation units may each have their
+    own, and joined they are one name defined twice. `_statics_kept_apart`
+    gives each file's its own spelling first. Two files that each define the
+    same name *without* `static` collide in C as well, and still do here,
+    against the real file and line.
     """
 
     parts: list[str] = []
     spans: list[tuple[int, Path]] = []
     at = 1
-    for source in sources:
-        text = _read_source(source)
+    texts = _statics_kept_apart([_read_source(source) for source in sources])
+    for source, text in zip(sources, texts):
         spans.append((at, source))
         # A trailing newline so a file that does not end in one cannot glue its
         # last token to the next file's first.

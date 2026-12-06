@@ -215,6 +215,14 @@ def _parser() -> argparse.ArgumentParser:
         "web assets, anything it opens rather than imports; repeatable",
     )
     capi_parser.add_argument(
+        "--find-assets",
+        action="store_true",
+        help="read the program for the files and directories it opens - a "
+        "page handed to a window, a path built from __file__ - and carry "
+        "each as --include would. Nothing is run, and nothing is guessed "
+        "from a folder's name",
+    )
+    capi_parser.add_argument(
         "--native",
         metavar="PATH",
         action="append",
@@ -1315,6 +1323,51 @@ def _main(argv: list[str] | None = None) -> int:
             from .capi_emit import python_program_to_capi_c
 
             target = _target_from_args(args)
+            if args.find_assets:
+                # What `py2bin make` does without being asked, for a build
+                # that is typed out: the same reading, added to whatever
+                # `--include` named and never instead of it.
+                from .interactive import _carry_units, _paths_the_code_names
+
+                program = Path(entry).expanduser().resolve()
+                already = {
+                    Path(named).expanduser().resolve() for named in args.include
+                }
+                found = sorted(
+                    _carry_units(
+                        _paths_the_code_names(program, program.parent),
+                        program.parent,
+                    )
+                )
+                for path in found:
+                    if path in already or any(
+                        other in path.parents for other in already | set(found)
+                    ):
+                        # Named already, or inside something that is going:
+                        # a directory carries everything under it.
+                        continue
+                    if path == program or path in program.parents:
+                        # The folder the program is in, or one above it:
+                        # that is the project, not something it opens.
+                        continue
+                    args.include.append(str(path))
+                    print(
+                        f"py2bin: carrying {path}, which the program opens"
+                        + (
+                            ""
+                            if program.parent in path.parents
+                            else " - it sits outside the program's folder "
+                            "and arrives beside the program, so check the "
+                            "program still finds it there"
+                        ),
+                        file=sys.stderr,
+                    )
+                if not found:
+                    print(
+                        "py2bin: --find-assets read the program and found no "
+                        "file or directory it opens",
+                        file=sys.stderr,
+                    )
             sites_wanted = list(args.site)
             if (
                 not args.app
