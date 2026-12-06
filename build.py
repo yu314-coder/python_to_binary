@@ -113,6 +113,7 @@ _ANSWERS = {
     "libraries": (),
     "watch": True,
     "onefile": True,
+    "publisher": None,
 }
 
 #: The options that take a value, and which answer each fills in. Repeatable
@@ -126,6 +127,7 @@ _TAKES_A_VALUE = {
     "-D": ("defines", True),
     "--library": ("libraries", True),
     "-l": ("libraries", True),
+    "--publisher": ("publisher", False),
 }
 
 #: The options that are a yes or a no on their own.
@@ -147,6 +149,7 @@ _EXPLAINED = (
     ("--library NAME", "a DLL a called function lives in (repeatable)"),
     ("--no-watch", "do not run the program to see what it opens"),
     ("--no-onefile", "leave what is carried beside the program"),
+    ("--publisher NAME", "the company a Windows executable names itself from"),
 )
 
 

@@ -299,6 +299,7 @@ def main(
     libraries: "tuple[str, ...]" = (),
     watch: bool = True,
     onefile: bool = True,
+    publisher: str | None = None,
 ) -> int:
     """The three questions, with any of them answered in advance.
 
@@ -323,6 +324,10 @@ def main(
     finding that out on somebody else's machine is worse than the cost of a
     run here. Pass `watch=False` where running the program is not wanted -
     it may write, send, or want a password.
+
+    `publisher` is the company a Windows executable names in its version
+    resource. It is not asked: most programs have no answer, and the ones
+    that do know it before they start.
 
     `onefile` folds whatever is carried beside a compiled program into the
     program, so there is one thing to send. `onefile=False` leaves the
@@ -387,10 +392,18 @@ def main(
     else:
         say(f"\n  building for {target}")
 
+    if publisher and not target.startswith("windows-"):
+        # Said rather than dropped: a name somebody chose and cannot find in
+        # what was built looks like a fault in the build.
+        say(
+            f"  --publisher is the company a Windows executable names; "
+            f"{target} has nowhere to say it, so it is left out"
+        )
+
     if program.suffix in _SOURCE_SUFFIXES:
         return _build_c(
             program, target, include_dirs, auto_fetch, defines, libraries,
-            onefile,
+            onefile, publisher,
         )
 
     system = target.split("-")[0]
@@ -530,6 +543,8 @@ def main(
         ]
         if icon is not None:
             arguments += ["--icon", str(icon)]
+        if publisher and windows:
+            arguments += ["--publisher", publisher]
         arguments += ["-o", str(output)]
 
         say(f"\nFreezing {output.name} for {target}.")
@@ -590,6 +605,8 @@ def main(
         arguments.append("--onefile")
     if icon is not None:
         arguments += ["--icon", str(icon)]
+    if publisher and windows:
+        arguments += ["--publisher", publisher]
     for path in carried:
         arguments += ["--include", str(path)]
     for path in native:
@@ -623,6 +640,7 @@ def main(
             target=target,
             launcher=output,
             icon=icon,
+            publisher=publisher,
             windows_windowed=True,
         )
         say(f"  done: {single}")
@@ -1223,6 +1241,7 @@ def _build_c(
     defines: "tuple[str, ...]" = (),
     libraries: "tuple[str, ...]" = (),
     onefile: bool = True,
+    publisher: str | None = None,
 ) -> int:
     """Compile a C or C++ program, and everything beside it, into one binary.
 
@@ -1312,6 +1331,16 @@ def _build_c(
             "  standard headers; it has no system include path, and no C++."
         )
         return 1
+    if publisher and target.startswith("windows-"):
+        # Before anything is folded in: the resources go in a section of
+        # their own at the end of the image, and what is folded in is found
+        # from the end of the file.
+        from .windows_icon import install_windows_identity
+
+        install_windows_identity(
+            result.artifact, program.stem, version="1.0.0.0", publisher=publisher
+        )
+        say(f"  {result.artifact.name} names {publisher} as its publisher")
     beside = _carry_libraries(
         program, result.artifact, target, libraries, auto_fetch
     )
@@ -1339,7 +1368,10 @@ def _build_c(
         from .onefile import pack_beside_executable
 
         held, total = pack_beside_executable(
-            result.artifact, target, [path.name for path in beside]
+            result.artifact,
+            target,
+            [path.name for path in beside],
+            publisher if target.startswith("windows-") else None,
         )
         for path in beside:
             # A directory as readily as a file: what is carried is whatever

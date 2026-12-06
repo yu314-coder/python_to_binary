@@ -1892,6 +1892,7 @@ def freeze(
     app: bool = False,
     name: str | None = None,
     icon: Path | None = None,
+    publisher: str | None = None,
     compact: bool = False,
     runtime_pack: Path | None = None,
     target: str | None = None,
@@ -1962,6 +1963,13 @@ def freeze(
         app or bundle_target.startswith("windows-")
     ):
         raise ValueError("--icon requires a macOS app or Windows executable")
+    if publisher is not None and not bundle_target.startswith("windows-"):
+        # Said rather than dropped: a name somebody chose and then cannot
+        # find anywhere in what was built looks like a bug in the build.
+        raise ValueError(
+            "--publisher is the company a Windows executable names; "
+            f"{bundle_target} has nowhere to say it"
+        )
     if icon is not None:
         icon = icon.expanduser().resolve()
         if not icon.is_file():
@@ -2222,12 +2230,13 @@ def freeze(
                 encoding="utf-8",
                 newline="\n",
             )
-            if windows_app:
+            if windows_app or publisher is not None:
                 install_windows_identity(
                     launcher,
                     name,
                     version="1.0.0.0",
                     icon=icon,
+                    publisher=publisher,
                 )
             elif icon is not None:
                 install_windows_icon(launcher, icon)
@@ -2265,6 +2274,7 @@ def freeze(
                 target=bundle_target,
                 launcher=launcher,
                 icon=icon,
+                publisher=publisher,
                 windows_windowed=windows_app,
             )
             launcher = file_stage

@@ -185,9 +185,14 @@ def _version_string(key: str, value: str) -> bytes:
     )
 
 
+#: What an executable says of who made it when nobody said.
+DEFAULT_PUBLISHER = "python-to-binary"
+
+
 def _version_resources(
     name: str,
     version: str,
+    publisher: str | None = None,
 ) -> dict[tuple[int, int, int], ResourceBlob]:
     parts = []
     for value in version.split(".")[:4]:
@@ -217,7 +222,7 @@ def _version_resources(
         0,
     )
     strings = (
-        _version_string("CompanyName", "python-to-binary"),
+        _version_string("CompanyName", publisher or DEFAULT_PUBLISHER),
         _version_string("FileDescription", name),
         _version_string("FileVersion", version),
         _version_string("InternalName", name),
@@ -387,10 +392,25 @@ def install_windows_identity(
     *,
     version: str,
     icon: Path | None = None,
+    publisher: str | None = None,
 ) -> None:
-    """Give an app-host PE its own icon and version-resource identity."""
+    """Give a PE its own icon and version-resource identity.
 
-    replacements = _version_resources(name, version)
+    `publisher` is the version resource's `CompanyName`: what Explorer's
+    tooltip calls Company and Task Manager's start-up list calls Publisher.
+    It is a statement the file makes about itself. The publisher Windows
+    names when it asks whether to run a downloaded program comes from a
+    signature, which this is not - an unsigned executable is from an
+    "Unknown publisher" there whatever it says here.
+    """
+
+    if publisher is not None:
+        publisher = publisher.strip()
+        if not publisher:
+            raise ValueError("--publisher needs a name")
+        if any(ord(character) < 32 for character in publisher):
+            raise ValueError("--publisher is one line of text")
+    replacements = _version_resources(name, version, publisher)
     if icon is not None:
         icon = icon.expanduser().resolve()
         if icon.suffix.lower() != ".ico":

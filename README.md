@@ -648,6 +648,8 @@ py2bin compile-capi app.py --target windows-x86_64 --crash-log \
 | `--bundle-site DIR` | copy packages into `Lib\site-packages` **and name it on the interpreter's path** |
 | `--crash-log` | write `crash.txt` beside the program if it dies |
 | `--auto-fetch` | download the interpreter instead of being told where one is |
+| `--icon FILE.ico` | the icon the executable carries |
+| `--publisher NAME` | the company the executable names in its version resource - see below |
 | `--fetch-package NAME` | download that project's wheel for the target and unpack it in; repeatable |
 
 ### C, and a project of several files
@@ -2970,6 +2972,39 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - who an executable says it is from
+
+Every Windows executable py2bin wrote named `python-to-binary` as its
+company, and there was no way to say otherwise. `--publisher NAME` says
+it:
+
+    py2bin freeze app.py --target windows-x86_64 --onefile --publisher "Example Studio" -o dist/app.exe
+    py2bin compile-capi app.py --target windows-x86_64 --publisher "Example Studio" -o dist/app.exe
+    python3 build.py app.py --target windows-x86_64 --publisher "Example Studio"
+    python3 build.py app.cpp --target windows-x86_64 --publisher "Example Studio"
+
+and `py2bin make` takes it too. It is the `CompanyName` of the version
+resource, which is what Explorer shows as Company and Task Manager's
+start-up list as Publisher. A C or C++ program built through `build.py`
+had no version resource at all and is given one when a publisher is
+named. Where what the program carries is folded into one file, that file
+is a new executable around the program, so it is said there as well -
+otherwise the program inside would name its publisher and the file
+somebody is handed would not. An interpreter carried beside the program
+keeps saying Python Software Foundation, which is true of it.
+
+Two things it is not. It is not a signature: the publisher Windows names
+when it asks whether to run a downloaded program is read from an
+Authenticode certificate, and an unsigned executable is from an "Unknown
+publisher" there whatever its version resource says. And it is Windows
+only - a target with nowhere to say it is told so rather than passed
+over. `py2bin cc` does not take it yet.
+
+Seven new tests. Each route was built for windows-x86_64 and the name
+read back out of the file by walking its resource directory - an ASCII
+name and one with CJK characters. None of these executables was run or
+looked at on Windows.
 
 ### 0.9.13 - what is left of an exception, and what C99 braces say
 

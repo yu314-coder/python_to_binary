@@ -242,6 +242,7 @@ def _windows_stub(
     icon: Path | None,
     temporary_root: Path,
     windowed: bool,
+    publisher: str | None = None,
 ) -> bytes:
     image = write_pe_shell_launcher(
         command_prefix,
@@ -258,6 +259,7 @@ def _windows_stub(
             name,
             version="1.0.0.0",
             icon=icon,
+            publisher=publisher,
         )
         return executable.read_bytes()
 
@@ -292,6 +294,7 @@ def create_onefile(
     target: str,
     launcher: Path,
     icon: Path | None = None,
+    publisher: str | None = None,
     info_plist: bytes | None = None,
     code_resources: bytes | None = None,
     windows_windowed: bool = False,
@@ -347,6 +350,7 @@ def create_onefile(
                 icon=icon,
                 temporary_root=output.parent,
                 windowed=windows_windowed,
+                publisher=publisher,
             )
             offset = len(stub) + len(marker)
             command = _powershell_prefix(
@@ -364,6 +368,7 @@ def create_onefile(
                 icon=icon,
                 temporary_root=output.parent,
                 windowed=windows_windowed,
+                publisher=publisher,
             )
             if len(final_stub) != len(stub):
                 raise AssertionError(
@@ -626,7 +631,10 @@ def _is_windowed(program: Path) -> bool:
 
 
 def pack_beside_executable(
-    program: Path, target: str, carried: list[str]
+    program: Path,
+    target: str,
+    carried: list[str],
+    publisher: str | None = None,
 ) -> tuple[int, int]:
     """Fold a program and what it carries into one self-extracting file.
 
@@ -640,6 +648,10 @@ def pack_beside_executable(
     Only what the program was given is packed. The generated C and the
     fetch scratch are build leavings, and a payload that carried them would
     unpack a copy of the compiler's workings next to the application.
+
+    `publisher` is said again here, because the file that results is a new
+    executable around the program: what the program names inside it is not
+    what somebody looking at the one file is shown.
 
     Answers how many files were folded in, and the size of the file that
     results.
@@ -679,6 +691,7 @@ def pack_beside_executable(
             output=single,
             target=target,
             launcher=staged / program.name,
+            publisher=publisher,
             windows_windowed=_is_windowed(program),
         )
         # Only the program is replaced. What sat beside it is left exactly
