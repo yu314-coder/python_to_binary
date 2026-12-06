@@ -376,6 +376,248 @@ So `compile-capi` on a program is five stages, all of them here:
 `capi_emit` → `c_preprocessor` → `c_frontend` → `native.x86_64`/`native.arm64`
 → `native.formats.macho`/`pe`.
 
+## What happens to each kind of file
+
+A project is rarely one language. This is what py2bin does with each kind of
+file it is handed, and where each one ends up. The short version: **source is
+compiled, headers are read, and everything else is carried.**
+
+```mermaid
+flowchart TD
+    PY["<b>.py</b><br/>your program and the<br/>modules it imports"]
+    CPP["<b>.cpp .cc .cxx</b><br/>C++ source"]
+    C["<b>.c</b><br/>C source"]
+    H["<b>.h .hpp</b><br/>headers, yours and the shipped ones"]
+    WEB["<b>.html .css .js .wasm</b><br/>images, fonts, templates, data"]
+    PKG["third-party packages<br/>NumPy, Pillow, pywebview"]
+
+    subgraph FRONT["Front ends - each one ends in C"]
+        CAPI["capi_emit<br/>Python AST to C that calls<br/>the CPython C API"]
+        CXX["cpp_frontend<br/>C++ to C: classes, templates,<br/>exceptions written out"]
+        UNITY["unity_source<br/>every .c joined into<br/>one translation unit"]
+    end
+
+    subgraph CC["py2bin's own C compiler"]
+        PRE["c_preprocessor<br/>include, macros, conditionals"]
+        CFE["c_frontend<br/>C to py2bin IR"]
+        OPT["native.optimizer<br/>folding, dead code"]
+        GEN["native.arm64 or native.x86_64<br/>IR to instructions"]
+        FMT["native.formats<br/>Mach-O, PE, ELF"]
+    end
+
+    EXE(["executable<br/>machine code"])
+
+    subgraph BUNDLE["The bundle - a folder, a .app, or one file"]
+        OUT["your executable"]
+        HELPER["C and C++ helper executables"]
+        RT["CPython runtime and site-packages<br/>freeze, or compile-capi with embed-python"]
+        DATA["carried files, byte for byte"]
+    end
+
+    PY -->|compile-capi| CAPI
+    PY -.->|"freeze: copied as it is"| RT
+    CPP --> CXX
+    C --> UNITY
+    CXX --> PRE
+    UNITY --> PRE
+    CAPI --> PRE
+    H -->|"pasted in where an include names it"| PRE
+    PRE --> CFE --> OPT --> GEN --> FMT --> EXE
+    EXE --> OUT
+    EXE --> HELPER
+    PKG -->|never translated| RT
+    WEB -->|"named, or found by reading the<br/>program and by one watched run"| DATA
+```
+
+Every arrow in the upper half is a module in `src/py2bin/` written in Python.
+There is no step where a file is handed to `clang`, `gcc`, a linker or an
+SDK, on any of the six targets.
+
+| kind of file | what py2bin does with it | where it ends up |
+|---|---|---|
+| `.py` - the entry and what it imports from your project | `compile-capi`: translated to C, then to machine code. `freeze`: copied unchanged | inside the executable, or as source beside an interpreter |
+| `.py` / `.so` / `.pyd` - third-party packages | never translated; resolved from what the program imports and carried as wheels' contents | `site-packages` in the bundle |
+| `.c` | preprocessed and compiled by py2bin's C compiler; several files become one translation unit | an executable of its own |
+| `.cpp`, `.cc`, `.cxx` | translated to C first, then compiled as C | an executable of its own |
+| `.h`, `.hpp`, `<name>` | read where an `#include` names them; never compiled alone | nowhere - they are part of the source that included them |
+| `.html`, `.css`, `.js`, `.mjs`, `.wasm` | carried, hashed and listed in the bundle's manifest; not parsed, minified or rewritten | beside the program, byte for byte |
+| anything else the program opens - images, fonts, JSON, templates, models | carried | beside the program, byte for byte |
+| `.dll`, `.dylib`, `.so` your C calls into | named with `--library`; its exports are read so calls can be bound | imported by the executable, or folded in with `--onefile` |
+
+### Python
+
+`py2bin compile-capi app.py` parses `app.py` with the standard `ast` module
+and follows its imports. A module that belongs to **your project** is
+translated; a module that belongs to **a package** is left to the interpreter
+the executable links against.
+
+1. **`capi_emit`** turns each module into C. A Python function becomes a C
+   function; `a + b` becomes a call such as `PyNumber_Add`; attribute access,
+   calls, exceptions, generators, classes, closures and `async` are each
+   written out as the C-API calls the interpreter itself would make. Helper
+   passes decide what may be cheaper than that: `capi_ints` and `capi_floats`
+   find locals that can live in a machine register, `capi_inline` removes
+   calls to small helpers, `capi_cells` gives captured variables a cell,
+   `capi_generators` turns a generator into a resumable object.
+2. Each module's body runs under a frame of its own, so `sys._getframe`,
+   tracebacks and libraries that read their caller's globals (pydantic is
+   one) see what they expect.
+3. The C that comes out goes through the same compiler your own C does -
+   the lower half of the diagram - and becomes one executable.
+
+A construct the translator does not implement is **refused by name, with the
+file and line**; it is never translated into something that runs and answers
+differently. [What `compile-capi` supports](#what-compile-capi-supports) is
+the per-feature table.
+
+The executable still needs CPython for the objects it handles. Either it uses
+one already on the machine, or `--embed-python` puts a runtime and the
+packages the program imports inside the bundle. Packages are worked out from
+the imports and the installed metadata - never from a list of names.
+
+`py2bin freeze app.py` does none of the translation: the program, a real
+interpreter and every dependency are copied into a bundle with a small native
+launcher in front. Everything Python can do works, because Python is doing
+it.
+
+`py2bin compile` is the third route, for the small subset that needs no
+interpreter at all: Python AST → IR → machine code, with nothing of CPython in
+the result.
+
+### C
+
+`py2bin cc main.c` (or a `.c` found by `build.py`, or `--native DIR` beside a
+Python program):
+
+1. **Every `.c` beside the one holding `main` is joined into one translation
+   unit.** py2bin has no linker, so a project of several files is compiled as
+   one, and a diagnostic still names the file and line it was written on.
+   The cost is that two files may not each define a `static helper` of the
+   same name: joined, they collide, and the compiler says so.
+2. **`c_preprocessor`** resolves `#include`, expands macros and takes `#if`
+   branches for the target being built - `_WIN32`, `__APPLE__`, `__aarch64__`
+   and the rest are set for the *target*, not for the machine doing the
+   build.
+3. **`c_frontend`** parses C into py2bin's IR: integers, floats, pointers,
+   structs, unions, bit-fields, function pointers, variadic calls.
+4. **`native.optimizer`**, then **`native.arm64`** or **`native.x86_64`**
+   (System V and Microsoft x64 calling conventions), then
+   **`native.formats`** writes the Mach-O, PE or ELF file directly.
+
+The C standard library is not borrowed from the system. `malloc`, `printf`,
+`strlen`, `sqrt` and the rest are C that py2bin ships and compiles along with
+your program, on top of the handful of operating-system calls each target
+provides.
+
+### C++
+
+A `.cpp`, `.cc` or `.cxx` file takes one extra step in front: **`cpp_frontend`
+translates it to C**, the way the first C++ compiler did, and that C then goes
+down the path above.
+
+- a class becomes a struct and functions taking a pointer to it; a virtual
+  method becomes a slot in a table the object points at;
+- a template is copied out once per set of arguments it is used with;
+- an overloaded function or operator becomes a function with a name of its
+  own, chosen from the types of the arguments;
+- constructors and destructors are called where the object's lifetime begins
+  and ends, including on every way out of a block;
+- `throw`, `try` and `catch` are written out as checked returns - there is no
+  unwinder;
+- a lambda becomes a function and, if it captures, a struct holding what it
+  captured;
+- references become pointers; namespaces become prefixes.
+
+The standard library is py2bin's own, written in the same C++ subset and
+translated with the program: `<iostream>`, `<string>`, `<vector>`, `<map>`,
+`<unordered_map>`, `<set>`, `<list>`, `<deque>`, `<queue>`, `<stack>`,
+`<array>`, `<tuple>`, `<optional>`, `<variant>`, `<functional>`, `<memory>`,
+`<algorithm>`, `<numeric>`, `<sstream>`, `<fstream>`, `<iomanip>`,
+`<stdexcept>`, `<type_traits>`, `<chrono>`, `<thread>`, `<mutex>`, `<atomic>`
+and more. Output is checked against `clang++` program by program.
+
+What the translator cannot follow is **refused by name** rather than guessed
+at. [C++, translated to C](#c-translated-to-c) has the full account.
+
+### Headers: `.h`, `.hpp` and `<name>`
+
+A header is never compiled on its own. It is text that is pasted in where an
+`#include` names it, so what matters is *which file is found*. In order:
+
+1. for `#include "name.h"`, the directory of the file doing the including;
+2. every directory given with `--include` (`build.py`) or `--include-dir`
+   (`py2bin cc`), in the order given, plus `include/`, `inc/`, `headers/` and
+   `src/` beside the program, which are searched without being asked;
+3. the headers py2bin ships: the C standard headers (`stdio.h`, `stdlib.h`,
+   `string.h`, `math.h`, `stdint.h`, `time.h`, ...), the C++ standard headers
+   above, and its own `windows.h` family for Windows targets.
+
+**Yours wins.** A project's own `vector` or its own copy of an SDK header is
+used ahead of py2bin's.
+
+**There is no system include path.** `/usr/include`, Xcode's SDK and Visual
+Studio's headers are never opened - which is why the same source builds the
+same way on any machine, and why a Windows `.exe` can be built on a Mac.
+
+**A header nobody has** stops the build with its name. With `--auto-fetch`
+py2bin looks it up and downloads it - a package index for a vendor SDK header,
+a source host for a header-only library such as `nlohmann/json.hpp` - puts it
+where the preprocessor can see it, and tries again. Without that flag a build
+never touches the network.
+
+In C++ the same header is translated together with the file that includes it,
+so a class template declared in a `.hpp` is available to every `.cpp` of the
+project. A header that picks a branch with `#if` is preprocessed for the
+target before it is translated.
+
+A header only *declares* what a library holds. The functions themselves come
+from the `.c`/`.cpp` files of the project, or from a shared library named with
+`--library NAME`, whose export table py2bin reads directly.
+
+### HTML, CSS, JavaScript and every other file
+
+These are **data**. py2bin does not parse, compile, minify or rewrite them: an
+`.html` file arrives in the bundle with the bytes it had, and the web view or
+the browser that opens it is what reads it.
+
+What py2bin does do is make sure they are *there*:
+
+- **Named**: `--include web` carries a file or a whole directory.
+- **Found by reading**: `build.py` and `py2bin make` read where the program
+  says its files are - `webview.create_window("App", "ui/index.html")`,
+  `Path(__file__).parent / "pages" / "index.html"`, a constant built from
+  either - and carry that. There is no list of folder names it has to be
+  called.
+- **Found by running**: the program is then started once during the build
+  with its file-opening calls watched, and whatever it opened is added to
+  what reading found. `--no-watch` turns that off.
+
+In a frozen bundle every `.html`, `.css`, `.js`, `.mjs` and `.wasm` file is
+also listed in `py2bin-freeze.json` with its size and SHA-256, so what shipped
+can be checked against what was built.
+
+At run time the files sit where the program expects them relative to itself,
+so code that opens `os.path.dirname(__file__) + "/web/index.html"` works
+unchanged. With `--onefile` they are folded into the executable along with
+everything else and unpacked when it starts.
+
+### All of it at once
+
+```sh
+py2bin compile-capi app.py --native native --include web \
+       --app --name App --onefile --embed-python -o App.app
+```
+
+| in the project | becomes |
+|---|---|
+| `app.py` and your own modules | machine code in `App` |
+| `native/*.c`, `native/*.cpp`, `native/include/*.h` | a helper executable for the same target, reached with `subprocess` |
+| `web/index.html`, `web/app.css`, `web/app.js` | the same three files inside the bundle |
+| `import numpy`, `import webview` | those packages, carried with a CPython runtime |
+
+The Python and the C do not merge into one image - there is no linker - so
+what is one file is the *delivery*, not the linkage.
+
 ## Bundling an application
 
 One command turns a Python program into a macOS `.app` that carries its own
@@ -1589,8 +1831,8 @@ py2bin compile-capi app.py --native native --include web \
   filesystem.
 
 `build.py` and `py2bin make` need none of that typed. A `native/` directory
-holding a `.c` with a `main` is compiled; `web/`, `assets/`, `static/`,
-`templates/`, `resources/` and `data/` are carried. Answer the three questions
+holding a `.c` with a `main` is compiled, and the files the program opens are
+found by reading it and carried. Answer the three questions
 and the mixture comes out as one file.
 
 **The C and the Python do not merge into one image.** py2bin has no linker, so
