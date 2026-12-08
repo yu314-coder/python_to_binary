@@ -13,3 +13,14 @@ dist_release/
 
 # What an example builds when you run it.
 examples/**/dist/
+
+# Kept with the development tree, not published: tests, the corpora the
+# translator is checked against, benchmarks and CI definitions.
+/tests/
+/benchmarks/
+/tools/cpp_corpus/
+/tools/cpp_projects/
+/tools/c_corpus/
+/tools/fuzz.py
+/tools/cpp_stress.py
+/.github/

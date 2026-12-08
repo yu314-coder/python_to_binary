@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from dataclasses import replace
 
+from .inliner import inline_leaves
 from .ir import (
     Exit,
     ExitValue,
@@ -131,6 +132,8 @@ def optimize(module: Module) -> tuple[Module, OptimizationReport]:
         body, dropped = _settle_branches(list(function.operations))
         settled_branches += dropped
         functions.append(replace(function, operations=body) if dropped else function)
+    # And a call to a function that is one expression becomes the expression.
+    functions, optimized, _written_in = inline_leaves(functions, optimized)
 
     report = OptimizationReport(
         before=len(module.operations),
@@ -152,6 +155,9 @@ def optimize(module: Module) -> tuple[Module, OptimizationReport]:
             # about the program, not about the shape of its code.
             dict(module.symbol_libraries),
             module.windowed,
+            # Carried through too: it is a promise about how slots are
+            # named, and nothing here names one differently.
+            module.register_homes,
         ),
         report,
     )

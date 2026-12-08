@@ -7507,6 +7507,7 @@ class Lowerer:
                 wanted,
                 self.peak_slots,
                 self.operations,
+                register_homes=True,
             )
         finally:
             (
@@ -10772,6 +10773,7 @@ class Lowerer:
             self.peak_slots,
             list(self.lowered.values()),
             static_bytes=self.static_bytes,
+            register_homes=True,
         )
 
 

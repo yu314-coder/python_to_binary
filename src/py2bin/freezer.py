@@ -244,7 +244,19 @@ _INTERPRETER_NEEDS = frozenset(
 
 
 def _module_imports(source: str) -> set[str]:
-    """Every module name this source imports, dotted names included."""
+    """Every module name this source imports, dotted names included.
+
+    An `import` statement, and the two ways of importing by a string that
+    Python itself provides when the string is written out:
+    `importlib.import_module("json")` and `__import__("json")`. The module is
+    followed through whatever name the source gave it - `import importlib as
+    il`, `from importlib import import_module as load`. A name with only its
+    front written out, `import_module("plugins." + chosen)`, says which
+    package is meant if not which module, and a package is kept whole.
+
+    A name that is a variable through and through cannot be read from the
+    source at all; `prune_unreachable` takes those from its caller.
+    """
 
     import ast
 
@@ -253,12 +265,58 @@ def _module_imports(source: str) -> set[str]:
     except SyntaxError:
         return set()
     found: set[str] = set()
+    # Names this source can call to import by a string.
+    importlib_names: set[str] = set()
+    importers: set[str] = {"__import__"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found.update(alias.name for alias in node.names)
+            for alias in node.names:
+                if alias.name == "importlib":
+                    importlib_names.add(alias.asname or alias.name)
         elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
             found.add(node.module)
             found.update(f"{node.module}.{a.name}" for a in node.names)
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        importers.add(alias.asname or alias.name)
+
+    def written_out(argument) -> "str | None":
+        """The module a call's first argument names, as far as it is written."""
+
+        if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+            return argument.value
+        front = None
+        if isinstance(argument, ast.BinOp) and isinstance(argument.op, ast.Add):
+            front = argument.left
+        elif isinstance(argument, ast.JoinedStr) and argument.values:
+            front = argument.values[0]
+        if isinstance(front, ast.Constant) and isinstance(front.value, str):
+            # Only what stands before the last dot is certainly a package.
+            return front.value.rpartition(".")[0] or None
+        return None
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        called = node.func
+        by_string = (
+            isinstance(called, ast.Name) and called.id in importers
+        ) or (
+            isinstance(called, ast.Attribute)
+            and called.attr == "import_module"
+            and isinstance(called.value, ast.Name)
+            and called.value.id in importlib_names
+        )
+        if not by_string:
+            continue
+        name = written_out(node.args[0])
+        # A leading dot is relative to a package, which is kept whole.
+        if name and not name.startswith(".") and all(
+            part.isidentifier() for part in name.split(".")
+        ):
+            found.add(name)
     return found
 
 
@@ -267,6 +325,7 @@ def prune_unreachable(
     entry: Path,
     excluded: tuple[str, ...] = (),
     sources: tuple[Path, ...] = (),
+    kept: tuple[str, ...] = (),
 ) -> int:
     """Drop bundled modules the program cannot import.
 
@@ -289,6 +348,10 @@ def prune_unreachable(
     only it referred to. The consequence belongs to whoever passes it: a format
     whose plugin is gone stops being readable, which for Pillow is an
     `UnidentifiedImageError` rather than a crash.
+
+    `kept` is the other direction: modules the program imports by a name
+    it works out as it runs, which no reading of the source can find. Each is
+    walked as if an `import` had named it, so what it imports is kept too.
 
     `sources` is the rest of the program: every module of its own that was
     compiled into the executable. They are not in the bundle to be found by
@@ -315,7 +378,7 @@ def prune_unreachable(
         return None
 
     seen: set[str] = set()
-    queue = set(_REACHED_BY_NAME)
+    queue = set(_REACHED_BY_NAME) | set(kept)
     own = {entry, *entry.parent.glob("*.py"), *sources}
     for source in sorted(own):
         if not source.is_file():
@@ -1313,6 +1376,61 @@ def extract_wheel(
     return count
 
 
+def cache_bytecode(root: Path, python_version: str) -> int:
+    """Write the bytecode of every source under `root` beside it.
+
+    A frozen bundle is started with bytecode writing turned off, since it is
+    usually somewhere it may not write to. Without this the interpreter then
+    compiles every module it imports from source, again on each start: a
+    program importing a dozen standard modules took four times as long to
+    reach its first line as the same program run from an installed Python.
+
+    The files go where an interpreter looks for them beside a source,
+    `__pycache__/name.cpython-XY.pyc`, and are marked as never to be checked
+    against the source: unpacking a one-file bundle gives every file a new
+    time, which would otherwise make all of them stale. The sources stay, for
+    tracebacks and for whatever reads its own code.
+
+    Bytecode belongs to one minor version of Python. When the bundle carries
+    another than the one building it, nothing is written and the bundle is as
+    it was. Returns how many files were written.
+    """
+
+    import py_compile
+
+    if python_version.split(".")[:2] != [
+        str(sys.version_info.major),
+        str(sys.version_info.minor),
+    ]:
+        return 0
+    written = 0
+    for source in list(root.rglob("*.py")):
+        if not source.stem.isidentifier():
+            # Nothing can import it by that name.
+            continue
+        cached = (
+            source.parent
+            / "__pycache__"
+            / f"{source.stem}.{sys.implementation.cache_tag}.pyc"
+        )
+        try:
+            cached.parent.mkdir(exist_ok=True)
+            py_compile.compile(
+                str(source),
+                cfile=str(cached),
+                # What a traceback names; the place it was built is gone.
+                dfile=source.relative_to(root).as_posix(),
+                doraise=True,
+                optimize=0,
+                invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+            )
+        except (py_compile.PyCompileError, SyntaxError, ValueError, OSError):
+            # A file this interpreter cannot compile stays a source alone.
+            continue
+        written += 1
+    return written
+
+
 def _copy_stdlib(source: Path, destination: Path, compact: bool = False) -> None:
     patterns = [
         "site-packages",
@@ -1963,15 +2081,15 @@ def freeze(
         app or bundle_target.startswith("windows-")
     ):
         raise ValueError("--icon requires a macOS app or Windows executable")
-    if publisher is not None and not bundle_target.startswith("windows-"):
-        # Said rather than dropped: a name somebody chose and then cannot
-        # find anywhere in what was built looks like a bug in the build.
-        raise ValueError(
-            "a publisher, product, description, version and copyright are "
-            "what a Windows executable says of itself; "
-            f"{bundle_target} has nowhere to say them (--publisher and its "
-            "neighbours)"
-        )
+    if publisher is not None:
+        from .icons import where_it_is_said
+
+        publisher = Identity.of(publisher)
+        can_say, why = where_it_is_said(publisher, bundle_target, macos_app)
+        if not can_say:
+            # Said rather than dropped: a name somebody chose and then cannot
+            # find anywhere in what was built looks like a bug in the build.
+            raise ValueError(f"{why} (--publisher and its neighbours)")
     if icon is not None:
         icon = icon.expanduser().resolve()
         if not icon.is_file():
@@ -2245,28 +2363,32 @@ def freeze(
         else:
             launcher = stage / f"{name}.bin"
             _shell_launcher(launcher, runtime_relative, runtime_environment)
+        cache_bytecode(stage, runtime_python_version)
         if macos_app:
+            from .icons import describing
+
             app_stage = Path(temporary) / output.name
-            if onefile:
-                launcher = _frozen_macos_onefile_app(
-                    stage,
-                    app_stage,
-                    name,
-                    launcher,
-                    icon,
-                    bundle_target,
-                )
-            else:
-                launcher = _frozen_macos_app(
-                    stage,
-                    app_stage,
-                    name,
-                    launcher,
-                    icon,
-                    runtime_relative,
-                    runtime_environment,
-                    bundle_target,
-                )
+            with describing(publisher):
+                if onefile:
+                    launcher = _frozen_macos_onefile_app(
+                        stage,
+                        app_stage,
+                        name,
+                        launcher,
+                        icon,
+                        bundle_target,
+                    )
+                else:
+                    launcher = _frozen_macos_app(
+                        stage,
+                        app_stage,
+                        name,
+                        launcher,
+                        icon,
+                        runtime_relative,
+                        runtime_environment,
+                        bundle_target,
+                    )
             app_stage.replace(output)
         elif onefile:
             file_stage = Path(temporary) / output.name

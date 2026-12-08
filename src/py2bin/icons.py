@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import plistlib
 import re
 import struct
@@ -109,6 +110,89 @@ def install_macos_icon(icon: Path | None, resources: Path) -> str | None:
     return filename
 
 
+#: What the bundle being built says of itself, while `describing` holds it.
+_SAID: list = [None]
+
+
+@contextlib.contextmanager
+def describing(identity):
+    """Have every Info.plist written inside this say what `identity` says.
+
+    The plist is written deep inside each way of making a bundle, and is
+    sealed into the executable's signature as it is written, so it cannot be
+    amended afterwards. Holding the identity here keeps five builders from
+    each growing an argument that four of them only pass along.
+    """
+
+    before = _SAID[0]
+    _SAID[0] = identity
+    try:
+        yield
+    finally:
+        _SAID[0] = before
+
+
+def macos_says(identity) -> "dict[str, str]":
+    """The Info.plist keys an identity fills in, and nothing it does not.
+
+    A version is the three numbers macOS shows in About and Get Info; a
+    fourth, which Windows has a place for, is left off. The copyright line
+    is what Finder shows under the version. A bundle has no key for a
+    company - on a Mac that is read from the signing certificate - so a
+    publisher is said only by a signature, which this is not.
+    """
+
+    said: "dict[str, str]" = {}
+    if identity is None:
+        return said
+    if identity.version is not None:
+        short = ".".join(identity.version.split(".")[:3])
+        said["CFBundleShortVersionString"] = short
+        said["CFBundleVersion"] = short
+    if identity.copyright is not None:
+        said["NSHumanReadableCopyright"] = identity.copyright
+    if identity.description is not None:
+        said["CFBundleGetInfoString"] = identity.description
+    if identity.product is not None:
+        # The name in the menu bar and in About.
+        said["CFBundleName"] = identity.product
+    return said
+
+
+def where_it_is_said(identity, target: str, bundle: bool) -> "tuple[bool, str]":
+    """Whether `target` has somewhere to say `identity`, and a line about it.
+
+    A Windows executable has a version resource and a macOS bundle has an
+    Info.plist. Anything else has nowhere, and is told so: a name somebody
+    chose and then cannot find in what was built looks like a fault in the
+    build.
+    """
+
+    if target.startswith("windows-"):
+        return True, f"says of itself: {identity.said()}"
+    if target.startswith("darwin-") and bundle:
+        said = macos_says(identity)
+        aside = (
+            "; a Mac reads a publisher from a signing certificate, so that "
+            "is not said"
+            if identity.publisher is not None
+            else ""
+        )
+        if not said:
+            return False, (
+                "a Mac reads a publisher from a signing certificate, and an "
+                "unsigned bundle has nowhere else to say it"
+            )
+        spelled = ", ".join(f"{key} {value!r}" for key, value in said.items())
+        return True, f"says in its Info.plist: {spelled}{aside}"
+    return False, (
+        f"{identity.said()} - a Windows executable and a macOS .app are what "
+        f"can say these of themselves; "
+        f"{target}{'' if not target.startswith('darwin-') else ' without a bundle'} "
+        f"has nowhere to say them"
+    )
+
+
 def macos_info_plist(name: str, executable: str, icon_filename: str | None = None) -> bytes:
     identifier_name = re.sub(r"[^A-Za-z0-9.-]+", "-", name).strip(".-").lower() or "app"
     values: dict[str, object] = {
@@ -123,4 +207,5 @@ def macos_info_plist(name: str, executable: str, icon_filename: str | None = Non
     }
     if icon_filename is not None:
         values["CFBundleIconFile"] = icon_filename
+    values.update(macos_says(_SAID[0]))
     return plistlib.dumps(values, fmt=plistlib.FMT_XML, sort_keys=True)

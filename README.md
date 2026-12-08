@@ -608,6 +608,7 @@ What each part does:
 | `--bundle-site DIR` | copy a virtualenv's packages into the bundle |
 | `--site DIR` | where the program looks for them, relative to the executable |
 | `--prune-unused` | drop modules the program cannot import, plus `.dSYM` debug companions |
+| `--keep-module MODULE` | carry a module `--prune-unused` would drop because nothing imports it by a written-out name - a plugin picked from a setting; repeatable |
 | `--keep-source` | leave the carried packages' `.py` files in the bundle, bytecode beside them in `__pycache__` |
 | `--zip-stdlib` | pack the carried library into the `pythonXY.zip` the interpreter already reads |
 | `--exclude MODULE` | drop something the static walk had to keep - see below |
@@ -1215,7 +1216,7 @@ without contention. It would have failed the first time two threads actually
 collided, which is the one situation the whole thing exists for.
 
 Assembling the same five instructions with `clang` and comparing found it at
-once. `tests/test_atomic_encoding.py` does that for both architectures now,
+once. The test suite does that for both architectures now,
 and separately checks the branch offset and the acquire and release bits;
 where there is no assembler for an architecture it says so and skips, rather
 than passing on nothing. The plain `ldxr`/`stxr` were wrong too: they order
@@ -2005,7 +2006,7 @@ differ only in types py2bin cannot read are refused rather than guessed at.
 a C++ program opens the program's own files, py2bin's own source, and the
 interpreter running the build — and no third thing. There is no system include
 path, no host library is opened to read a symbol out of it, and no toolchain
-is looked for. `tests/test_bundles_use_no_system_files.py` says so the only way
+is looked for. A test says so the only way
 it can be said honestly: it watches every file-opening call while a build runs
 and compares what was touched against those three places, so a convenience
 fallback added later fails a test rather than the next machine.
@@ -2029,7 +2030,12 @@ agree with `clang++` either way.
 tools/cpp_sweep.sh
 ```
 
-*Meaning*: every program in `tools/cpp_corpus/` is built twice — once by
+The corpus the sweep runs over - a thousand programs and the several-file
+projects - is kept with the development tree and is not part of this
+repository; what is here is the script, and `check` below, which asks the
+same questions of your own program.
+
+*Meaning*: every program in the corpus is built twice — once by
 py2bin, once by `clang++` — run on this machine, and the outputs compared.
 Reading the generated C tells you it is well formed and nothing about whether
 it means the same thing, and this is the only thing that asks. C programs are
@@ -2037,7 +2043,7 @@ in there beside the C++ ones: the translator writes C, so a gap in the C front
 end shows up as a C++ program that will not build, and a C program says which
 of the two is at fault.
 
-*Projects*: each directory under `tools/cpp_projects/` is a program in several
+*Projects*: each project is a directory holding a program in several
 files with headers of its own, built from its `main.cpp` the way `build.py` is
 handed one — which is how a project reaches py2bin, and not how a single file
 does.
@@ -2569,10 +2575,6 @@ using and times that one.
 300,000 iterations a row, nine fresh processes each, median taken, timing only
 the hot loop so neither column pays for start-up. Higher is better.
 
-```sh
-python3 benchmarks/run.py
-```
-
 | | py2bin | CPython | |
 |---|---|---|---|
 | direct function call | **2.8 ms** | 6.9 ms | **2.43×** |
@@ -2621,6 +2623,29 @@ pywebview binding a compiled method.
 How each row got where it is - the fixes, the five optimisations that measured
 flat or slower, and the before-and-after of each - is in
 [the guide](docs/DETAILED_GUIDE.md).
+
+### Every route on one grid
+
+Milliseconds for a whole run, start-up included, best of nine, on an Apple
+M4. Each row is one program written three times - Python, C, C++ - and every
+column printed the same answer.
+
+| workload | CPython | `freeze` | `compile-capi` | py2bin C | py2bin C++ | `clang -O0` | `clang++ -O0` | `clang -O2` |
+|---|---|---|---|---|---|---|---|---|
+| print one line | 12.6 | 16.7 | 10.0 | 1.6 | 1.4 | 1.4 | 1.4 | 1.3 |
+| integer loop | 790.7 | 786.5 | 135.0 | 67.1 | 66.3 | 67.6 | 67.0 | 52.2 |
+| function calls | 135.2 | 139.9 | 112.6 | 9.4 | 9.1 | 9.3 | 9.4 | 5.2 |
+| float loop | 407.9 | 401.0 | 56.1 | 13.7 | 13.8 | 13.1 | 13.0 | 7.1 |
+| sieve over an array | 361.5 | 368.4 | 297.0 | 14.7 | 25.4 | 18.0 | 44.8 | 10.6 |
+| a million `to_string` appends | 69.5 | 73.0 | 46.9 | 6.6 | 36.7 | 27.4 | 21.6 | 26.5 |
+| a map filled and read | 137.6 | 140.8 | 97.9 | - | 113.1 | - | 94.5 | - |
+
+`freeze` carries the interpreter and runs at its speed, a few milliseconds
+of unpacking behind it. `compile-capi` is ahead wherever the work is numbers
+and close to the interpreter where it is objects. C and C++ are level with
+`clang -O0` on loops and calls. The C++ string row is slower than
+`clang++` because every `std::string` here is on the heap, short or not, and
+the map row because `std::unordered_map` is an ordered tree.
 
 ## What it guarantees, and what it does not
 
@@ -2820,7 +2845,7 @@ else pays for it - a module-level function is called directly in C and never
 goes through the name at all.
 
 **A corpus somebody wrote covers what somebody thought of.**
-[`tools/fuzz.py`](tools/fuzz.py) covers what nobody thought of: programs drawn
+A fuzzer covers what nobody thought of: programs drawn
 at random from the grammar, compiled, run, and compared with the interpreter
 character for character. Seeds are program numbers, so anything it finds is
 reproducible.
@@ -2829,15 +2854,11 @@ Of 1,500 generated programs, **1,494 match exactly and none is refused**. The
 six that differ all printed a function object - the `PyCFunction` fact again,
 and the only difference this has ever turned up.
 
-The corpus is [`tests/programs`](tests/programs). It is run against CPython
-before every release, on the machine described above, and
-[`.github/workflows/checks.yml`](.github/workflows/checks.yml) is set up to
-run it on every push as well - the suite on three operating systems and three
-Pythons, the corpus on Linux, and a cross-build for all six targets. **That
-workflow has not actually executed**: runs queue and never start on this
-account, so every number quoted here comes from running it locally rather
-than from a green tick. The workflow is what it says; what has not been
-demonstrated is the automation.
+The corpus is run against CPython before every release, on the machine
+described above. It, the test suite and the benchmark cases are kept with the
+development tree and are not part of this repository, and nothing runs them
+on a push: every number quoted here comes from running them locally rather
+than from a green tick.
 
 
 **Apple M4** (10 cores - 4 performance, 6 efficiency - 24 GB, macOS 27.0,
@@ -2846,12 +2867,7 @@ same source. **Nuitka 4.1.3** with `--standalone`, driving Apple's clang; this
 driving its own C compiler.
 
 Whole-process time - start-up included, because that is what someone running
-the artifact waits for - median of 5 runs, seconds. The cases and the runner
-are in [`benchmarks/`](benchmarks):
-
-```sh
-python3 benchmarks/vs_nuitka.py
-```
+the artifact waits for - median of 5 runs, seconds.
 
 | | this | CPython | Nuitka |
 |---|---|---|---|
@@ -2894,11 +2910,7 @@ the whole point of the row below it.
 Run time is what a user waits for; build memory decides whether the build runs
 at all. py2bin writes the machine code, the object file and the container in
 Python and never starts a C toolchain. Nuitka writes C and hands it to Apple's
-clang. Peak resident set of the **whole process tree**, sampled every 25 ms:
-
-```sh
-python3 benchmarks/build_memory.py
-```
+clang. Peak resident set of the **whole process tree**, sampled every 25 ms.
 
 Nuitka keeps a ccache; py2bin has no build cache of any kind, so its column is
 the same in both. **Cold** is a first build or a CI runner
@@ -2973,6 +2985,134 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - where a value waits, and what a call costs
+
+The ARM64 code generator was a stack machine: push the left operand, work
+out the right, pop. Correct for any expression, and five instructions and two
+memory accesses around every operator. A loop adding up an array ran at a
+twelfth the speed of the same loop from `clang -O0`, and since C, C++ and
+`compile-capi` all end in this generator, all three paid.
+
+*Operands wait in registers.* When working out the other side calls nothing,
+the first waits in one of six registers and nothing touches the stack. A
+constant that fits goes into the instruction. A comparison's flags are what
+the branch reads. A local whose address is used only to load and store it
+lives in a callee-saved register for as long as it is live, and one that only
+ever holds a `double` lives in a floating-point register, so a floating-point
+loop no longer moves every value through an integer register and the frame.
+
+*A call to a function that is one expression becomes the expression.* A C++
+program is made of functions that do almost nothing - `size()`, `operator[]`,
+`std::less`, the function a map calls to find a node's key. Each was a call
+around one or two instructions of work. A function whose whole body is
+`return expression;` is now written into its caller when neither it nor the
+arguments call anything, so no order of evaluation can be seen to change. It
+is done on the IR, so every target gets it.
+
+*`return make(x);` builds one object.* It was a temporary, a copy of it into
+the caller's room, and its destruction. That is not what the statement means:
+C++ says the object is built where the caller wants it, and a class whose
+copy constructor prints showed two copies `clang++` never makes. For a class
+holding memory each such return was also an allocation, a copy and a release;
+`std::to_string` is two functions deep and did it twice a call. It now does
+none, and writes its digits into the string once instead of a character at a
+time. The same holds where the answer is converted on the way back -
+`return item;` from a function answering `optional<Item>`, or a class built
+from what was returned - which made one object too many, and showed it when
+the copy constructor printed.
+
+*The allocator's lock.* Every `malloc` and `free` took a lock with a
+compare-and-swap loop even in a program with one thread. It is a single swap
+now, tested before it is tried; a small block's size class is found without a
+call; a reused block is cleared a word at a time. A `malloc`/`free` pair went
+from 40 ns to 20, where the system's is 17.
+
+*`compile-capi`: a number that is looked at.* A name the analysis cannot
+prove is always an `int` or always a `float` - a parameter, mostly - used to
+take the slow path through the C API for every operation. The compiled code
+now looks: if the object is exactly a `float` or an `int` that fits, the
+arithmetic is done on the machine value and the slow path is the other arm.
+Which offset a float's value sits at is found at start-up by asking one,
+rather than assumed from a header.
+
+*`freeze`: bytecode is carried.* A bundle carried source only and ran with
+bytecode writing off, so every start compiled every module it imported. The
+bundle now carries `.pyc` files written for the interpreter it ships; a
+program importing a dozen standard-library modules starts in 42 ms where it
+took 170.
+
+Milliseconds for a whole run, start-up included, best of nine, on an Apple
+M4. Each row is one program written three times - Python, C, C++ - and every
+column printed the same answer.
+
+| workload | CPython | `freeze` | `compile-capi` | py2bin C | py2bin C++ | `clang -O0` | `clang++ -O0` | `clang -O2` |
+|---|---|---|---|---|---|---|---|---|
+| print one line | 12.6 | 16.7 | 10.0 | 1.6 | 1.4 | 1.4 | 1.4 | 1.3 |
+| integer loop | 790.7 | 786.5 | 135.0 | 67.1 | 66.3 | 67.6 | 67.0 | 52.2 |
+| function calls | 135.2 | 139.9 | 112.6 | 9.4 | 9.1 | 9.3 | 9.4 | 5.2 |
+| float loop | 407.9 | 401.0 | 56.1 | 13.7 | 13.8 | 13.1 | 13.0 | 7.1 |
+| sieve over an array | 361.5 | 368.4 | 297.0 | 14.7 | 25.4 | 18.0 | 44.8 | 10.6 |
+| a million `to_string` appends | 69.5 | 73.0 | 46.9 | 6.6 | 36.7 | 27.4 | 21.6 | 26.5 |
+| a map filled and read | 137.6 | 140.8 | 97.9 | - | 113.1 | - | 94.5 | - |
+
+`freeze` carries the interpreter and runs at its speed, a few milliseconds
+of unpacking behind it. `compile-capi` is ahead wherever the work is numbers
+and close to the interpreter where it is objects. C and C++ are level with
+`clang -O0` on loops and calls. The C++ string row is slower than
+`clang++` because every `std::string` here is on the heap, short or not, and
+the map row because `std::unordered_map` is an ordered tree.
+
+2698 tests; 1003 programs against clang++ on the host, and 5 more with no
+reference to compare; 15 multi-file projects; 6588 builds across the six
+targets, none failing. The Windows and Linux binaries were built and not
+run.
+
+### 0.9.13 - what the last four gaps were
+
+The list of what C++ py2bin refuses had four entries a program meets early.
+Each is now translated, and each program written to find the edge of it
+agrees with `clang++`.
+
+*An operator that throws.* `a + b` where `operator+` can throw was refused:
+the exception pass tests a flag after every call, and an operator's use is
+not spelled as one. Such an operator is given a name and each use is written
+as the call it is - binary, compound, unary, postfix, `->`, unary `*`,
+conversions, operators written as free functions, ones reached through a
+base, a virtual or a template, and chains like `x + y + w`. The operands'
+temporaries live to the end of the statement they were written in, so
+destructors run in the order C++ gives. Five things came out wrong on the
+way and were not operators at all: `x.plus(y).plus(w)` never tested the
+second call; `r[0].set(1)` tested the subscript and not the method; the same
+throwing call written twice in a statement was declared from the first one's
+temporary. Still refused by name: a throwing `&&`, `||` or `,` (their right
+side would always be evaluated), a throwing `>>`, and a throwing `<<` used
+where it is not a statement of its own.
+
+*An unnamed namespace in two files.* Every file of a program is one unit
+here, so `namespace { int count; }` in `a.cpp` and again in `b.cpp` was one
+`count`. Each name an unnamed namespace declares that another file also
+declares is now respelled per file: functions and their overloads, variables,
+classes with their static members and out-of-line methods, enums and their
+enumerators, typedefs, templates, and unnamed namespaces nested in named
+ones.
+
+*What watches and what is held.* `std::weak_ptr` - `lock()`, `expired()`,
+`use_count()`, a cycle broken by one, a cache of them - and with it the
+block a `shared_ptr` shares: `enable_shared_from_this`, and a `shared_ptr`
+that remembers how to destroy what it was built from. A `std::string` built
+from a `std::string_view`. A `std::function` held in a member, a pair, a map
+and a vector, and one that calls itself.
+
+*Generic lambdas, bindings, and classes inside class templates.* A lambda
+whose parameters are `auto` is written once per set of argument types it is
+called with, and can now be handed on - to a template of the program's, to
+the algorithms, held by a class template - and may capture. Structured
+bindings take an array, and every shape of member: references, unsigned and
+narrow members, nested aggregates. A class or an enum nested in a class
+template is written with each copy of the template. Refused by name: a
+binding of a bit-field or of an array member, a generic lambda taking a
+pack, and a static member of a class nested in a class template.
 
 ### 0.9.13 - who an executable says it is from
 
@@ -5946,7 +6086,7 @@ reached it, and every pass after that walked the names it was given times the
 methods of their class - 2.7 million calls of one rewriter. Only the paths the
 text in hand actually spells are named now. Same output, sixteen seconds
 again; a C++ build of a real program that was interrupted for taking too long
-is what found it. `tools/cpp_stress.py` writes such a program and times its
+is what found it. A stress program generator writes such a program and times its
 translation, since the corpus of small programs cannot see this class of
 regression. 2124 tests, 532 programs against clang++, 9 projects, 3234 builds
 across six targets.
@@ -6597,12 +6737,12 @@ drift being visible in a diff.
 ```sh
 git clone https://github.com/yu314-coder/python_to_binary.git
 cd python_to_binary
-PYTHONPATH=src python3 -m unittest discover -s tests
+python3 build.py
 ```
 
-1905 tests, no dependencies, nothing to install. Five modules want pytest's
-fixtures and skip themselves without it; `python -m pytest tests` runs those
-too, for 2005. Two of them compile a program in a *fresh interpreter* and
+The repository is the tool: `src/`, `build.py`, the examples and what
+documents them. The test suite, the corpora and the benchmark cases live with
+the development tree and are run there before every release. Two of the tests compile a program in a *fresh interpreter* and
 assert that `ctypes`, `_ctypes` and `subprocess` are absent from `sys.modules`
 afterwards - one through the Python path, one through the C++ one. "No
 toolchain" is not a promise here; it is a thing the suite checks. The suite fails if any module under `src/` imports

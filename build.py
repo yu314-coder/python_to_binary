@@ -118,6 +118,7 @@ _ANSWERS = {
     "description": None,
     "app_version": None,
     "copyright": None,
+    "keep_modules": (),
 }
 
 #: The options that take a value, and which answer each fills in. Repeatable
@@ -131,6 +132,7 @@ _TAKES_A_VALUE = {
     "-D": ("defines", True),
     "--library": ("libraries", True),
     "-l": ("libraries", True),
+    "--keep-module": ("keep_modules", True),
     "--publisher": ("publisher", False),
     "--product": ("product", False),
     "--description": ("description", False),
@@ -171,6 +173,9 @@ _EXPLAINED = (
             ("", "alone, for the subset that needs no interpreter)"),
             ("--no-watch", "do not run the program once to see what it opens"),
             ("--watch", "run it (what happens anyway)"),
+            ("--keep-module NAME", "carry this module though nothing imports it"),
+            ("", "by a name that is written out - a plugin picked from a"),
+            ("", "setting, a driver named in a URL (repeatable)"),
         ),
     ),
     (
@@ -188,7 +193,7 @@ _EXPLAINED = (
         ),
     ),
     (
-        "What a Windows executable says of itself",
+        "What the program says of itself (Windows, and a macOS .app)",
         (
             ("--publisher NAME", "the company: Company in Explorer, Publisher in Task"),
             ("", "Manager's start-up list"),
@@ -197,6 +202,8 @@ _EXPLAINED = (
             ("", "(default: the program's name)"),
             ("--app-version N.N.N.N", "file and product version (default: 1.0.0.0)"),
             ("--copyright TEXT", "the copyright line (default: none)"),
+            ("", "On a Mac the version, copyright, description and product"),
+            ("", "go in the .app's Info.plist; a publisher has no place there"),
         ),
     ),
 )
@@ -223,15 +230,21 @@ How a C or C++ program is built
   the program; with --onefile (the default) it is folded into the one
   executable, and a DLL named with --library is folded in with it.
 
-What a Windows executable says of itself
+What the program says of itself
 
   These are strings in the file's version resource. A C or C++ program
   has no version resource unless one of them is given. When what the
   program carries is folded into one file, that file says them too.
   They are not a signature: Windows names the publisher of a downloaded
   program from its certificate, and calls an unsigned one unknown
-  whatever is written here. For another target they are left out, and
-  the build says so.
+  whatever is written here.
+
+  A Python program built for a Mac comes out as a .app, and its
+  Info.plist says the version (three numbers), the copyright line, the
+  description and the product name - what Finder's Get Info and the
+  About box show. It has no key for a company: a Mac reads that from a
+  signing certificate. For anything else - a Linux program, a bare
+  executable on a Mac - they are left out, and the build says so.
 
 Examples
 

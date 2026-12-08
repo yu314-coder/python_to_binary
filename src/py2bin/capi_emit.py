@@ -1386,6 +1386,49 @@ _RUN_AS_CHILD = (
     "_py2bin_child()\n"
 )
 
+#: Where an exact `float` keeps its type and its value, found by looking at
+#: one. Nothing about an object's layout is assumed: a float of a known value
+#: is made, and its own words are searched for its type and for that value.
+#: A build that lays an object out some other way - free-threaded, traced -
+#: is read correctly because it is asked, and one where neither turns up
+#: leaves `_py2bin_float_type` null, which every test here reads as "not a
+#: float" and so takes the ordinary path.
+_FLOAT_READS = """
+static PyObject *_py2bin_float_type = 0;
+static PyObject *_py2bin_int_type = 0;
+static long long _py2bin_type_at = 0;
+static long long _py2bin_real_at = 0;
+static void _py2bin_find_floats(void) {
+    PyObject *probe = PyFloat_FromDouble(1234567.890625);
+    PyObject *kind = probe ? PyObject_GetAttrString(probe, "__class__") : 0;
+    PyObject *size = kind ? PyObject_GetAttrString(kind, "__basicsize__") : 0;
+    long long bytes = size ? PyLong_AsLongLong(size) : 0;
+    long long type_at = -1;
+    long long real_at = -1;
+    long long at;
+    for (at = 0; at + 8 <= bytes; at += 8) {
+        if (*(PyObject **)((char *)probe + at) == kind && type_at < 0) type_at = at;
+        if (*(double *)((char *)probe + at) == 1234567.890625) real_at = at;
+    }
+    if (type_at >= 0 && real_at > type_at) {
+        _py2bin_type_at = type_at;
+        _py2bin_real_at = real_at;
+        /* Kept for the life of the program: the type is immortal anyway. */
+        _py2bin_float_type = kind;
+        kind = 0;
+        /* Every object keeps its type in the same place, so an `int` is
+           told the same way. `bool` is a type of its own and is not one. */
+        if (size) Py_DecRef(size);
+        size = PyLong_FromLongLong(7);
+        _py2bin_int_type = size ? PyObject_GetAttrString(size, "__class__") : 0;
+    }
+    if (size) Py_DecRef(size);
+    if (kind) Py_DecRef(kind);
+    if (probe) Py_DecRef(probe);
+    PyErr_Clear();
+}
+"""
+
 _UNBOUND_HELPER = """
 static void _py2bin_unbound(int local, PyObject *message, PyObject *named) {
     /* The strings arrive already built. A `const char *` parameter could not
@@ -1695,6 +1738,7 @@ class CApiEmitter:
         #: True once a name read needs the unbound-name helper, which is then
         #: written into the C once rather than at each of a thousand sites.
         self.needs_unbound = False
+        self.needs_float_reads = False
         # What the entry's frame says its file is: the name, not the path it
         # was built from.
         self.entry_file = "__main__.py"
@@ -2140,13 +2184,82 @@ class CApiEmitter:
             self.current.locals.append(f"double {name}")
         return name
 
-    def store_double_object(self, name: str, value: str, indent: int) -> None:
-        """Bind a double-held name to an object, consuming the reference."""
+    def is_exact_float(self, spelled: str) -> str:
+        """C for "this object is a `float` and nothing else".
 
-        _held, obj, flag = self.double_slots(name)
-        self.emit(f"if ({obj}) Py_DecRef({obj});", indent)
-        self.emit(f"{obj} = {value};", indent)
-        self.emit(f"{flag} = 0;", indent)
+        Exact, because a subclass may answer arithmetic its own way, and an
+        `int` is not a float however readily it converts: `1` that came back
+        out as `1.0` would be a wrong program.
+        """
+
+        self.needs_float_reads = True
+        return (
+            f"(_py2bin_float_type && *(PyObject **)((char *)({spelled}) + "
+            f"_py2bin_type_at) == _py2bin_float_type)"
+        )
+
+    def is_exact_int(self, spelled: str) -> str:
+        """C for "this object is an `int` and nothing else" - not a `bool`."""
+
+        self.needs_float_reads = True
+        return (
+            f"(_py2bin_int_type && *(PyObject **)((char *)({spelled}) + "
+            f"_py2bin_type_at) == _py2bin_int_type)"
+        )
+
+    def looked_at_int(self, name: str) -> "str | None":
+        """The C variable of a plain local or parameter, to be read as an int.
+
+        It is one when the object in it is an exact `int` that fits a word.
+        Reading it runs nothing of the program's, so a slow arm can read it
+        again.
+        """
+
+        if self.current is None or self.boxing or self.at_module_level:
+            return None
+        if self.class_scope and name in self.class_scope[-1][1]:
+            return None
+        if self.is_unboxed(name) or self.is_double(name):
+            return None
+        held = self.reference(name)
+        if held in (f"p_{name}", f"v_{name}"):
+            return held
+        return None
+
+    def settled_parameter(self, name: str) -> bool:
+        """A parameter the body never binds again: looked at once."""
+
+        assert self.current is not None
+        return (
+            self.looked_at_int(name) == f"p_{name}"
+            and name not in self.current.body_binds
+        )
+
+    def float_value(self, spelled: str) -> str:
+        """C for the double an exact `float` holds."""
+
+        return f"(*(double *)((char *)({spelled}) + _py2bin_real_at))"
+
+    def store_double_object(self, name: str, value: str, indent: int) -> None:
+        """Bind a double-held name to an object, consuming the reference.
+
+        An object that turns out to be a float is taken as its double: the
+        name was put in a register because floats are what it holds, and one
+        that arrived from a call or from arithmetic the compiler could not
+        follow is still one.
+        """
+
+        held, obj, flag = self.double_slots(name)
+        self.emit(f"if ({self.is_exact_float(value)}) {{", indent)
+        self.emit(f"{held} = {self.float_value(value)};", indent + 1)
+        self.emit(f"Py_DecRef({value});", indent + 1)
+        self.emit(f"if ({obj}) {{ Py_DecRef({obj}); {obj} = 0; }}", indent + 1)
+        self.emit(f"{flag} = 1;", indent + 1)
+        self.emit("} else {", indent)
+        self.emit(f"if ({obj}) Py_DecRef({obj});", indent + 1)
+        self.emit(f"{obj} = {value};", indent + 1)
+        self.emit(f"{flag} = 0;", indent + 1)
+        self.emit("}", indent)
 
     def store_real(self, name: str, value: str, indent: int) -> None:
         """Bind a double-held name to a machine double. Nothing is allocated."""
@@ -2199,13 +2312,54 @@ class CApiEmitter:
 
         if self.boxing:
             return False
-        return self._double_leaf(node) and not is_machine_integer(node)
+        return (
+            self._double_leaf(node)
+            and not is_machine_integer(node)
+            and self._names_a_double(node)
+        )
+
+    def _names_a_double(self, node: ast.expr) -> bool:
+        """Whether a float literal or a double-held name is in this tree.
+
+        A name that is only found to be a float when it is looked at may
+        stand beside one, and so may a machine integer. On their own they
+        are not float arithmetic: `n * 2` is whatever `n` makes it.
+        """
+
+        return any(
+            is_machine_float(part)
+            or (isinstance(part, ast.Name) and self.is_double(part.id))
+            for part in ast.walk(node)
+        )
+
+    def looked_at_leaf(self, name: str) -> "str | None":
+        """How a name that is not double-held can still be read as a double.
+
+        "integer" for a machine integer, which converts exactly as Python
+        converts it; the C variable for a plain local or parameter, which
+        is a double when the object in it is an exact float. Reading either
+        runs nothing of the program's, so the slow arm can read it again.
+        """
+
+        if self.current is None or self.boxing or self.at_module_level:
+            return None
+        if self.class_scope and name in self.class_scope[-1][1]:
+            return None
+        if self.is_unboxed(name):
+            return "integer"
+        held = self.reference(name)
+        if held in (f"p_{name}", f"v_{name}"):
+            return held
+        return None
 
     def _double_leaf(self, node: ast.expr) -> bool:
         if isinstance(node, ast.Constant):
             return is_machine_float(node) or is_machine_integer(node)
         if isinstance(node, ast.Name):
-            return self.is_double(node.id)
+            return (
+                self.is_double(node.id)
+                or self.looked_at_leaf(node.id) is not None
+            )
         if isinstance(node, ast.UnaryOp) and isinstance(
             node.op, (ast.UAdd, ast.USub)
         ):
@@ -2229,6 +2383,27 @@ class CApiEmitter:
             # integer: `1` and `1.0` are the same value and different types,
             # and integer division of two ints is not what this is computing.
             return _Machine(None, f"(double)({node.value!r})")
+        if isinstance(node, ast.Name) and not self.is_double(node.id):
+            # Found to be a double by looking. When it is not - an int too
+            # big for a word, an object of some other kind, a name nothing
+            # has bound yet - the flag is off and the slow arm reads it the
+            # ordinary way, with the ordinary errors.
+            kind = self.looked_at_leaf(node.id)
+            assert kind is not None
+            flag = self.temporary_flag()
+            slot = self.real_slot()
+            if kind == "integer":
+                held, _obj, state = self.narrow_slots(node.id)
+                self.emit(f"{flag} = {state};", indent)
+                self.emit(f"if ({flag}) {slot} = (double){held};", indent)
+            else:
+                self.emit(
+                    f"{flag} = {kind} && {self.is_exact_float(kind)};", indent
+                )
+                self.emit(
+                    f"if ({flag}) {slot} = {self.float_value(kind)};", indent
+                )
+            return _Machine(flag, slot)
         if isinstance(node, ast.Name):
             held, _, state = self.double_slots(node.id)
             if node.id not in self.current.certain:
@@ -2239,7 +2414,10 @@ class CApiEmitter:
             if isinstance(node.op, ast.UAdd):
                 return inner
             slot = self.real_slot()
-            self.emit(f"{slot} = -({inner.value});", indent)
+            if inner.flag is None:
+                self.emit(f"{slot} = -({inner.value});", indent)
+            else:
+                self.emit(f"if ({inner.flag}) {slot} = -({inner.value});", indent)
             return _Machine(inner.flag, slot)
         assert isinstance(node, ast.BinOp)
         left = self.double_expression(node.left, indent)
@@ -2295,14 +2473,28 @@ class CApiEmitter:
     def narrow_tree(self, node: ast.expr) -> bool:
         """True when every leaf of this expression is already a machine int."""
 
-        if self.boxing:
+        if self.boxing or not self._narrow_leaves(node):
             return False
+        names = [part.id for part in ast.walk(node) if isinstance(part, ast.Name)]
+        # A name that is only found to be an int when it is looked at may
+        # stand beside a machine integer. On its own it is not worth two
+        # arms: what it makes would be boxed again at once.
+        return all(self.is_unboxed(name) for name in names) or any(
+            self.is_unboxed(name) for name in names
+        )
+
+    def _narrow_leaves(self, node: ast.expr) -> bool:
         if isinstance(node, ast.Constant):
             return is_machine_integer(node)
         if isinstance(node, ast.Name):
-            return self.is_unboxed(node.id)
+            return (
+                self.is_unboxed(node.id)
+                or self.looked_at_int(node.id) is not None
+            )
         if isinstance(node, ast.BinOp) and isinstance(node.op, _MACHINE_OPS):
-            return self.narrow_tree(node.left) and self.narrow_tree(node.right)
+            return self._narrow_leaves(node.left) and self._narrow_leaves(
+                node.right
+            )
         return False
 
     def machine_expression(self, node: ast.expr, indent: int) -> _Machine:
@@ -2319,6 +2511,8 @@ class CApiEmitter:
         assert self.current is not None
         if isinstance(node, ast.Constant):
             return _Machine(None, str(node.value))
+        if isinstance(node, ast.Name) and not self.is_unboxed(node.id):
+            return self.looked_at_machine(node.id, indent)
         if isinstance(node, ast.Name):
             held, _, state = self.narrow_slots(node.id)
             if node.id not in self.current.certain:
@@ -2333,6 +2527,52 @@ class CApiEmitter:
         slot = self.machine_slot()
         self.emit(f"if ({flag}) {{", indent)
         self.machine_operation(node.op, slot, left.value, right.value, flag, indent + 1)
+        self.emit("}", indent)
+        return _Machine(flag, slot)
+
+    def looked_at_machine(self, name: str, indent: int) -> _Machine:
+        """An object-held name as a machine integer, if that is what it is.
+
+        The flag is off for anything else - an int too big for a word, a
+        `bool`, a float, a name nothing has bound - and the slow arm then
+        reads the name the ordinary way, with the ordinary errors.
+
+        A parameter the body never rebinds is looked at once and
+        remembered: `while i < n` asks about `n` every turn, and the answer
+        cannot change.
+        """
+
+        assert self.current is not None
+        held = self.looked_at_int(name)
+        assert held is not None
+        flag = self.temporary_flag()
+        if self.settled_parameter(name):
+            value, seen = f"q_{name}", f"z_{name}"
+            for spelling in (f"long long {value}", f"int {seen}"):
+                if spelling not in self.current.locals:
+                    self.current.locals.append(spelling)
+            # 0: not looked at yet. 1: an int, in `value`. 2: something else.
+            self.emit(f"if (!{seen}) {{", indent)
+            self.emit(f"{seen} = 2;", indent + 1)
+            self.emit(f"if ({self.is_exact_int(held)}) {{", indent + 1)
+            self.emit(f"{value} = PyLong_AsLongLong({held});", indent + 2)
+            self.emit(
+                f"if ({value} == -1 && PyErr_Occurred()) PyErr_Clear(); "
+                f"else {seen} = 1;",
+                indent + 2,
+            )
+            self.emit("}", indent + 1)
+            self.emit("}", indent)
+            self.emit(f"{flag} = ({seen} == 1);", indent)
+            return _Machine(flag, value)
+        slot = self.machine_slot()
+        self.emit(f"{flag} = {held} && {self.is_exact_int(held)};", indent)
+        self.emit(f"if ({flag}) {{", indent)
+        self.emit(f"{slot} = PyLong_AsLongLong({held});", indent + 1)
+        self.emit(
+            f"if ({slot} == -1 && PyErr_Occurred()) {{ PyErr_Clear(); {flag} = 0; }}",
+            indent + 1,
+        )
         self.emit("}", indent)
         return _Machine(flag, slot)
 
@@ -2426,13 +2666,21 @@ class CApiEmitter:
     def narrow_comparison(self, node: ast.expr) -> bool:
         """True for a comparison of two machine integers."""
 
-        return (
+        if self.boxing or not (
             isinstance(node, ast.Compare)
             and len(node.ops) == 1
             and isinstance(node.ops[0], _MACHINE_TESTS)
-            and self.narrow_tree(node.left)
-            and self.narrow_tree(node.comparators[0])
-            and any(isinstance(part, ast.Name) for part in ast.walk(node))
+            and self._narrow_leaves(node.left)
+            and self._narrow_leaves(node.comparators[0])
+        ):
+            return False
+        names = [part.id for part in ast.walk(node) if isinstance(part, ast.Name)]
+        if not names:
+            return False
+        # One machine integer makes it worth it; so does a comparison whose
+        # every name is a parameter looked at once, which then costs nothing.
+        return any(self.is_unboxed(name) for name in names) or all(
+            self.settled_parameter(name) for name in names
         )
 
     def machine_comparison(
@@ -2650,16 +2898,24 @@ class CApiEmitter:
         self.emit(f"Py_DecRef({test});", indent)
         return self.verdict(decision, indent)
 
-    def narrow_assign(self, name: str, value: ast.expr, indent: int) -> bool:
+    def narrow_assign(
+        self, name: str, value: ast.expr, indent: int, slow=None
+    ) -> bool:
         """Bind a name straight from a register, if both ends allow it.
 
         This is where the saving actually lands. An accumulator around a loop
         becomes an add and a store; the same line through the C API is a call,
         a heap allocation and two reference counts, every iteration.
+
+        `slow(indent)` builds the value the ordinary way when the registers
+        do not hold it, for a statement whose ordinary way is not the plain
+        expression: `x += y` lets `x` answer for itself.
         """
 
+        if slow is None:
+            slow = lambda inner: self.expression(value, inner)
         if self.is_double(name) and self.double_tree(value):
-            return self.narrow_double_assign(name, value, indent)
+            return self.narrow_double_assign(name, value, indent, slow)
         if not self.is_unboxed(name):
             return False
         if not self.narrow_tree(value):
@@ -2675,14 +2931,18 @@ class CApiEmitter:
         self.store_machine(name, machine.value, indent + 1)
         self.emit("} else {", indent)
         with self.boxed_only():
-            spelled = self.expression(value, indent + 1)
+            spelled = slow(indent + 1)
         self.store_object(name, spelled, indent + 1)
         self.emit("}", indent)
         return True
 
-    def narrow_double_assign(self, name: str, value: ast.expr, indent: int) -> bool:
+    def narrow_double_assign(
+        self, name: str, value: ast.expr, indent: int, slow=None
+    ) -> bool:
         """`x = <double tree>` straight into the register holding `x`."""
 
+        if slow is None:
+            slow = lambda inner: self.expression(value, inner)
         real = self.double_expression(value, indent)
         if real.flag is None:
             self.store_real(name, real.value, indent)
@@ -2691,7 +2951,7 @@ class CApiEmitter:
         self.store_real(name, real.value, indent + 1)
         self.emit("} else {", indent)
         with self.boxed_only():
-            spelled = self.expression(value, indent + 1)
+            spelled = slow(indent + 1)
         self.store_double_object(name, spelled, indent + 1)
         self.emit("}", indent)
         return True
@@ -6877,11 +7137,15 @@ class CApiEmitter:
             ),
             node,
         )
-        if self.narrow_assign(node.target.id, rewritten, indent):
+        def ordinary(inner: int) -> str:
+            value = self.in_place(node, inner)
+            if value is None:
+                value = self.expression(rewritten, inner)
+            return value
+
+        if self.narrow_assign(node.target.id, rewritten, indent, ordinary):
             return
-        value = self.in_place(node, indent)
-        if value is None:
-            value = self.expression(rewritten, indent)
+        value = ordinary(indent)
         if self.is_unboxed(node.target.id):
             self.store_object(node.target.id, value, indent)
             return
@@ -10177,6 +10441,8 @@ class CApiEmitter:
             out.append(_CRASH_REPORT)
         if self.needs_unbound:
             out.append(_UNBOUND_HELPER)
+        if self.needs_float_reads:
+            out.append(_FLOAT_READS)
         if self.takes_turns:
             out.append(_COLLECTOR_TURN)
         out.append("")
@@ -10213,6 +10479,8 @@ class CApiEmitter:
         out.append(
             "    if (!_py2bin_builtins) { PyErr_Print(); exit(1); }"
         )
+        if self.needs_float_reads:
+            out.append("    _py2bin_find_floats();")
         # An embedded interpreter picks its own stdout encoding, and it is not
         # always UTF-8; a program that prints text outside ASCII would stop
         # with a UnicodeEncodeError that has nothing to do with the program.

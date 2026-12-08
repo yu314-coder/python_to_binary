@@ -25,12 +25,17 @@ which. Mixing them would mean tracking at run time which of the two a slot
 holds, and the payoff for `x` being an int on one path and a float on another
 is not worth a branch on every read.
 
-Narrowing is seeded from float literals and spreads through arithmetic, never
-from inspecting an object. `PyFloat_AsDouble` would happily convert an `int`,
-or anything with `__float__`, and a value that arrived as an `int` and came
-back out as a `float` would be a wrong program - `1` and `1.0` are different
-objects, print differently and hash the same but are not interchangeable in
-`repr`, in JSON, or in a dictionary meant to hold one of them.
+Narrowing is seeded from float literals and spreads through arithmetic. An
+object is never *converted*: `PyFloat_AsDouble` would happily convert an
+`int`, or anything with `__float__`, and a value that arrived as an `int` and
+came back out as a `float` would be a wrong program - `1` and `1.0` are
+different objects, print differently and hash the same but are not
+interchangeable in `repr`, in JSON, or in a dictionary meant to hold one of
+them. An object may be *looked at*, though: one whose type is exactly `float`
+is the double it holds and nothing more, so a name that is seeded with a
+float and then bound to arithmetic on something the compiler cannot type -
+a parameter, an element - keeps its register whenever what arrives is a
+float, and holds the object when it is not.
 """
 
 from __future__ import annotations
@@ -159,6 +164,23 @@ def _narrow(node: ast.expr, doubles: set[str]) -> bool:
     )
 
 
+def _may_be_a_float(node: ast.expr, doubles: set[str]) -> bool:
+    """True for arithmetic with a float on one side and anything on the other.
+
+    `step = 1.0 / n`, `total = total + item`. What it answers is a float
+    whenever the other side is a number, and the compiler cannot know that
+    it is - so the name is held as a double and what is stored in it is
+    looked at: an exact `float` goes in the register, anything else is kept
+    as the object it is.
+    """
+
+    return (
+        isinstance(node, ast.BinOp)
+        and isinstance(node.op, ARITHMETIC)
+        and (_narrow(node.left, doubles) or _narrow(node.right, doubles))
+    )
+
+
 def _floatish(node: ast.expr, doubles: set[str]) -> bool:
     """True when C can compute with this operand directly, float or int."""
 
@@ -211,7 +233,8 @@ def unboxable_locals(body: list[ast.stmt], parameters: set[str]) -> set[str]:
             for name in doubles
             if not sources.bindings.get(name)
             or not all(
-                _narrow(value, doubles) for value in sources.bindings[name]
+                _narrow(value, doubles) or _may_be_a_float(value, doubles)
+                for value in sources.bindings[name]
             )
         }
         if not struck:

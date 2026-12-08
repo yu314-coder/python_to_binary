@@ -68,7 +68,7 @@ them as NUL-terminated blobs in `__TEXT` and passes the pointer. A non-constant
 `cstr` argument is rejected with a source location, because a runtime py2bin
 string is a length-prefixed heap block, not a C string.
 
-Tests: `tests/test_native_extern.py` (native execution gated on
+Tests: the native-extern suite (native execution gated on
 `platform.system()=="Darwin" and platform.machine()=="arm64"`).
 
 ### The CPython C-API surface
@@ -89,7 +89,7 @@ Argument kinds in the whitelist:
 | `cfmt` | a variadic callee's fixed format argument, called with **zero** variadic arguments |
 
 Vetted C-API symbols (all verified present in the interpreter dylib by
-`tests/test_native_capi.py`):
+the test suite):
 
 | import                    | signature                    | result |
 |---------------------------|------------------------------|--------|
@@ -172,7 +172,7 @@ output, the error indicator):
 
 Separately from extern calls, a **pure-Python** helper module still compiles
 natively through the existing function-inlining path, now including the `float`
-value type. `tests/test_native_extern.py::NativeLibraryHelperTests` builds a
+value type. A test builds a
 package whose helper mixes a float computation and an integer loop, imports it
 via a source root, compiles for darwin-arm64, and confirms the native exit code
 matches CPython. The static whole-library audit

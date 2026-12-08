@@ -551,6 +551,13 @@ class Function:
     parameters: int
     stack_slots: int
     operations: list[Operation]
+    # Whether a backend may keep a slot in a register instead of in the
+    # frame. It may when every slot is named only through `SlotAddress`:
+    # then a slot whose address is never used for anything but a load or a
+    # store of one width is a variable nothing else can see. The C front end
+    # lowers that way and says so; a front end that reaches into a frame by
+    # other means leaves this off.
+    register_homes: bool = False
 
 
 @dataclass(slots=True)
@@ -575,6 +582,8 @@ class Module:
     # whether it wants one or not, and a window opening in front of an empty
     # black rectangle is how every program that gets this wrong looks.
     windowed: bool = False
+    # As `Function.register_homes`, for the entry point's own operations.
+    register_homes: bool = False
 
 
 #: The most stack slots one frame may hold. A frame is real OS stack, and the

@@ -304,6 +304,7 @@ def main(
     description: str | None = None,
     app_version: str | None = None,
     copyright: str | None = None,
+    keep_modules: "tuple[str, ...]" = (),
 ) -> int:
     """The three questions, with any of them answered in advance.
 
@@ -418,13 +419,17 @@ def main(
         say(f"  {refused}")
         return 2
     if publisher and not target.startswith("windows-"):
-        # Said rather than dropped: a name somebody chose and cannot find in
-        # what was built looks like a fault in the build.
-        say(
-            f"  {publisher.said()} - these are what a Windows executable "
-            f"says of itself; {target} has nowhere to say them, so they are "
-            f"left out"
-        )
+        from .icons import where_it_is_said
+
+        # A Python program built for a Mac comes out as a .app, which has an
+        # Info.plist; a C program comes out as a bare executable.
+        bundled = program.suffix not in _SOURCE_SUFFIXES
+        can_say, why = where_it_is_said(publisher, target, bundled)
+        if not can_say:
+            # Said rather than dropped: a name somebody chose and cannot find
+            # in what was built looks like a fault in the build.
+            say(f"  {why}, so they are left out")
+            publisher = None
 
     if program.suffix in _SOURCE_SUFFIXES:
         return _build_c(
@@ -571,6 +576,12 @@ def main(
             arguments += ["--icon", str(icon)]
         if publisher and windows:
             arguments += publisher.arguments()
+        elif publisher:
+            # Frozen for anything else it is one executable, not a bundle.
+            from .icons import where_it_is_said
+
+            say(f"  {where_it_is_said(publisher, target, False)[1]}, so "
+                f"they are left out")
         arguments += ["-o", str(output)]
 
         say(f"\nFreezing {output.name} for {target}.")
@@ -631,8 +642,12 @@ def main(
         arguments.append("--onefile")
     if icon is not None:
         arguments += ["--icon", str(icon)]
-    if publisher and windows:
+    if publisher:
         arguments += publisher.arguments()
+    for module in keep_modules:
+        # What the program imports by a name it builds as it runs, which the
+        # walk behind --prune-unused cannot read out of the source.
+        arguments += ["--keep-module", module]
     for path in carried:
         arguments += ["--include", str(path)]
     for path in native:

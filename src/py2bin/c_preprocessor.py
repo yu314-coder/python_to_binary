@@ -3758,8 +3758,7 @@ static size_t __py2bin_heap_base = 0;
    they go: a program that builds strings in a loop ran the arena dry. */
 #define __PY2BIN_HEAP_CLASSES 64
 static size_t __py2bin_heap_free[64];
-static long __py2bin_heap_ticket = 0;
-static long __py2bin_heap_serving = 0;
+static long __py2bin_heap_held = 0;
 #define __PY2BIN_BLOCK_LIVE ((size_t)0x70793262696e4cULL)
 #define __PY2BIN_BLOCK_FREE ((size_t)0x70793262696e46ULL)
 
@@ -3779,27 +3778,28 @@ static size_t __py2bin_heap_class_of(size_t __n) {
 }
 
 /* The lists are shared by every thread, so they are reached under a lock: a
-   ticket, taken with an add, and a wait until it is the one being served.
-   Held only while a list is read or written. Not a lock taken by adding one
-   and giving it back on finding it held - under four threads that never
-   settled, each one's attempt keeping the count from the zero the next one
-   was waiting to see. */
+   word that is swapped for a one, and held by whoever got a zero back. Held
+   only while a list is read or written, and given back by swapping the zero
+   in again.
+
+   Somebody waiting reads the word until it is zero and only then tries the
+   swap. Waiting with the swap itself wrote the word on every turn, and on
+   ARM64 each of those writes broke the exclusive reservation of the thread
+   trying to give the lock back: four threads took six seconds over eight
+   thousand allocations.
+
+   It was a ticket and a counter of whose turn it was, which is three atomic
+   steps to take and give where this is two - and an allocation that takes a
+   block and gives it back did that twice. Nothing here needs turns to be
+   taken in order. */
 static void __py2bin_heap_take(void) {
-    long __mine;
-    __mine = __py2bin_atomic_add(&__py2bin_heap_ticket, 1);
-    /* Waited for by reading, and confirmed once with the atomic add, which is
-       what orders the reads of the lists after it. Waiting with the add
-       itself wrote the word on every turn, and on ARM64 each of those writes
-       broke the exclusive reservation of the thread trying to hand the lock
-       on: four threads took six seconds over eight thousand allocations. */
-    for (;;) {
-        while (*(volatile long *)&__py2bin_heap_serving != __mine) { }
-        if (__py2bin_atomic_add(&__py2bin_heap_serving, 0) == __mine) return;
+    while (__py2bin_atomic_swap(&__py2bin_heap_held, 1) != 0) {
+        while (*(volatile long *)&__py2bin_heap_held != 0) { }
     }
 }
 
 static void __py2bin_heap_give(void) {
-    __py2bin_atomic_add(&__py2bin_heap_serving, 1);
+    __py2bin_atomic_swap(&__py2bin_heap_held, 0);
 }
 
 /* The bump moves with an atomic add, so two callers are handed two blocks
@@ -3818,7 +3818,12 @@ void *malloc(size_t __n) {
     size_t __size;
     size_t __i;
     size_t *__head;
-    if ((size_t)__py2bin_atomic_add((long *)&__py2bin_heap_end, 0) == 0) {
+    /* Looked at plainly first, and atomically only while it is still zero:
+       once the end is published it never changes, and the one who published
+       it did so with a releasing store, after the base and the bump were
+       written. */
+    if (*(volatile size_t *)&__py2bin_heap_end == (size_t)0
+        && (size_t)__py2bin_atomic_add((long *)&__py2bin_heap_end, 0) == 0) {
         if (__py2bin_atomic_add((long *)&__py2bin_heap_claimed, 1) == 0) {
             __py2bin_heap_bump = (size_t)__py2bin_arena();
             __py2bin_heap_base = __py2bin_heap_bump;
@@ -3836,8 +3841,14 @@ void *malloc(size_t __n) {
     __n = (__n + (size_t)15) & ~(size_t)15;
     if (__n == (size_t)0) __n = (size_t)16;
     if (__n > (size_t)__PY2BIN_ARENA_BYTES) return NULL;
-    __class = __py2bin_heap_class_of(__n);
-    __size = __py2bin_heap_class_size(__class);
+    if (__n <= (size_t)128) {
+        /* Sixteen bytes a step: the class is the size, counted in steps. */
+        __class = __n / (size_t)16 - (size_t)1;
+        __size = __n;
+    } else {
+        __class = __py2bin_heap_class_of(__n);
+        __size = __py2bin_heap_class_size(__class);
+    }
     __py2bin_heap_take();
     __p = __py2bin_heap_free[__class];
     if (__p != (size_t)0) {
@@ -3847,9 +3858,13 @@ void *malloc(size_t __n) {
     if (__p != (size_t)0) {
         /* Cleared, as a block fresh from the arena is: storage handed out
            here has always come back zeroed, and nothing is lost by a block
-           given back a second time keeping that. */
-        for (__i = (size_t)0; __i < __size; __i++)
-            ((unsigned char *)(__p + (size_t)16))[__i] = 0;
+           given back a second time keeping that. A word at a time - every
+           class is a whole number of them, and a block is aligned for one. */
+        __head = (size_t *)(__p + (size_t)16);
+        for (__i = (size_t)0; __i < __size; __i += (size_t)8) {
+            *__head = (size_t)0;
+            __head = __head + 1;
+        }
     } else {
         /* Taken first and checked after. The other order is a read of the
            bump, a comparison, and then a write - and between the read and

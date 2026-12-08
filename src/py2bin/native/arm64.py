@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import struct
+import threading
 from dataclasses import dataclass, field
 
 from .ir import (
@@ -448,14 +449,19 @@ def _external_call(
     # when the call is made. Rounded to 16 because sp has to be.
     outgoing = (len(on_the_stack) * 8 + 15) & ~15
 
-    for argument, (is_float, _register) in zip(expression.arguments, plan):
+    in_place = not on_the_stack and _arguments_in_registers(
+        words, expression.arguments, slot_base, refs
+    )
+    for argument, (is_float, _register) in zip(
+        () if in_place else expression.arguments, plan
+    ):
         if is_float:
             _float_expression(words, argument, slot_base, refs)  # arg -> d0
             words.extend((_sub_sp(16), 0xFD0003E0))  # str d0, [sp]
         else:
             _expression(words, argument, slot_base, refs)  # arg -> x0
             words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
-    parked = 16 * len(expression.arguments)
+    parked = 0 if in_place else 16 * len(expression.arguments)
     words.extend(_frame_sub(outgoing))
 
     # Argument `position` was parked at [sp + outgoing + (last - position)*16]:
@@ -465,7 +471,7 @@ def _external_call(
         _stack_move(
             words, outgoing + (last - position) * 16, cell * 8
         )
-    for position, (is_float, register) in enumerate(plan):
+    for position, (is_float, register) in enumerate(() if in_place else plan):
         if register is None:
             continue
         where = (outgoing + (last - position) * 16) // 8
@@ -514,6 +520,44 @@ ARM64_ARGUMENT_REGISTERS = 8
 _EPILOGUE = "\0epilogue"
 
 
+def _arguments_in_registers(
+    words: list[int], arguments, slot_base: int, refs
+) -> bool:
+    """Put up to eight integer arguments in X0-X7; False if that is not it.
+
+    Every argument used to be worked out, pushed, and popped into its
+    register once all were done, because working out one can use any
+    register. Most arguments are a variable or a constant, though, and
+    those can be loaded straight into place after the last one that needs
+    working out. The order things are evaluated in does not change: what is
+    worked out is still worked out left to right, and what is merely read
+    was always read after it.
+    """
+
+    count = len(arguments)
+    if count > ARM64_ARGUMENT_REGISTERS or any(
+        is_float_expression(argument) for argument in arguments
+    ):
+        return False
+    arguments = [_plain(argument) for argument in arguments]
+    last = -1
+    for index, argument in enumerate(arguments):
+        if not _leaf(argument, slot_base):
+            last = index
+    for index in range(last):
+        _expression(words, arguments[index], slot_base, refs)
+        words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+    if last >= 0:
+        _expression(words, arguments[last], slot_base, refs)
+        if last:
+            words.append(0xAA0003E0 | last)  # mov x<last>, x0
+    for index in reversed(range(max(last, 0))):
+        words.append(0xF84107E0 | index)  # ldr x<index>, [sp], #16
+    for index in range(last + 1, count):
+        _leaf_into(words, arguments[index], slot_base, index)
+    return True
+
+
 def _internal_call(
     words: list[int], expression: "Call", slot_base: int, refs: "_Refs | None"
 ) -> None:
@@ -533,6 +577,10 @@ def _internal_call(
             "encode_linux"
         )
     count = len(expression.arguments)
+    if _arguments_in_registers(words, expression.arguments, slot_base, refs):
+        refs.calls.append((len(words), expression.name))
+        words.append(0)  # bl <function> (patched once every body is placed)
+        return
     # Every argument is evaluated left to right into its own 16-byte cell
     # first, so a later argument (which may itself contain a call) cannot
     # clobber an earlier result.
@@ -582,6 +630,10 @@ def _indirect_call(
     count = len(expression.arguments)
     _expression(words, expression.target, slot_base, refs)  # target -> x0
     words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+    if _arguments_in_registers(words, expression.arguments, slot_base, refs):
+        words.append(0xF84107F0)  # ldr x16, [sp], #16
+        words.append(0xD63F0200)  # blr x16
+        return
     for argument in expression.arguments:
         _expression(words, argument, slot_base, refs)  # arg -> x0
         words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
@@ -611,19 +663,745 @@ def _indirect_call(
         words.extend(_frame_add(area + spilled))
 
 
+#: Where one operand waits while the other is worked out, when working the
+#: other out calls nothing. X10-X15 are scratch in every ABI this backend
+#: writes for, and nothing else here touches them: X0 is the result, X1 the
+#: second operand, X2-X9 carry call and syscall values, X16 and X17 are the
+#: linker's and the far-frame base. One register for each level of nesting;
+#: an expression nested deeper than this goes to the stack as it always did.
+_HELD = (10, 11, 12, 13, 14, 15)
+
+def _plain(expression):
+    """`expression` without a narrowing that leaves it as it was.
+
+    `(int)x` where `x` is an `int` variable is written as a load inside a
+    pair of shifts. The shifts change nothing, and with them gone what is
+    left is a plain load, which can go straight into any register.
+    """
+
+    while (
+        isinstance(expression, IntBinary)
+        and isinstance(expression.right, IntConstant)
+        and (expression.operator, expression.right.value) in _NARROWED
+        and isinstance(expression.left, IntBinary)
+        and expression.left.operator == "lshift"
+        and expression.left.right == expression.right
+        and _already_narrow(
+            expression.left.left, expression.operator, expression.right.value
+        )
+    ):
+        expression = expression.left.left
+    return expression
+
+
+def _leaf(expression, slot_base: int) -> bool:
+    """Whether this can be put straight into any register, in one step.
+
+    A constant, a slot, a slot's address - and a variable of this frame,
+    which the C front end reads through its address but which is one load
+    off X29 all the same.
+    """
+
+    if isinstance(expression, (IntConstant, IntLoad, SlotAddress)):
+        return True
+    return (
+        isinstance(expression, HeapLoad)
+        and (expression.size, bool(expression.signed)) in _ARM64_LOADS
+        and (
+            _home(expression.address) is not None
+            or _in_this_frame(expression.address, expression.size, slot_base)
+            is not None
+        )
+    )
+
+#: id(expression) -> (expression, whether it is simple). The expression is
+#: kept so that its id cannot be handed to another object while the answer
+#: is remembered.
+_SIMPLE: dict = {}
+
+
+def _simple(expression) -> bool:
+    """Whether working this out calls nothing.
+
+    That is what lets another value wait in a register across it: what is
+    simple uses X0-X2 and D0-D1, and the waiting registers of the levels
+    below its own. A call may use every scratch register.
+    """
+
+    known = _SIMPLE.get(id(expression))
+    if known is not None and known[0] is expression:
+        return known[1]
+    if isinstance(
+        expression,
+        (IntConstant, IntLoad, SlotAddress, GlobalAddress, FunctionAddress,
+         CStringConstant),
+    ):
+        answer = True
+    elif isinstance(expression, IntUnary):
+        answer = _simple(expression.operand)
+    elif isinstance(expression, (IntBinary, IntCompare)):
+        answer = _simple(expression.left) and _simple(expression.right)
+    elif isinstance(expression, HeapLoad):
+        answer = _simple(expression.address)
+    elif isinstance(expression, (FloatConstant, FloatLoad)):
+        answer = True
+    elif isinstance(expression, FloatUnary):
+        answer = _simple(expression.operand)
+    elif isinstance(expression, (FloatBinary, FloatCompare)):
+        answer = _simple(expression.left) and _simple(expression.right)
+    elif isinstance(expression, (IntToFloat, BitsFloat, FloatToInt, FloatBits)):
+        answer = _simple(expression.value)
+    else:
+        answer = False
+    if len(_SIMPLE) > 200_000:
+        _SIMPLE.clear()
+    _SIMPLE[id(expression)] = (expression, answer)
+    return answer
+
+
+
+
+class _Written(threading.local):
+    """What is true of the body one thread is writing.
+
+    Two programs can be compiled at once, a thread each, and what is known
+    of one body - where its last label fell, which slots live in registers -
+    is not true of the other's. Kept in the module, one thread's label was
+    forgotten when another's was noted, and a load was taken from a store
+    that a jump could arrive after.
+    """
+
+    def __init__(self) -> None:
+        # The list of words a label was last put in, and how long it was
+        # then. A label is somewhere control arrives from elsewhere, so what
+        # the word before it left in a register is not known after it.
+        self.labelled: list = [None, -1]
+        self.homes: "dict[int, int]" = {}
+        # slot -> D register, for a slot that only ever holds a double.
+        self.float_homes: "dict[int, int]" = {}
+
+
+_WRITING = _Written()
+
+
+def _label_here(words: list[int]) -> None:
+    _WRITING.labelled[0] = words
+    _WRITING.labelled[1] = len(words)
+
+
+def _follows(words: list[int], instruction: "list[int]") -> bool:
+    """Whether the word just written is this one, with no label between."""
+
+    return (
+        len(instruction) == 1
+        and bool(words)
+        and words[-1] == instruction[0]
+        and not (_WRITING.labelled[0] is words and _WRITING.labelled[1] == len(words))
+    )
+
+
+def _load_slot(words: list[int], slot: int, slot_base: int, rt: int) -> None:
+    """ldr x<rt>, [slot] - unless X0 was stored there the word before.
+
+    A statement's value is put in a slot of its own and read back by the
+    next thing that uses it, usually at once: `str x0, [slot]` then
+    `ldr x0, [slot]`. The value is still in X0.
+    """
+
+    home = _WRITING.homes.get(slot) if _WRITING.homes else None
+    if home is not None:
+        store = 0xAA0003E0 | home  # mov x<home>, x0
+        if words and words[-1] == store and not (
+            _WRITING.labelled[0] is words and _WRITING.labelled[1] == len(words)
+        ):
+            # Just put there from X0, which still holds it.
+            if rt:
+                words.append(0xAA0003E0 | rt)  # mov x<rt>, x0
+            return
+        words.append(0xAA0003E0 | (home << 16) | rt)  # mov x<rt>, x<home>
+        return
+    if _follows(words, _slot_instruction(False, slot, slot_base, 0)):
+        if rt:
+            words.append(0xAA0003E0 | rt)  # mov x<rt>, x0
+        return
+    words.extend(_slot_instruction(True, slot, slot_base, rt))
+
+
+def _store_slot(words: list[int], slot: int, slot_base: int, rt: int = 0) -> None:
+    """str x<rt>, [slot] - or into the register the slot lives in."""
+
+    home = _WRITING.homes.get(slot) if _WRITING.homes else None
+    if home is not None:
+        words.append(0xAA0003E0 | (rt << 16) | home)  # mov x<home>, x<rt>
+        return
+    words.extend(_slot_instruction(False, slot, slot_base, rt))
+
+
+def _leaf_into(words: list[int], expression, slot_base: int, rt: int) -> None:
+    """Place what `_leaf` said yes to in X<rt>."""
+
+    if isinstance(expression, IntConstant):
+        words.extend(_mov(rt, expression.value))
+    elif isinstance(expression, IntLoad):
+        _load_slot(words, expression.slot, slot_base, rt)
+    elif isinstance(expression, HeapLoad) and _home(expression.address) is not None:
+        words.append(
+            _from_home(
+                _home(expression.address),
+                expression.size,
+                bool(expression.signed),
+                rt,
+            )
+        )
+    elif isinstance(expression, HeapLoad):
+        scaled = _in_this_frame(expression.address, expression.size, slot_base)
+        words.append(
+            _ARM64_LOADS[expression.size, bool(expression.signed)]
+            | (scaled << 10)
+            | (29 << 5)
+            | rt
+        )
+    elif rt == 0:
+        words.extend(_slot_address(expression.slot, slot_base))
+    else:
+        offset = slot_base + expression.slot * 8
+        if offset < 0:
+            raise ValueError("ARM64 native variable is outside stack-slot range")
+        if offset <= 0xFFF:
+            # add x<rt>, x29, #offset
+            words.append(0x91000000 | (offset << 10) | (29 << 5) | rt)
+        else:
+            # mov x<rt>, #offset; add x<rt>, x29, x<rt>
+            words.extend(_mov(rt, offset))
+            words.append(0x8B000000 | (rt << 16) | (29 << 5) | rt)
+
+
+def _two_operands(
+    words: list[int], expression, slot_base: int, refs, depth: int,
+    immediate=None,
+) -> "int | None":
+    """Left operand in X0 and right in X1 - or right as an immediate.
+
+    `immediate` is asked whether the right operand, when it is a constant,
+    can be written into the instruction itself; if it says yes, only X0 is
+    loaded and the constant is returned.
+
+    Operands went through the stack: push the left, work out the right, pop.
+    That is five instructions and two memory accesses around every operator,
+    and most right operands are a constant or a variable, which can simply
+    be loaded into X1 after the left is in X0.
+    """
+
+    left, right = _plain(expression.left), _plain(expression.right)
+    if _leaf(right, slot_base):
+        _expression(words, left, slot_base, refs, depth)
+        if (
+            immediate is not None
+            and isinstance(right, IntConstant)
+            and immediate(right.value)
+        ):
+            return right.value
+        _leaf_into(words, right, slot_base, 1)
+        return None
+    if _leaf(left, slot_base) and _simple(right):
+        # Nothing the right does can change what the left reads, so it does
+        # not matter that the left is read second.
+        _expression(words, right, slot_base, refs, depth)
+        words.append(0xAA0003E1)  # mov x1, x0
+        _leaf_into(words, left, slot_base, 0)
+        return None
+    if depth < len(_HELD) and _simple(right):
+        held = _HELD[depth]
+        _expression(words, left, slot_base, refs, depth)
+        words.append(0xAA0003E0 | held)  # mov x<held>, x0
+        _expression(words, right, slot_base, refs, depth + 1)
+        words.append(0xAA0003E1)  # mov x1, x0
+        words.append(0xAA0003E0 | (held << 16))  # mov x0, x<held>
+        return None
+    _expression(words, left, slot_base, refs, depth)
+    words.extend((_sub_sp(16), 0xF90003E0))  # push x0 in a 16-byte slot
+    _expression(words, right, slot_base, refs, depth)
+    words.extend((0xAA0003E1, 0xF94003E0, 0x910043FF))  # x1=x0; pop x0
+    return None
+
+
+def _fits_twelve_bits(value: int) -> bool:
+    return 0 <= value <= 0xFFF
+
+
+def _compare(
+    words: list[int], expression, slot_base: int, refs, depth: int
+) -> None:
+    """Set the flags for an IntCompare's two operands."""
+
+    constant = _two_operands(
+        words, expression, slot_base, refs, depth, _fits_twelve_bits
+    )
+    if constant is None:
+        words.append(0xEB01001F)  # cmp x0, x1
+    else:
+        words.append(0xF100001F | (constant << 10))  # cmp x0, #constant
+
+
+#: `(x << n) >> n` is how a value is cut to a narrower width, and it is
+#: written around nearly every `int` operation. Each is one instruction.
+_NARROWED = {
+    ("rshift", 32): 0x93407C00,  # sxtw x0, w0
+    ("rshift", 48): 0x93403C00,  # sxth x0, w0
+    ("rshift", 56): 0x93401C00,  # sxtb x0, w0
+    ("urshift", 32): 0x2A0003E0,  # mov w0, w0  (clears the upper half)
+    ("urshift", 48): 0x92403C00,  # and x0, x0, #0xffff
+    ("urshift", 56): 0x92401C00,  # and x0, x0, #0xff
+}
+
+
+#: The registers a variable can live in for the length of a function. They
+#: are callee-saved in every ABI this backend writes for, so a call leaves
+#: them alone - and a function that uses one saves and restores it. X28 is
+#: not among them: it may hold the static base.
+_HOME_REGISTERS = (19, 20, 21, 22, 23, 24, 25, 26, 27)
+
+#: `_WRITING.homes` is slot -> register for the body being written: empty
+#: for a body whose front end did not say its slots may be kept in registers.
+
+
+def _walk(node, parent, found) -> None:
+    """Call `found(node, parent)` on every IR node under `node`."""
+
+    found(node, parent)
+    for name in getattr(type(node), "__slots__", ()):
+        value = getattr(node, name)
+        if isinstance(value, tuple):
+            for item in value:
+                if hasattr(type(item), "__slots__"):
+                    _walk(item, node, found)
+        elif hasattr(type(value), "__slots__"):
+            _walk(value, node, found)
+
+
+#: Where a double lives for the length of a function. The low half of
+#: D8-D15 is callee-saved, as X19-X27 are.
+_FLOAT_HOME_REGISTERS = (8, 9, 10, 11, 12, 13, 14, 15)
+
+
+def _reads_a_double(node, parent, grand) -> bool:
+    """Whether this use of a slot's address reads or writes a whole double."""
+
+    if isinstance(parent, HeapLoad):
+        return (
+            parent.size == 8
+            and isinstance(grand, BitsFloat)
+            and grand.size == 8
+            and grand.value is parent
+        )
+    if isinstance(parent, HeapStore) and parent.size == 8:
+        value = _plain(parent.value)
+        return isinstance(value, FloatBits) and value.size == 8
+    return False
+
+
+def _walk_with_grandparent(node, parent, grand, found) -> None:
+    found(node, parent, grand)
+    for name in getattr(type(node), "__slots__", ()):
+        value = getattr(node, name)
+        if isinstance(value, tuple):
+            for item in value:
+                if hasattr(type(item), "__slots__"):
+                    _walk_with_grandparent(item, node, parent, found)
+        elif hasattr(type(value), "__slots__"):
+            _walk_with_grandparent(value, node, parent, found)
+
+
+def _homes_for(
+    operations, parameters: int
+) -> "tuple[dict[int, int], dict[int, int]]":
+    """Which slots of this body can live in a register, and which register.
+
+    A slot can when its address is used for nothing but loads and stores of
+    one width, written right there: then no pointer to it exists and nothing
+    reads it at another width. A slot named by number is the same thing at
+    the full width. That is what an ordinary local variable, a parameter or
+    a statement's own temporary looks like once the C front end has lowered
+    it, and keeping one in memory makes every use of it a load and every
+    change a store - a loop counter goes through memory twice a turn, and
+    the processor has to wait for it each time.
+
+    There are nine registers, and two slots share one when they are never
+    alive together. A slot is alive from the first operation that names it
+    to the last, and through the whole of any loop that span touches: a
+    jump back is the only way to reach an earlier operation, so nothing can
+    get from one use to another by a path that leaves the span. When more
+    are alive at once than there are registers, the ones used least stay in
+    the frame - counting a use inside a loop as eight outside it, and a
+    variable above a temporary, since a variable is what carries a value
+    round a loop.
+
+    A slot that is only ever read and written as a double goes in a D
+    register instead - the second dictionary answered. In an X register it
+    was the right bits in the wrong place: every use moved it across to the
+    floating-point side and every change moved it back, and that crossing
+    is slower than the arithmetic it was for.
+    """
+
+    at = {
+        operation.name: index
+        for index, operation in enumerate(operations)
+        if isinstance(operation, Label)
+    }
+    loops: "list[tuple[int, int]]" = []
+    depth = [0] * (len(operations) + 1)
+    for index, operation in enumerate(operations):
+        if isinstance(operation, (Jump, JumpIfFalse)):
+            start = at.get(operation.target)
+            if start is not None and start <= index:
+                loops.append((start, index))
+                depth[start] += 1
+                depth[index + 1] -= 1
+    weight: "dict[int, int]" = {}
+    widths: "dict[int, set[int]]" = {}
+    first: "dict[int, int]" = {}
+    last: "dict[int, int]" = {}
+    refused: "set[int]" = set()
+    kinds: "dict[int, set[str]]" = {}
+    nesting = 0
+    for index, operation in enumerate(operations):
+        nesting += depth[index]
+        worth = 8 ** min(nesting, 4)
+
+        def used(slot: int, width: int, value: int) -> None:
+            weight[slot] = weight.get(slot, 0) + value
+            widths.setdefault(slot, set()).add(width)
+            first.setdefault(slot, index)
+            last[slot] = index
+
+        def found(node, parent, grand) -> None:
+            if isinstance(node, SlotAddress):
+                if isinstance(parent, (HeapLoad, HeapStore)) and (
+                    parent.address is node
+                    and parent.size in (1, 2, 4, 8)
+                ):
+                    used(node.slot, parent.size, worth * 4)
+                    kinds.setdefault(node.slot, set()).add(
+                        "double" if _reads_a_double(node, parent, grand) else "word"
+                    )
+                else:
+                    # Its address goes somewhere: it has to have one.
+                    refused.add(node.slot)
+                return
+            for name in getattr(type(node), "__slots__", ()):
+                if not name.endswith("slot"):
+                    continue
+                slot = getattr(node, name)
+                if name == "dest_slot" or isinstance(
+                    node, (IntLoad, Store, FloatLoad, FloatStore)
+                ):
+                    # Named by number: the whole cell, read or written
+                    # through `_load_slot` and `_store_slot`.
+                    used(slot, 8, worth)
+                    kinds.setdefault(slot, set()).add(
+                        "double"
+                        if isinstance(node, (FloatLoad, FloatStore))
+                        else "word"
+                    )
+                else:
+                    # Something that works on the frame itself - the
+                    # program's arguments, the heap's own bookkeeping.
+                    refused.add(slot)
+
+        _walk_with_grandparent(operation, None, None, found)
+
+    spans: "list[tuple[int, int, int]]" = []
+    float_spans: "list[tuple[int, int, int]]" = []
+    for slot, count in weight.items():
+        if slot in refused or len(widths[slot]) != 1:
+            continue
+        # A parameter arrives in a register and would be stored once;
+        # anything else has to be used enough to pay for the save.
+        if count < 3 and slot >= parameters:
+            continue
+        low = -1 if slot < parameters else first[slot]
+        high = last[slot]
+        grown = True
+        while grown:
+            grown = False
+            for start, end in loops:
+                if start <= high and end >= low and (start < low or end > high):
+                    low, high = min(low, start), max(high, end)
+                    grown = True
+        if kinds.get(slot) == {"double"}:
+            float_spans.append((low, high, slot))
+        else:
+            spans.append((low, high, slot))
+
+    def placed(spans, registers) -> "dict[int, int]":
+        spans.sort()
+        homes: "dict[int, int]" = {}
+        free = list(reversed(registers))
+        alive: "list[tuple[int, int]]" = []  # (where it ends, slot)
+        for low, high, slot in spans:
+            for ended in [entry for entry in alive if entry[0] < low]:
+                alive.remove(ended)
+                free.append(homes[ended[1]])
+            if free:
+                homes[slot] = free.pop()
+                alive.append((high, slot))
+                continue
+            # None left: the least used of those alive, this one included,
+            # stays in the frame.
+            least = min(alive, key=lambda entry: weight[entry[1]])
+            if weight[least[1]] < weight[slot]:
+                alive.remove(least)
+                homes[slot] = homes.pop(least[1])
+                alive.append((high, slot))
+        return homes
+
+    return placed(spans, _HOME_REGISTERS), placed(float_spans, _FLOAT_HOME_REGISTERS)
+
+
+def _home(address) -> "int | None":
+    """The register this address's variable lives in, if it lives in one."""
+
+    if _WRITING.homes and isinstance(address, SlotAddress):
+        return _WRITING.homes.get(address.slot)
+    return None
+
+
+def _from_home(home: int, size: int, signed: bool, rt: int) -> int:
+    """The instruction that reads a `size`-byte variable out of its register.
+
+    The register holds what was last stored, whole; a narrower variable is
+    cut to its width as it is read, the way a load from memory would.
+    """
+
+    if size == 8:
+        return 0xAA0003E0 | (home << 16) | rt  # mov x<rt>, x<home>
+    if size == 4 and not signed:
+        return 0x2A0003E0 | (home << 16) | rt  # mov w<rt>, w<home>
+    return {
+        (4, True): 0x93407C00,  # sxtw
+        (2, True): 0x93403C00,  # sxth
+        (1, True): 0x93401C00,  # sxtb
+        (2, False): 0x92403C00,  # and x<rt>, x<home>, #0xffff
+        (1, False): 0x92401C00,  # and x<rt>, x<home>, #0xff
+    }[size, bool(signed)] | (home << 5) | rt
+
+
+def _already_narrow(expression, operator: str, shift: int) -> bool:
+    """Whether `expression` is already what `(x << shift) >> shift` makes it.
+
+    A load of that width, extended the same way, is; so is the same
+    narrowing written twice, which is what `(int)(a + b)` comes to when the
+    sum was an `int` already.
+    """
+
+    if isinstance(expression, HeapLoad):
+        return (
+            expression.size * 8 <= 64 - shift
+            and bool(expression.signed) == (operator == "rshift")
+        )
+    return (
+        isinstance(expression, IntBinary)
+        and expression.operator == operator
+        and expression.right == IntConstant(shift)
+        and isinstance(expression.left, IntBinary)
+        and expression.left.operator == "lshift"
+        and expression.left.right == expression.right
+    )
+
+
+def _float_home(expression) -> "int | None":
+    """The D register `expression` is, when it is a double living in one."""
+
+    homes = _WRITING.float_homes
+    if not homes:
+        return None
+    if isinstance(expression, FloatLoad):
+        return homes.get(expression.slot)
+    if (
+        isinstance(expression, BitsFloat)
+        and expression.size == 8
+        and isinstance(expression.value, HeapLoad)
+        and expression.value.size == 8
+        and isinstance(expression.value.address, SlotAddress)
+    ):
+        return homes.get(expression.value.address.slot)
+    return None
+
+
+def _immediate_doubles() -> "dict[int, int]":
+    """bits of a double -> the eight bits `fmov d, #imm` spells it with."""
+
+    table = {}
+    for imm8 in range(256):
+        sign, b6, low = imm8 >> 7, (imm8 >> 6) & 1, imm8 & 0x3F
+        exponent = ((b6 ^ 1) << 10) | ((0xFF if b6 else 0) << 2) | (low >> 4)
+        table[(sign << 63) | (exponent << 52) | ((low & 0xF) << 48)] = imm8
+    return table
+
+
+_IMMEDIATE_DOUBLES = _immediate_doubles()
+
+
+def _float_constant(words: list[int], value: float, rd: int) -> None:
+    """Put a constant double in D<rd>. X0 is used when it has to be."""
+
+    bits = _float_bits(value)
+    if bits == 0:
+        words.append(0x6F00E400 | rd)  # movi d<rd>, #0
+    elif bits in _IMMEDIATE_DOUBLES:
+        # fmov d<rd>, #imm
+        words.append(0x1E601000 | (_IMMEDIATE_DOUBLES[bits] << 13) | rd)
+    else:
+        words.extend(_mov(0, bits))
+        words.append(0x9E670000 | rd)  # fmov d<rd>, x0
+
+
+def _two_floats(
+    words: list[int], expression, slot_base: int, refs, depth: int
+) -> "tuple[int, int]":
+    """The D registers the left and right operands are in.
+
+    Usually D0 and D1, as `_two_operands` does for X. An operand that is a
+    double living in a register is used from there and not copied: nothing
+    working out the other operand can change it, since a variable changes
+    only between statements.
+    """
+
+    left, right = expression.left, expression.right
+    left_home, right_home = _float_home(left), _float_home(right)
+    if right_home is not None:
+        if left_home is not None:
+            return left_home, right_home
+        _float_expression(words, left, slot_base, refs, depth)
+        return 0, right_home
+    if left_home is not None:
+        if isinstance(right, FloatConstant):
+            _float_constant(words, right.value, 1)
+            return left_home, 1
+        _float_expression(words, right, slot_base, refs, depth)
+        return left_home, 0
+    if isinstance(left, FloatConstant) and not isinstance(right, FloatConstant):
+        # A constant is the same whenever it is written down, so the other
+        # operand is worked out first and nothing has to wait for it.
+        _float_expression(words, right, slot_base, refs, depth)
+        _float_constant(words, left.value, 1)
+        return 1, 0
+    _two_floats_in_d0_d1(words, expression, slot_base, refs, depth)
+    return 0, 1
+
+
+def _two_floats_in_d0_d1(
+    words: list[int], expression, slot_base: int, refs, depth: int
+) -> None:
+    """Left operand in D0 and right in D1."""
+
+    left, right = expression.left, expression.right
+    if isinstance(right, FloatLoad) and _WRITING.homes.get(right.slot) is not None:
+        _float_expression(words, left, slot_base, refs, depth)
+        words.append(0x9E670001 | (_WRITING.homes[right.slot] << 5))  # fmov d1, x<home>
+        return
+    if isinstance(right, FloatLoad):
+        _float_expression(words, left, slot_base, refs, depth)
+        offset = slot_base + right.slot * 8
+        words.extend(_frame_reference(offset, 0xFD400000, 1))  # ldr d1, [slot]
+        return
+    if (
+        isinstance(right, BitsFloat)
+        and right.size == 8
+        and isinstance(right.value, HeapLoad)
+        and right.value.size == 8
+        and _home(right.value.address) is None
+        and _in_this_frame(right.value.address, 8, slot_base) is not None
+    ):
+        # A double that is a variable of this frame.
+        _float_expression(words, left, slot_base, refs, depth)
+        scaled = _in_this_frame(right.value.address, 8, slot_base)
+        words.append(0xFD400001 | (scaled << 10) | (29 << 5))  # ldr d1, [x29, #]
+        return
+    if isinstance(right, FloatConstant):
+        _float_expression(words, left, slot_base, refs, depth)
+        _float_constant(words, right.value, 1)
+        return
+    if depth < len(_HELD) and _simple(right):
+        held = 16 + depth  # d16-d31 are scratch
+        _float_expression(words, left, slot_base, refs, depth)
+        words.append(0x1E604000 | held)  # fmov d<held>, d0
+        _float_expression(words, right, slot_base, refs, depth + 1)
+        words.append(0x1E604001)  # fmov d1, d0
+        words.append(0x1E604000 | (held << 5))  # fmov d0, d<held>
+        return
+    _float_expression(words, left, slot_base, refs, depth)
+    words.extend((_sub_sp(16), 0xFD0003E0))  # str d0, [sp]
+    _float_expression(words, right, slot_base, refs, depth)
+    # fmov d1,d0; ldr d0,[sp]; add sp,#16
+    words.extend((0x1E604001, 0xFD4003E0, 0x910043FF))
+
+
+def _in_this_frame(address, size: int, slot_base: int) -> "int | None":
+    """The scaled offset from X29 of a variable of this frame, or None.
+
+    Asked apart from `_address` because it writes nothing: a store wants to
+    know before it has decided the order of its two halves.
+    """
+
+    offset = 0
+    if (
+        isinstance(address, IntBinary)
+        and address.operator == "add"
+        and isinstance(address.right, IntConstant)
+    ):
+        offset = address.right.value
+        address = address.left
+    if isinstance(address, SlotAddress):
+        whole = slot_base + address.slot * 8 + offset
+        if whole >= 0 and whole % size == 0 and whole // size <= 0xFFF:
+            return whole // size
+    return None
+
+
+def _address(
+    words: list[int], address, size: int, slot_base: int, refs, depth: int
+) -> "tuple[int, int]":
+    """Where a load or a store of `size` bytes goes: (base register, imm12).
+
+    A variable of this frame is addressed off X29 with nothing worked out,
+    and a constant added to a pointer - a member, an element at a known
+    index - goes into the instruction. Otherwise the address is put in X0.
+    """
+
+    scaled = _in_this_frame(address, size, slot_base)
+    if scaled is not None:
+        return 29, scaled
+    if (
+        isinstance(address, IntBinary)
+        and address.operator == "add"
+        and isinstance(address.right, IntConstant)
+    ):
+        offset = address.right.value
+        if 0 <= offset and offset % size == 0 and offset // size <= 0xFFF:
+            _expression(words, address.left, slot_base, refs, depth)
+            return 0, offset // size
+    _expression(words, address, slot_base, refs, depth)
+    return 0, 0
+
+
 def _expression(
     words: list[int],
     expression: IntExpression,
     slot_base: int,
     refs: "_Refs | None" = None,
+    depth: int = 0,
 ) -> None:
-    """Place one signed 64-bit native integer expression in X0."""
+    """Place one signed 64-bit native integer expression in X0.
+
+    `depth` is how many of the `_HELD` registers hold a waiting operand.
+    """
 
     if isinstance(expression, IntConstant):
         words.extend(_mov(0, expression.value))
         return
     if isinstance(expression, IntLoad):
-        words.extend(_slot_instruction(True, expression.slot, slot_base))
+        _load_slot(words, expression.slot, slot_base, 0)
         return
     if isinstance(expression, SlotAddress):
         words.extend(_slot_address(expression.slot, slot_base))
@@ -684,7 +1462,7 @@ def _expression(
         _indirect_call(words, expression, slot_base, refs)
         return
     if isinstance(expression, IntUnary):
-        _expression(words, expression.operand, slot_base, refs)
+        _expression(words, expression.operand, slot_base, refs, depth)
         if expression.operator == "pos":
             return
         if expression.operator == "neg":
@@ -697,55 +1475,100 @@ def _expression(
             words.extend((0xF100001F, 0x9A9F17E0))  # cmp x0,#0; cset x0,eq
             return
         raise ValueError(f"unknown ARM64 unary operation {expression.operator!r}")
-    if isinstance(expression, (IntBinary, IntCompare)):
-        _expression(words, expression.left, slot_base, refs)
-        words.extend((_sub_sp(16), 0xF90003E0))  # push x0 in a 16-byte slot
-        _expression(words, expression.right, slot_base, refs)
-        words.extend((0xAA0003E1, 0xF94003E0, 0x910043FF))  # x1=x0; pop x0
-        if isinstance(expression, IntBinary):
-            instructions = {
-                "add": 0x8B010000,
-                "sub": 0xCB010000,
-                "mul": 0x9B017C00,
-                "and": 0x8A010000,
-                "or": 0xAA010000,
-                "xor": 0xCA010000,
-                "lshift": 0x9AC12000,  # lslv x0, x0, x1
-                "rshift": 0x9AC12800,  # asrv x0, x0, x1 (arithmetic)
-                "urshift": 0x9AC12400,  # lsrv x0, x0, x1 (logical)
-                "sdiv": 0x9AC10C00,  # sdiv x0, x0, x1
-                "udiv": 0x9AC10800,  # udiv x0, x0, x1
-            }
-            remainders = {
-                # x2 = x0 / x1, then x0 = x0 - x2 * x1. C's % truncates toward
-                # zero and keeps the dividend's sign, which is exactly what
-                # sdiv/msub compute.
-                "smod": (0x9AC10C02, 0x9B018040),  # sdiv x2,x0,x1; msub x0,x2,x1,x0
-                "umod": (0x9AC10802, 0x9B018040),  # udiv x2,x0,x1; msub x0,x2,x1,x0
-            }
-            if expression.operator in remainders:
-                words.extend(remainders[expression.operator])
-                return
-            try:
-                words.append(instructions[expression.operator])
-            except KeyError as error:
-                raise ValueError(
-                    f"unknown ARM64 binary operation {expression.operator!r}"
-                ) from error
-            return
+    if isinstance(expression, IntCompare):
+        _compare(words, expression, slot_base, refs, depth)
         condition = _condition_code(expression.operator)
         # CSET is CSINC with both inputs XZR and the inverted condition.
-        words.extend((0xEB01001F, 0x9A9F07E0 | ((condition ^ 1) << 12)))
+        words.append(0x9A9F07E0 | ((condition ^ 1) << 12))
+        return
+    if isinstance(expression, IntBinary):
+        operator = expression.operator
+        inner = expression.left
+        if (
+            isinstance(expression.right, IntConstant)
+            and (operator, expression.right.value) in _NARROWED
+            and isinstance(inner, IntBinary)
+            and inner.operator == "lshift"
+            and inner.right == expression.right
+        ):
+            _expression(words, inner.left, slot_base, refs, depth)
+            if not _already_narrow(inner.left, operator, expression.right.value):
+                words.append(_NARROWED[operator, expression.right.value])
+            return
+
+        def immediate(value: int) -> bool:
+            if operator in ("add", "sub"):
+                return -0xFFF <= value <= 0xFFF
+            if operator == "mul":
+                # A power of two: an index scaled to the size of an element.
+                return 0 < value < (1 << 63) and value & (value - 1) == 0
+            if operator in ("lshift", "rshift", "urshift"):
+                return 0 <= value <= 63
+            return False
+
+        constant = _two_operands(
+            words, expression, slot_base, refs, depth, immediate
+        )
+        if constant is not None:
+            if operator in ("add", "sub"):
+                adds = (operator == "add") == (constant >= 0)
+                # add/sub x0, x0, #|constant|
+                words.append(
+                    (0x91000000 if adds else 0xD1000000) | (abs(constant) << 10)
+                )
+            elif operator in ("lshift", "mul"):
+                if operator == "mul":
+                    constant = constant.bit_length() - 1
+                # lsl x0, x0, #constant  (UBFM)
+                words.append(
+                    0xD3400000
+                    | (((64 - constant) % 64) << 16)
+                    | ((63 - constant) << 10)
+                )
+            elif operator == "rshift":
+                words.append(0x9340FC00 | (constant << 16))  # asr x0, x0, #n
+            else:
+                words.append(0xD340FC00 | (constant << 16))  # lsr x0, x0, #n
+            return
+        instructions = {
+            "add": 0x8B010000,
+            "sub": 0xCB010000,
+            "mul": 0x9B017C00,
+            "and": 0x8A010000,
+            "or": 0xAA010000,
+            "xor": 0xCA010000,
+            "lshift": 0x9AC12000,  # lslv x0, x0, x1
+            "rshift": 0x9AC12800,  # asrv x0, x0, x1 (arithmetic)
+            "urshift": 0x9AC12400,  # lsrv x0, x0, x1 (logical)
+            "sdiv": 0x9AC10C00,  # sdiv x0, x0, x1
+            "udiv": 0x9AC10800,  # udiv x0, x0, x1
+        }
+        remainders = {
+            # x2 = x0 / x1, then x0 = x0 - x2 * x1. C's % truncates toward
+            # zero and keeps the dividend's sign, which is exactly what
+            # sdiv/msub compute.
+            "smod": (0x9AC10C02, 0x9B018040),  # sdiv x2,x0,x1; msub x0,x2,x1,x0
+            "umod": (0x9AC10802, 0x9B018040),  # udiv x2,x0,x1; msub x0,x2,x1,x0
+        }
+        if expression.operator in remainders:
+            words.extend(remainders[expression.operator])
+            return
+        try:
+            words.append(instructions[expression.operator])
+        except KeyError as error:
+            raise ValueError(
+                f"unknown ARM64 binary operation {expression.operator!r}"
+            ) from error
         return
     if isinstance(expression, FloatToInt):
-        _float_expression(words, expression.value, slot_base, refs)
+        _float_expression(words, expression.value, slot_base, refs, depth)
         if expression.signed:
             words.append(0x9E780000)  # fcvtzs x0, d0 (truncate toward zero)
         else:
             words.append(0x9E790000)  # fcvtzu x0, d0
         return
     if isinstance(expression, FloatBits):
-        _float_expression(words, expression.value, slot_base, refs)
+        _float_expression(words, expression.value, slot_base, refs, depth)
         if expression.size == 8:
             words.append(0x9E660000)  # fmov x0, d0
         elif expression.size == 4:
@@ -755,20 +1578,25 @@ def _expression(
             raise ValueError(f"unsupported ARM64 float bit width {expression.size}")
         return
     if isinstance(expression, FloatCompare):
-        _float_expression(words, expression.left, slot_base, refs)
-        words.extend((_sub_sp(16), 0xFD0003E0))  # str d0, [sp]
-        _float_expression(words, expression.right, slot_base, refs)
-        words.extend((0x1E604001, 0xFD4003E0, 0x910043FF))  # fmov d1,d0; ldr d0,[sp]; add sp,#16
-        words.append(0x1E612000)  # fcmp d0, d1
+        first, second = _two_floats(words, expression, slot_base, refs, depth)
+        words.append(0x1E602000 | (second << 16) | (first << 5))  # fcmp
         condition = _float_condition_code(expression.operator)
         words.append(0x9A9F07E0 | ((condition ^ 1) << 12))  # cset x0, cond
         return
     if isinstance(expression, HeapLoad):
-        _expression(words, expression.address, slot_base, refs)  # x0 = address
         instruction = _ARM64_LOADS.get((expression.size, bool(expression.signed)))
         if instruction is None:
             raise ValueError(f"unsupported ARM64 heap load size {expression.size}")
-        words.append(instruction)
+        home = _home(expression.address)
+        if home is not None:
+            words.append(
+                _from_home(home, expression.size, bool(expression.signed), 0)
+            )
+            return
+        base, scaled = _address(
+            words, expression.address, expression.size, slot_base, refs, depth
+        )
+        words.append(instruction | (scaled << 10) | (base << 5))
         return
     raise TypeError(f"unknown ARM64 integer expression {type(expression).__name__}")
 
@@ -777,13 +1605,36 @@ def _float_bits(value: float) -> int:
     return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
+def _float_from_word_home(words: list[int], home: int) -> None:
+    """fmov d0, x<home> - unless D0 was moved there the word before.
+
+    A statement's value is put in a slot of its own and read back at once,
+    and a slot that holds a word in one statement and a double in the next
+    lives in an X register. D0 still holds what was just moved across.
+    """
+
+    if (
+        words
+        and words[-1] == 0x9E660000 | home  # fmov x<home>, d0
+        and not (
+            _WRITING.labelled[0] is words and _WRITING.labelled[1] == len(words)
+        )
+    ):
+        return
+    words.append(0x9E670000 | (home << 5))
+
+
 def _float_expression(
     words: list[int],
     expression: FloatExpression,
     slot_base: int,
     refs: "_Refs | None" = None,
+    depth: int = 0,
 ) -> None:
-    """Place one IEEE-754 double expression in D0."""
+    """Place one IEEE-754 double expression in D0.
+
+    `depth` is as in `_expression`: the waiting registers in use.
+    """
 
     if isinstance(expression, ExternCall):
         if expression.result != "f64":
@@ -793,22 +1644,59 @@ def _float_expression(
             )
         _external_call(words, expression, slot_base, refs)  # result already in d0
         return
+    home = _float_home(expression)
+    if home is not None:
+        words.append(0x1E604000 | (home << 5))  # fmov d0, d<home>
+        return
     if isinstance(expression, FloatConstant):
-        words.extend(_mov(0, _float_bits(expression.value)))
-        words.append(0x9E670000)  # fmov d0, x0
+        _float_constant(words, expression.value, 0)
+        return
+    if isinstance(expression, FloatLoad) and _WRITING.homes.get(expression.slot) is not None:
+        _float_from_word_home(words, _WRITING.homes[expression.slot])
         return
     if isinstance(expression, FloatLoad):
-        words.extend(_float_slot_instruction(True, expression.slot, slot_base))
+        if not _follows(
+            words, _float_slot_instruction(False, expression.slot, slot_base)
+        ):
+            words.extend(
+                _float_slot_instruction(True, expression.slot, slot_base)
+            )
         return
     if isinstance(expression, IntToFloat):
-        _expression(words, expression.value, slot_base, refs)
+        _expression(words, expression.value, slot_base, refs, depth)
         if expression.signed:
             words.append(0x9E620000)  # scvtf d0, x0
         else:
             words.append(0x9E630000)  # ucvtf d0, x0
         return
     if isinstance(expression, BitsFloat):
-        _expression(words, expression.value, slot_base, refs)
+        held = expression.value
+        if (
+            isinstance(held, HeapLoad)
+            and held.size == expression.size == 8
+            and _home(held.address) is not None
+        ):
+            # A double that lives in a register: the bits, moved across.
+            _float_from_word_home(words, _home(held.address))
+            return
+        if (
+            isinstance(held, HeapLoad)
+            and held.size == expression.size
+            and held.size in (4, 8)
+            and _home(held.address) is None
+        ):
+            # A double or a float in memory, read into the register it is
+            # wanted in rather than through X0.
+            base, scaled = _address(
+                words, held.address, held.size, slot_base, refs, depth
+            )
+            if held.size == 8:
+                words.append(0xFD400000 | (scaled << 10) | (base << 5))
+            else:
+                words.append(0xBD400000 | (scaled << 10) | (base << 5))
+                words.append(0x1E22C000)  # fcvt d0, s0  (exact widening)
+            return
+        _expression(words, expression.value, slot_base, refs, depth)
         if expression.size == 8:
             words.append(0x9E670000)  # fmov d0, x0
         elif expression.size == 4:
@@ -818,7 +1706,7 @@ def _float_expression(
             raise ValueError(f"unsupported ARM64 float bit width {expression.size}")
         return
     if isinstance(expression, FloatUnary):
-        _float_expression(words, expression.operand, slot_base, refs)
+        _float_expression(words, expression.operand, slot_base, refs, depth)
         if expression.operator == "pos":
             return
         if expression.operator == "neg":
@@ -841,24 +1729,134 @@ def _float_expression(
             return
         raise ValueError(f"unknown ARM64 float unary operation {expression.operator!r}")
     if isinstance(expression, FloatBinary):
-        _float_expression(words, expression.left, slot_base, refs)
-        words.extend((_sub_sp(16), 0xFD0003E0))  # str d0, [sp]
-        _float_expression(words, expression.right, slot_base, refs)
-        words.extend((0x1E604001, 0xFD4003E0, 0x910043FF))  # fmov d1,d0; ldr d0,[sp]; add sp,#16
+        first, second = _two_floats(words, expression, slot_base, refs, depth)
         instructions = {
-            "add": 0x1E612800,  # fadd d0, d0, d1
-            "sub": 0x1E613800,  # fsub d0, d0, d1
-            "mul": 0x1E610800,  # fmul d0, d0, d1
-            "div": 0x1E611800,  # fdiv d0, d0, d1
+            "add": 0x1E602800,  # fadd d0, d<first>, d<second>
+            "sub": 0x1E603800,  # fsub
+            "mul": 0x1E600800,  # fmul
+            "div": 0x1E601800,  # fdiv
         }
         try:
-            words.append(instructions[expression.operator])
+            words.append(
+                instructions[expression.operator] | (second << 16) | (first << 5)
+            )
         except KeyError as error:
             raise ValueError(
                 f"unknown ARM64 float binary operation {expression.operator!r}"
             ) from error
         return
     raise TypeError(f"unknown ARM64 float expression {type(expression).__name__}")
+
+
+def _float_into_home(
+    words: list[int], value, slot_base: int, refs, home: int
+) -> None:
+    """Work out a double and leave it in D<home>."""
+
+    if isinstance(value, FloatBinary):
+        # The last word written is the operation itself, into D0: have it
+        # write where the value is going.
+        _float_expression(words, value, slot_base, refs)
+        words[-1] |= home
+        return
+    if isinstance(value, FloatConstant):
+        _float_constant(words, value.value, home)
+        return
+    _float_expression(words, value, slot_base, refs)
+    words.append(0x1E604000 | home)  # fmov d<home>, d0
+
+
+def _heap_store(words: list[int], operation, slot_base: int, refs) -> None:
+    """Write `operation.value` through `operation.address`.
+
+    The address is worked out first, as it always was, unless it is a
+    variable of this frame, which takes no working out at all.
+    """
+
+    instruction = _ARM64_STORES.get(operation.size)
+    if instruction is None:
+        raise ValueError(f"unsupported ARM64 heap store size {operation.size}")
+    instruction &= ~(0x1F << 5)  # the table writes through X1
+    value = _plain(operation.value)
+    if _WRITING.float_homes and isinstance(operation.address, SlotAddress):
+        float_home = _WRITING.float_homes.get(operation.address.slot)
+        if float_home is not None:
+            # Every write to such a slot is a whole double: that is what
+            # put it in a D register.
+            _float_into_home(words, value.value, slot_base, refs, float_home)
+            return
+    home = _home(operation.address)
+    if home is not None:
+        if isinstance(value, FloatBits) and value.size == operation.size == 8:
+            _float_expression(words, value.value, slot_base, refs)
+            words.append(0x9E660000 | home)  # fmov x<home>, d0
+            return
+        _expression(words, value, slot_base, refs)
+        words.append(0xAA0003E0 | home)  # mov x<home>, x0
+        return
+    scaled = _in_this_frame(operation.address, operation.size, slot_base)
+    if scaled is not None:
+        if (
+            isinstance(value, FloatBits)
+            and value.size == operation.size
+            and value.size in (4, 8)
+        ):
+            # A double or a float, written from the register it is in.
+            _float_expression(words, value.value, slot_base, refs)
+            if value.size == 8:
+                words.append(0xFD000000 | (scaled << 10) | (29 << 5))
+            else:
+                words.append(0x1E624000)  # fcvt s0, d0  (round to binary32)
+                words.append(0xBD000000 | (scaled << 10) | (29 << 5))
+            return
+        _expression(words, value, slot_base, refs)
+        words.append(instruction | (scaled << 10) | (29 << 5))
+        return
+    # x0 = the address, less what `scaled` adds
+    _base, scaled = _address(
+        words, operation.address, operation.size, slot_base, refs, 0
+    )
+    if _leaf(value, slot_base):
+        words.append(0xAA0003E1)  # mov x1, x0
+        _leaf_into(words, value, slot_base, 0)
+        words.append(instruction | (scaled << 10) | (1 << 5))
+        return
+    if _simple(value):
+        words.append(0xAA0003E0 | _HELD[0])  # mov x10, x0
+        _expression(words, value, slot_base, refs, 1)
+        words.append(instruction | (scaled << 10) | (_HELD[0] << 5))
+        return
+    words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+    _expression(words, value, slot_base, refs)  # x0 = value
+    words.extend((0xF94003E1, 0x910043FF))  # ldr x1,[sp]; add sp,#16
+    words.append(instruction | (scaled << 10) | (1 << 5))
+
+
+def _condition(words: list[int], condition, slot_base: int, refs):
+    """Work out a branch's condition; the branch is taken when it is false.
+
+    A comparison sets the flags and the branch reads them, where it used to
+    be turned into 0 or 1 and that tested against zero. `!x` branches when
+    X0 is not zero. Returns what `_patch_branches` finishes: True for "X0 is
+    zero", or the conditional-branch instruction itself, less its distance.
+    """
+
+    if isinstance(condition, IntCompare):
+        _compare(words, condition, slot_base, refs, 0)
+        # b.<the opposite condition>
+        return 0x54000000 | (_condition_code(condition.operator) ^ 1)
+    if isinstance(condition, FloatCompare):
+        first, second = _two_floats(words, condition, slot_base, refs, 0)
+        words.append(0x1E602000 | (second << 16) | (first << 5))  # fcmp
+        # The opposite condition is the one with its low bit turned, and
+        # that holds for a comparison with a NaN in it too: `a < b` is
+        # false there and its opposite is taken.
+        return 0x54000000 | (_float_condition_code(condition.operator) ^ 1)
+    if isinstance(condition, IntUnary) and condition.operator == "not":
+        _expression(words, condition.operand, slot_base, refs)
+        return 0xB5000000  # cbnz x0
+    _expression(words, condition, slot_base, refs)
+    return True
 
 
 def _patch_branches(
@@ -873,7 +1871,9 @@ def _patch_branches(
         if conditional:
             if not -(1 << 18) <= distance < (1 << 18):
                 raise ValueError("ARM64 conditional branch is outside range")
-            words[instruction_index] = 0xB4000000 | ((distance & 0x7FFFF) << 5)
+            # cbz x0 unless `_condition` left another instruction to finish.
+            template = 0xB4000000 if conditional is True else conditional
+            words[instruction_index] = template | ((distance & 0x7FFFF) << 5)
         else:
             if not -(1 << 25) <= distance < (1 << 25):
                 raise ValueError("ARM64 branch is outside range")
@@ -1106,14 +2106,7 @@ def encode_windows(
             if isinstance(operation, HeapStore):
                 # Plain memory, not the arena: a C store through a pointer needs no
                 # mmap, so it works on Windows exactly as it does on POSIX.
-                _expression(words, operation.address, slot_base, refs)
-                words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
-                _expression(words, operation.value, slot_base, refs)
-                words.extend((0xF94003E1, 0x910043FF))  # ldr x1,[sp]; add sp,#16
-                instruction = _ARM64_STORES.get(operation.size)
-                if instruction is None:
-                    raise ValueError(f"unsupported ARM64 heap store size {operation.size}")
-                words.append(instruction)
+                _heap_store(words, operation, slot_base, refs)
                 continue
             if isinstance(operation, Write):
                 # STD_OUTPUT_HANDLE (-11) for fd 1, STD_ERROR_HANDLE (-12) for fd 2.
@@ -1140,12 +2133,13 @@ def encode_windows(
                 words.extend(_float_slot_instruction(False, operation.slot, slot_base))
             elif isinstance(operation, Label):
                 labels[operation.name] = len(words)
+                _label_here(words)
             elif isinstance(operation, Jump):
                 branches.append((len(words), operation.target, False))
                 words.append(0)
             elif isinstance(operation, JumpIfFalse):
-                _expression(words, operation.condition, slot_base, refs)
-                branches.append((len(words), operation.target, True))
+                finish = _condition(words, operation.condition, slot_base, refs)
+                branches.append((len(words), operation.target, finish))
                 words.append(0)
             elif isinstance(operation, Exit):
                 words.extend(_mov(0, operation.status))
@@ -1422,7 +2416,7 @@ def _emit_operations(
         if isinstance(operation, HeapAlloc):
             _expression(words, operation.size, slot_base, refs)  # x0 = size
             words.extend(_slot_instruction(True, operation.bump_slot, slot_base, rt=1))
-            words.extend(_slot_instruction(False, operation.dest_slot, slot_base, rt=1))
+            _store_slot(words, operation.dest_slot, slot_base, 1)
             words.append(0x8B000020)  # add x0, x1, x0  (new bump)
             words.extend(_slot_instruction(False, operation.bump_slot, slot_base))
             continue
@@ -1433,9 +2427,7 @@ def _emit_operations(
             words.append(0xAA0003E1)                # mov x1, x0
             words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
             words.extend(_atomic_swap_words())
-            words.extend(
-                _slot_instruction(False, operation.dest_slot, slot_base)
-            )
+            _store_slot(words, operation.dest_slot, slot_base)
             continue
         if isinstance(operation, AtomicAdd):
             _expression(words, operation.address, slot_base, refs)
@@ -1444,19 +2436,10 @@ def _emit_operations(
             words.append(0xAA0003E1)                # mov x1, x0
             words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
             words.extend(_atomic_add_words())
-            words.extend(
-                _slot_instruction(False, operation.dest_slot, slot_base)
-            )
+            _store_slot(words, operation.dest_slot, slot_base)
             continue
         if isinstance(operation, HeapStore):
-            _expression(words, operation.address, slot_base, refs)  # x0 = address
-            words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
-            _expression(words, operation.value, slot_base, refs)  # x0 = value
-            words.extend((0xF94003E1, 0x910043FF))  # ldr x1,[sp]; add sp,#16
-            instruction = _ARM64_STORES.get(operation.size)
-            if instruction is None:
-                raise ValueError(f"unsupported ARM64 heap store size {operation.size}")
-            words.append(instruction)
+            _heap_store(words, operation, slot_base, refs)
             continue
         if isinstance(operation, EntryArguments):
             if in_function:
@@ -1499,7 +2482,7 @@ def _emit_operations(
                 # clear, negate it when it is set, so every target leaves
                 # -errno behind and the caller has one thing to test.
                 words.append(0xDA803400)
-            words.extend(_slot_instruction(False, operation.dest_slot, slot_base))
+            _store_slot(words, operation.dest_slot, slot_base)
             continue
         if isinstance(operation, WriteRuntime):
             _expression(words, operation.length, slot_base, refs)  # x0 = length
@@ -1521,18 +2504,31 @@ def _emit_operations(
             words.append(system.svc)
         elif isinstance(operation, Store):
             _expression(words, operation.value, slot_base, refs)
-            words.extend(_slot_instruction(False, operation.slot, slot_base))
+            _store_slot(words, operation.slot, slot_base)
+        elif isinstance(operation, FloatStore) and (
+            _WRITING.float_homes.get(operation.slot) is not None
+        ):
+            _float_into_home(
+                words, operation.value, slot_base, refs,
+                _WRITING.float_homes[operation.slot],
+            )
         elif isinstance(operation, FloatStore):
             _float_expression(words, operation.value, slot_base, refs)
-            words.extend(_float_slot_instruction(False, operation.slot, slot_base))
+            if _WRITING.homes.get(operation.slot) is not None:
+                words.append(0x9E660000 | _WRITING.homes[operation.slot])  # fmov x<home>, d0
+            else:
+                words.extend(
+                    _float_slot_instruction(False, operation.slot, slot_base)
+                )
         elif isinstance(operation, Label):
             labels[operation.name] = len(words)
+            _label_here(words)
         elif isinstance(operation, Jump):
             branches.append((len(words), operation.target, False))
             words.append(0)
         elif isinstance(operation, JumpIfFalse):
-            _expression(words, operation.condition, slot_base, refs)
-            branches.append((len(words), operation.target, True))
+            finish = _condition(words, operation.condition, slot_base, refs)
+            branches.append((len(words), operation.target, finish))
             words.append(0)
         elif isinstance(operation, Exit):
             words.extend(_mov(0, operation.status))
@@ -1576,24 +2572,82 @@ def _emit_function(
         raise ValueError(
             f"ARM64 function {function.name!r} has fewer stack slots than parameters"
         )
-    frame = _frame_bytes(function.stack_slots, 16, f"function {function.name!r}")
+    homes, float_homes = (
+        _homes_for(function.operations, function.parameters)
+        if function.register_homes
+        else ({}, {})
+    )
+    # What the caller had in those registers is kept above the slots, one
+    # cell for each, and put back before returning.
+    kept = sorted(set(homes.values()))
+    kept_floats = sorted(set(float_homes.values()))
+    frame = _frame_bytes(
+        function.stack_slots + len(kept) + len(kept_floats),
+        16,
+        f"function {function.name!r}",
+    )
     words.extend(_frame_sub(frame))
     words.append(0xA9007BFD)  # stp x29, x30, [sp]   (save the CALLER's frame)
     words.append(0x910003FD)  # mov x29, sp
+    for cell, register in enumerate(kept):
+        words.extend(
+            _slot_instruction(False, function.stack_slots + cell, 16, register)
+        )
+    for cell, register in enumerate(kept_floats, len(kept)):
+        # str d<register>, [cell]
+        words.extend(
+            _frame_reference(
+                16 + (function.stack_slots + cell) * 8, 0xFD000000, register
+            )
+        )
     for index in range(min(function.parameters, ARM64_ARGUMENT_REGISTERS)):
+        if index in homes:
+            words.append(0xAA0003E0 | (index << 16) | homes[index])  # mov
+            continue
+        if index in float_homes:
+            # A double arrives as its bits, in an X register like any other
+            # argument: fmov d<home>, x<index>
+            words.append(0x9E670000 | (index << 5) | float_homes[index])
+            continue
         # Spill the incoming argument registers into the slots the body reads.
         words.extend(_slot_instruction(False, index, 16, rt=index))
     # Arguments past the eighth arrived in memory, immediately above this
     # frame: the caller left them at its own sp, which is x29 + frame here.
     for index in range(ARM64_ARGUMENT_REGISTERS, function.parameters):
         incoming = frame + (index - ARM64_ARGUMENT_REGISTERS) * 8
+        if index in homes:
+            words.extend(_frame_reference(incoming, 0xF9400000, homes[index]))
+            continue
+        if index in float_homes:
+            words.extend(
+                _frame_reference(incoming, 0xFD400000, float_homes[index])
+            )
+            continue
         words.extend(_frame_reference(incoming, 0xF9400000, 0))  # ldr x0, [x29, #in]
         words.extend(_slot_instruction(False, index, 16))
-    _emit_operations(
-        words, function.operations, 16, refs, system, in_function=True
-    )
+    _WRITING.homes.clear()
+    _WRITING.homes.update(homes)
+    _WRITING.float_homes.clear()
+    _WRITING.float_homes.update(float_homes)
+    try:
+        _emit_operations(
+            words, function.operations, 16, refs, system, in_function=True
+        )
+    finally:
+        _WRITING.homes.clear()
+        _WRITING.float_homes.clear()
     # Epilogue. SP is restored from X29 rather than adjusted, so the frame is
     # sound even though the expression encoder pushes and pops SP freely.
+    for cell, register in enumerate(kept):
+        words.extend(
+            _slot_instruction(True, function.stack_slots + cell, 16, register)
+        )
+    for cell, register in enumerate(kept_floats, len(kept)):
+        words.extend(
+            _frame_reference(
+                16 + (function.stack_slots + cell) * 8, 0xFD400000, register
+            )
+        )
     words.append(0x910003BF)  # mov sp, x29
     words.append(0xA9407BFD)  # ldp x29, x30, [sp]
     words.extend(_frame_add(frame))
@@ -1677,16 +2731,30 @@ def _encode(
         # Statics in the image need no mapping and no base register: their
         # address is part of the image's own layout.
         _emit_static_block(words, module.static_bytes, system)
-    _emit_operations(
-        words,
-        operations,
-        0,
-        refs,
-        system,
-        in_function=False,
-        entry_frame=entry_frame,
-        entry_gets_registers=entry_gets_registers,
-    )
+    _WRITING.homes.clear()
+    _WRITING.float_homes.clear()
+    if module.register_homes:
+        # Read from every operation, the arguments' own included: a slot the
+        # entry writes by number is one that has to stay in the frame. The
+        # entry point does not return - it ends in an exit - so what its
+        # caller had in these registers is never wanted back.
+        homes, float_homes = _homes_for(module.operations, 0)
+        _WRITING.homes.update(homes)
+        _WRITING.float_homes.update(float_homes)
+    try:
+        _emit_operations(
+            words,
+            operations,
+            0,
+            refs,
+            system,
+            in_function=False,
+            entry_frame=entry_frame,
+            entry_gets_registers=entry_gets_registers,
+        )
+    finally:
+        _WRITING.homes.clear()
+        _WRITING.float_homes.clear()
     offsets: dict[str, int] = {}
     for function in module.functions:
         if function.name in offsets:

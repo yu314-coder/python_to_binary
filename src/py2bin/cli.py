@@ -38,12 +38,15 @@ from .wheel_builder import build_payload_wheel
 
 
 def _identity_options(parser: argparse.ArgumentParser) -> None:
-    """What a Windows executable says of itself, on every command that makes one."""
+    """What the program says of itself, on every command that makes one."""
 
     said = parser.add_argument_group(
-        "what a Windows executable says of itself",
-        "Strings in the version resource. None of it is a signature: Windows "
-        "still calls an unsigned download's publisher unknown.",
+        "what the program says of itself",
+        "On Windows, strings in the executable's version resource. In a "
+        "macOS .app, the version, copyright, description and product name in "
+        "its Info.plist; a Mac reads a publisher from a signing certificate. "
+        "None of it is a signature: Windows still calls an unsigned "
+        "download's publisher unknown.",
     )
     said.add_argument(
         "--publisher",
@@ -392,9 +395,23 @@ def _parser() -> argparse.ArgumentParser:
         "--prune-unused",
         action="store_true",
         help=(
-            "drop bundled modules the program cannot import. The walk is "
-            "static, so a module imported from a name built at run time would "
-            "go with them"
+            "drop bundled modules the program cannot import. The program is "
+            "read, not run: an import statement is followed, and so is "
+            "importlib.import_module or __import__ given a name that is "
+            "written out. A module imported from a name worked out at run "
+            "time cannot be seen - name it with --keep-module"
+        ),
+    )
+    capi_parser.add_argument(
+        "--keep-module",
+        action="append",
+        default=[],
+        metavar="MODULE",
+        help=(
+            "keep this module in the bundle, and everything it imports, "
+            "though nothing --prune-unused can read imports it. For what a "
+            "program loads by a name it builds as it runs: a plugin chosen "
+            "from a setting, a database driver named in a URL. Repeatable"
         ),
     )
     capi_parser.add_argument(
@@ -493,6 +510,7 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     target_options(cc_parser)
+    _identity_options(cc_parser)
     cc_parser.add_argument(
         "--keep",
         action="store_true",
@@ -977,6 +995,21 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    from .icons import describing
+
+    try:
+        described = (
+            _identity_from(args) if hasattr(args, "app_version") else None
+        )
+    except ValueError as refused:
+        print(f"py2bin: error: {refused}", file=sys.stderr)
+        return 2
+    # Any Info.plist written while the command runs says what was chosen.
+    with describing(described):
+        return _command(args)
+
+
+def _command(args: argparse.Namespace) -> int:
     if args.command == "make":
         # Before anything else looks at the arguments: this command has
         # none of the ones the compiling paths expect, because it asks
@@ -1302,6 +1335,27 @@ def _main(argv: list[str] | None = None) -> int:
                 extra_sources=tuple(sources[1:]),
                 libraries=tuple(args.library),
             )
+            identity = _identity_from(args)
+            if identity:
+                from .icons import where_it_is_said
+
+                can_say, why = where_it_is_said(identity, result.target, False)
+                if can_say:
+                    # Before anything is folded in: the resources go in a
+                    # section of their own at the end of the image, and what
+                    # is folded in is found from the end of the file.
+                    from .windows_icon import install_windows_identity
+
+                    install_windows_identity(
+                        result.artifact,
+                        entry.stem,
+                        version="1.0.0.0",
+                        publisher=identity,
+                    )
+                    print(f"{result.artifact.name} {why}", file=sys.stderr)
+                else:
+                    print(f"py2bin: {why}", file=sys.stderr)
+                    identity = None
             if args.onefile:
                 from .onefile import pack_beside_executable
 
@@ -1321,7 +1375,7 @@ def _main(argv: list[str] | None = None) -> int:
                     if "/" not in name and "\\" not in name
                 ]
                 held, total = pack_beside_executable(
-                    result.artifact, result.target, beside
+                    result.artifact, result.target, beside, publisher=identity
                 )
                 print(
                     f"packed the program and what it carries into one file "
@@ -1772,6 +1826,7 @@ def _main(argv: list[str] | None = None) -> int:
                         entry,
                         tuple(args.exclude or ()),
                         tuple(path for _, path in local_modules(entry)),
+                        tuple(args.keep_module or ()),
                     )
                     # Debug companions are nobody's dependency, so the order
                     # against the other two does not matter.
@@ -1813,10 +1868,11 @@ def _main(argv: list[str] | None = None) -> int:
                 )
             identity = _identity_from(args)
             if identity and not chosen.startswith("windows-"):
+                from .icons import where_it_is_said
+
+                can_say, why = where_it_is_said(identity, chosen, bool(args.app))
                 print(
-                    f"py2bin: {identity.said()} - these are what a Windows "
-                    f"executable says of itself; {chosen} has nowhere to say "
-                    "them",
+                    f"{output.name} {why}" if can_say else f"py2bin: {why}",
                     file=sys.stderr,
                 )
             if chosen.startswith("windows-") and (args.icon or identity):

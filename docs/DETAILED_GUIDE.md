@@ -2125,12 +2125,6 @@ Windows test.
 
 ## Validation
 
-Run the complete suite:
-
-```sh
-PYTHONPATH=src python3 -m unittest discover -s tests -v
-```
-
 Inspect targets:
 
 ```sh
@@ -2185,13 +2179,9 @@ python3 -m build
 python3 -m twine check dist/*
 ```
 
-The repository preserves example GitHub Actions definitions under
-`.github/workflows-disabled/`. GitHub does not discover workflows there, and
-`.github/workflows/` is intentionally empty. Normal pushes, pull requests,
-manual dispatches, and releases therefore do not start GitHub Actions. The
-repository-level Actions permission is also disabled as a second guard.
-Moving a definition back under `.github/workflows/` or changing the repository
-permission is an explicit re-enable action and requires the owner's direction.
+The repository carries no GitHub Actions workflows: pushes, pull requests
+and releases start nothing, and the repository-level Actions permission is
+disabled as a second guard. A release is built and uploaded by hand.
 Publishing to PyPI requires either a configured PyPI trusted publisher or a
 valid API token. Never commit tokens or `.pypirc`.
 

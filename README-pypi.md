@@ -232,7 +232,7 @@ unwinder, so a call that can throw gets a statement of its own - one behind
 `&&`, `||` or `?:` is refused with the reason rather than moved to where it
 would run at the wrong time.
 
-It is checked by building `tools/cpp_corpus/` twice, once with py2bin and once
+It is checked by building a corpus of programs twice, once with py2bin and once
 with `clang++`, and comparing the output: 157 programs, all agreeing - and
 building every one of them for all six targets. `tools/cpp_sweep.sh` does
 both. clang++ is
