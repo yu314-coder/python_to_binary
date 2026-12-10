@@ -1671,6 +1671,19 @@ class SizeofExpression(Node):
     operand: Node
 
 
+@dataclasses.dataclass(slots=True)
+class CompoundLiteral(Node):
+    """`(TYPE){ ... }` - an object with no name, made where it is written.
+
+    It is an lvalue: `&(int){ 5 }` is a pointer to it and `(int[]){ 1, 2 }`
+    decays like any array. It lives as long as the block around it, and is
+    filled again each time the expression is reached.
+    """
+
+    ctype: "CType"
+    initializer: object
+
+
 # --- statements --------------------------------------------------------------
 
 
@@ -1956,6 +1969,10 @@ class Parser:
         self.target = target
         self.index = 0
         self.functions: dict[str, Function] = {}
+        #: Above zero while a function's own parameters are being read.
+        self.parameters_being_read = 0
+        #: Declared `f()`, saying nothing of parameters, and not yet said.
+        self.unprototyped: set[str] = set()
         self.externs: dict[str, CType] = {}
         #: What each of those takes, in order. See TranslationUnit.
         self.extern_parameters: "dict[str, tuple[CType, ...]]" = {}
@@ -2786,6 +2803,30 @@ class Parser:
         suffixes: list[tuple[str, object]] = []
         while True:
             if self.accept("["):
+                if self.parameters_being_read and not suffixes:
+                    # A parameter written as an array is a pointer, and its
+                    # outermost bound is read and dropped (C11 6.7.6.3p7).
+                    # So the bound may be anything C allows there: `static
+                    # 3`, a qualifier, or another parameter - `int a[n]`.
+                    while self.token.kind == "identifier" and self.token.value in (
+                        "static", "const", "restrict", "volatile",
+                        "__restrict", "__restrict__",
+                    ):
+                        self.index += 1
+                    depth = 1
+                    while depth:
+                        if self.at("["):
+                            depth += 1
+                        elif self.at("]"):
+                            depth -= 1
+                            if not depth:
+                                break
+                        elif self.token.kind == "eof":
+                            self.error("this '[' is never closed")
+                        self.index += 1
+                    self.take("]")
+                    suffixes.append(("array", None))
+                    continue
                 if self.accept("]"):
                     suffixes.append(("array", None))
                     continue
@@ -2942,12 +2983,27 @@ class Parser:
                 self.take("(")
                 ctype = self.type_name()
                 self.take(")")
+                if self.at("{"):
+                    # `sizeof (int[3]){ 0 }` measures the object.
+                    return SizeofExpression(
+                        token,
+                        self.postfix_expression(
+                            CompoundLiteral(token, ctype, self.initializer())
+                        ),
+                    )
                 return SizeofType(token, ctype)
             return SizeofExpression(token, self.unary_expression())
         if self.at("(") and self.at_type_after_parenthesis():
             self.take("(")
             ctype = self.type_name()
             self.take(")")
+            if self.at("{"):
+                # Not a cast: a cast converts a value and this makes an
+                # object. What follows it is whatever may follow an object -
+                # `.x`, `[0]` - which a cast would not have bound to.
+                return self.postfix_expression(
+                    CompoundLiteral(token, ctype, self.initializer())
+                )
             return Cast(token, ctype, self.unary_expression())
         return self.postfix_expression()
 
@@ -2958,8 +3014,9 @@ class Parser:
         self.index = saved
         return result
 
-    def postfix_expression(self) -> Node:
-        node = self.primary_expression()
+    def postfix_expression(self, node: "Node | None" = None) -> Node:
+        if node is None:
+            node = self.primary_expression()
         while True:
             token = self.token
             if self.accept("["):
@@ -3726,6 +3783,14 @@ class Parser:
         self.take("(")
         parameters: list[tuple[CType, str]] = []
         variadic = False
+        if self.at(")") and self.peek().value == ";":
+            # `int f();` - a declaration that says nothing about parameters,
+            # which is how C before prototypes declared everything and how
+            # some headers still do. What it takes is whatever the
+            # declaration or definition that follows says; until one does,
+            # it takes none, and a call handing it something is refused.
+            if name not in self.functions:
+                self.unprototyped.add(name)
         if not self.accept(")"):
             if self.at("void") and self.peek().value == ")":
                 self.take("void")
@@ -3745,9 +3810,13 @@ class Parser:
                         variadic = True
                         self.take(")")
                         break
-                    parameter_type, parameter_name = self.declarator(
-                        self.type_specifier(), optional=True
-                    )
+                    self.parameters_being_read += 1
+                    try:
+                        parameter_type, parameter_name = self.declarator(
+                            self.type_specifier(), optional=True
+                        )
+                    finally:
+                        self.parameters_being_read -= 1
                     if isinstance(parameter_type, ArrayType):
                         # A parameter of array type is adjusted to a pointer,
                         # and one of function type to a pointer to the
@@ -3832,6 +3901,20 @@ class Parser:
         if name in self.externs or name in self.globals:
             self.error(f"{name!r} is already declared", name_token)
         previous = self.functions.get(name)
+        if (
+            previous is not None
+            and name in self.unprototyped
+            and previous.body is None
+            and (parameters or variadic)
+        ):
+            # The first declaration to say what it takes. Nothing has called
+            # it with arguments yet - that would have been refused - so the
+            # parameters are simply these.
+            self.unprototyped.discard(name)
+            if previous.result != result:
+                self.check_redeclaration(previous, result, [], name_token)
+            previous.parameters = parameters
+            previous.variadic = variadic
         if previous is not None:
             self.check_redeclaration(previous, result, parameters, name_token)
             # Named on any one declaration, it is the function's: a prototype
@@ -4807,6 +4890,8 @@ class Lowerer:
         #: Where formatted output goes when it is not going to stdout:
         #: (buffer slot, limit slot, count slot) for `snprintf`.
         self.sink: "tuple[int, int, int] | None" = None
+        #: How many compound literals have been given an object so far.
+        self.unnamed_objects = 0
         #: Bytes per character the sink stores. One for a `char` buffer, two
         #: or four for a `wchar_t` one - the platform decides which.
         self.sink_width = 1
@@ -5132,7 +5217,25 @@ class Lowerer:
                 token,
             )
 
+    def unnamed_object(self, node: CompoundLiteral) -> Identifier:
+        """Make the object a compound literal is, and name it for this once.
+
+        A local of the block the literal stands in, declared and filled the
+        way `TYPE name = { ... };` would be. The name is new each time this
+        is generated: one literal can be generated more than once, where a
+        call is written out for each of two paths.
+        """
+
+        self.unnamed_objects += 1
+        name = f"__py2bin_unnamed_{self.unnamed_objects}"
+        self.declaration(
+            Declaration(node.token, [(node.ctype, name, node.initializer)])
+        )
+        return Identifier(node.token, name)
+
     def lvalue(self, node: Node) -> tuple[CType, IntExpression]:
+        if isinstance(node, CompoundLiteral):
+            return self.lvalue(self.unnamed_object(node))
         if isinstance(node, Identifier):
             local = self.lookup(node.name)
             if local is None:
@@ -5318,6 +5421,8 @@ class Lowerer:
                     f"{node.name!r} is not a declared local or parameter", node.token
                 )
             return self.load(local.ctype, self.address_of(local))
+        if isinstance(node, CompoundLiteral):
+            return self.rvalue(self.unnamed_object(node))
         if isinstance(node, (Index, MemberAccess)):
             self.packed = None
             ctype, address = self.lvalue(node)
@@ -6580,7 +6685,38 @@ class Lowerer:
             self.emit(Store(self.new_temp(), IRCall(named, (address,))))
         return Value(VOID, IntConstant(0))
 
+    #: The printing calls, and where each one's format stands.
+    _FORMATTED_AS_IT_RUNS = {
+        "printf": ("__py2bin_printf_rt", 0),
+        "fprintf": ("__py2bin_fprintf_rt", 1),
+        "sprintf": ("__py2bin_sprintf_rt", 1),
+        "snprintf": ("__py2bin_snprintf_rt", 2),
+    }
+
+    def formatted_as_it_runs(self, node: Call) -> Call:
+        """`printf(fmt, ...)` where `fmt` is not a literal.
+
+        A literal format is laid out here, at compile time, which is why the
+        formatting costs what it does. A format held in a variable cannot be,
+        and is not rare: a message table, a format chosen by a condition, a
+        translated string. Those go to the formatter <stdio.h> carries, which
+        reads the format as the program runs.
+        """
+
+        entry = self._FORMATTED_AS_IT_RUNS.get(node.name)
+        if entry is None or node.name in self.unit.functions:
+            return node
+        reader, at = entry
+        if (
+            len(node.arguments) <= at
+            or isinstance(node.arguments[at], StringLiteral)
+            or reader not in self.unit.functions
+        ):
+            return node
+        return Call(node.token, reader, list(node.arguments))
+
     def call(self, node: Call) -> Value:
+        node = self.formatted_as_it_runs(node)
         if node.name == "__py2bin_copy_into" and node.name not in self.unit.functions:
             return self.copy_into(node)
         if node.name == "__py2bin_default_into" and node.name not in self.unit.functions:
@@ -7701,6 +7837,7 @@ class Lowerer:
         """A full expression evaluated for its effect, with its value discarded."""
 
         if isinstance(node, Call):
+            node = self.formatted_as_it_runs(node)
             if node.name == "printf" and "printf" not in self.unit.functions:
                 self.printf(node)
                 return
@@ -7793,6 +7930,16 @@ class Lowerer:
         for ctype, name, initializer in node.entries:
             if isinstance(ctype, VoidType):
                 self.error(f"{name!r} cannot have type void", node.token)
+            if (
+                isinstance(ctype, ArrayType)
+                and isinstance(initializer, tuple)
+                and len(initializer[1]) == 1
+                and isinstance(initializer[1][0], StringLiteral)
+                and is_integer(ctype.element)
+            ):
+                # `char s[] = { "text" };` - C lets a string that fills an
+                # array wear braces, and it means what it means without.
+                initializer = initializer[1][0]
             if isinstance(ctype, ArrayType) and ctype.count is None:
                 ctype = self.deduce_array(ctype, initializer, node.token)
             local = self.declare(name, ctype, node.token)
@@ -8438,6 +8585,17 @@ class Lowerer:
                 "an array needs a braced initializer, not a single value", token
             )
         _brace, items = initializer
+        # `{ (struct P){ 1, 2 }, ... }` - an element written as an object of
+        # the element's own type is filled with what that object would have
+        # been filled with, so the braces are the initializer.
+        items = [
+            one.initializer
+            if isinstance(one, CompoundLiteral)
+            and one.ctype == ctype.element
+            and isinstance(one.initializer, tuple)
+            else one
+            for one in items
+        ]
         self.in_declaration_order(ctype, items, token)
         # Only an array *of* aggregates can have braces left out, and asked
         # first so a million-element array of ints does not have a slot

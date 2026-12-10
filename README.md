@@ -2522,7 +2522,7 @@ first thing to notice. And a `return` here is signalled by raising
 
 ### The interpreter surface it may use
 
-- A fixed table of 100 exported CPython entry points:
+- A fixed table of 109 exported CPython entry points:
   `PyBytes_FromStringAndSize`, `PyCFunction_New`, `PyDict_New`,
   `PyDict_SetItem`, `PyErr_Clear`, `PyErr_ExceptionMatches`,
   `PyErr_GetHandledException`, `PyErr_GetRaisedException`, `PyErr_Occurred`,
@@ -2531,28 +2531,32 @@ first thing to notice. And a `return` here is signalled by raising
   `PyFloat_AsDouble`, `PyFloat_FromDouble`, `PyImport_AddModule`,
   `PyImport_ImportModule`, `PyInstanceMethod_New`, `PyIter_Next`,
   `PyList_Append`, `PyList_New`, `PyList_SetItem`, `PyLong_AsLongLong`,
-  `PyLong_FromLongLong`, `PyLong_FromString`, `PyNumber_Add`, `PyNumber_And`,
-  `PyNumber_FloorDivide`, `PyNumber_InPlaceAdd`, `PyNumber_InPlaceAnd`,
+  `PyLong_FromLongLong`, `PyLong_FromString`, `PyLong_FromVoidPtr`,
+  `PyMethod_New`, `PyNumber_Add`, `PyNumber_And`, `PyNumber_FloorDivide`,
+  `PyNumber_InPlaceAdd`, `PyNumber_InPlaceAnd`,
   `PyNumber_InPlaceFloorDivide`, `PyNumber_InPlaceLshift`,
   `PyNumber_InPlaceMatrixMultiply`, `PyNumber_InPlaceMultiply`,
-  `PyNumber_InPlaceOr`, `PyNumber_InPlacePower`, `PyNumber_InPlaceRemainder`,
-  `PyNumber_InPlaceRshift`, `PyNumber_InPlaceSubtract`,
-  `PyNumber_InPlaceTrueDivide`, `PyNumber_InPlaceXor`, `PyNumber_Invert`,
-  `PyNumber_Lshift`, `PyNumber_MatrixMultiply`, `PyNumber_Multiply`,
-  `PyNumber_Negative`, `PyNumber_Or`, `PyNumber_Positive`, `PyNumber_Power`,
+  `PyNumber_InPlaceOr`, `PyNumber_InPlacePower`,
+  `PyNumber_InPlaceRemainder`, `PyNumber_InPlaceRshift`,
+  `PyNumber_InPlaceSubtract`, `PyNumber_InPlaceTrueDivide`,
+  `PyNumber_InPlaceXor`, `PyNumber_Invert`, `PyNumber_Lshift`,
+  `PyNumber_MatrixMultiply`, `PyNumber_Multiply`, `PyNumber_Negative`,
+  `PyNumber_Or`, `PyNumber_Positive`, `PyNumber_Power`,
   `PyNumber_Remainder`, `PyNumber_Rshift`, `PyNumber_Subtract`,
-  `PyNumber_TrueDivide`, `PyNumber_Xor`, `PyObject_Call`,
+  `PyNumber_ToBase`, `PyNumber_TrueDivide`, `PyNumber_Xor`, `PyObject_Call`,
   `PyObject_CallNoArgs`, `PyObject_CallOneArg`, `PyObject_DelItem`,
-  `PyObject_Format`, `PyObject_GetAttr`, `PyObject_GetAttrString`,
+  `PyObject_Format`, `PyObject_GC_Del`, `PyObject_GC_UnTrack`,
+  `PyObject_GenericGetAttr`, `PyObject_GetAttr`, `PyObject_GetAttrString`,
   `PyObject_GetItem`, `PyObject_GetIter`, `PyObject_IsInstance`,
   `PyObject_IsTrue`, `PyObject_Repr`, `PyObject_RichCompare`,
   `PyObject_RichCompareBool`, `PyObject_SetAttr`, `PyObject_SetAttrString`,
-  `PyObject_SetItem`, `PyObject_Size`, `PyObject_Str`, `PyObject_Vectorcall`,
-  `PyObject_VectorcallMethod`, `PyRun_SimpleString`, `PySequence_Check`,
-  `PySequence_Contains`, `PySequence_GetItem`, `PySlice_New`,
-  `PySys_GetObject`, `PySys_WriteStdout`, `PyTuple_GetItem`, `PyTuple_New`,
-  `PyTuple_Pack`, `PyTuple_SetItem`, `PyUnicode_Concat`,
-  `PyUnicode_DecodeUTF8`, `PyUnicode_FromString`,
+  `PyObject_SetItem`, `PyObject_Size`, `PyObject_Str`,
+  `PyObject_Vectorcall`, `PyObject_VectorcallMethod`, `PyRun_SimpleString`,
+  `PySequence_Check`, `PySequence_Contains`, `PySequence_GetItem`,
+  `PySlice_New`, `PySys_GetObject`, `PySys_WriteStdout`, `PyTuple_GetItem`,
+  `PyTuple_New`, `PyTuple_Pack`, `PyTuple_SetItem`, `PyType_FromSpec`,
+  `PyType_GenericAlloc`, `PyUnicode_CompareWithASCIIString`,
+  `PyUnicode_Concat`, `PyUnicode_DecodeUTF8`, `PyUnicode_FromString`,
   `PyUnicode_InternFromString`, `PyUnicode_Join`, `Py_DecRef`,
   `Py_EnterRecursiveCall`, `Py_Finalize`, `Py_IncRef`, `Py_Initialize`,
   `Py_IsInitialized`, `Py_LeaveRecursiveCall`
@@ -2632,13 +2636,13 @@ column printed the same answer.
 
 | workload | CPython | `freeze` | `compile-capi` | py2bin C | py2bin C++ | `clang -O0` | `clang++ -O0` | `clang -O2` |
 |---|---|---|---|---|---|---|---|---|
-| print one line | 12.6 | 16.7 | 10.0 | 1.6 | 1.4 | 1.4 | 1.4 | 1.3 |
-| integer loop | 790.7 | 786.5 | 135.0 | 67.1 | 66.3 | 67.6 | 67.0 | 52.2 |
-| function calls | 135.2 | 139.9 | 112.6 | 9.4 | 9.1 | 9.3 | 9.4 | 5.2 |
-| float loop | 407.9 | 401.0 | 56.1 | 13.7 | 13.8 | 13.1 | 13.0 | 7.1 |
-| sieve over an array | 361.5 | 368.4 | 297.0 | 14.7 | 25.4 | 18.0 | 44.8 | 10.6 |
-| a million `to_string` appends | 69.5 | 73.0 | 46.9 | 6.6 | 36.7 | 27.4 | 21.6 | 26.5 |
-| a map filled and read | 137.6 | 140.8 | 97.9 | - | 113.1 | - | 94.5 | - |
+| print one line | 16.6 | 22.6 | 12.8 | 2.2 | 1.8 | 2.0 | 1.9 | 1.9 |
+| integer loop | 879.5 | 891.6 | 109.8 | 78.7 | 78.3 | 78.0 | 77.1 | 62.2 |
+| function calls | 152.7 | 159.1 | 33.3 | 10.7 | 10.6 | 11.1 | 11.0 | 6.6 |
+| float loop | 451.6 | 467.2 | 37.4 | 15.8 | 16.3 | 20.1 | 25.0 | 9.3 |
+| sieve over an array | 474.8 | 478.1 | 394.5 | 16.4 | 26.4 | 20.8 | 51.0 | 12.7 |
+| a million `to_string` appends | 78.3 | 88.3 | 54.7 | 7.5 | 40.3 | 31.0 | 23.7 | 30.1 |
+| a map filled and read | 153.8 | 162.4 | 107.3 | - | 127.7 | - | 108.8 | - |
 
 `freeze` carries the interpreter and runs at its speed, a few milliseconds
 of unpacking behind it. `compile-capi` is ahead wherever the work is numbers
@@ -2985,6 +2989,92 @@ runtime and library adapters.
 
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
+
+### 0.9.13 - every kind of function, in all three languages
+
+Programs written to use each kind of function a language has - one kind at
+a time, compared with CPython, `clang` and `clang++` - found these.
+
+**Python (`compile-capi`).** *A compiled function is a function object.* It
+was a built-in: no `__dict__`, so `f.cache = {}` and everything
+`functools.wraps` writes failed; `__qualname__` was `tuple.f` and
+`__module__` was `None`; there was no `__defaults__`, `__kwdefaults__`,
+`__closure__` or `__globals__`; and `Class.method = f` made an attribute
+that was never handed the instance. Each compiled function is now an object
+of a type named `function`, made at start-up, which holds a dictionary, the
+names Python shows, the defaults, binds as a function binds and calls the
+compiled body with the caller's own argument array. A lambda's name is
+`<lambda>`. A generator, a coroutine and an async generator say that is what
+they are.
+
+*A name read before it is bound is an error.* A local read above its own
+assignment was looked up in the module and the builtins, and reported as an
+undefined global. A closure called before the function around it had bound
+the name it reads was handed `None` and went on - silently wrong. Both now
+raise what Python raises, with its wording, and `del` of a name a closure
+shares empties it again.
+
+*Arguments.* A call passing a keyword to a function that can take none -
+`def f(*args)`, `def f()` - was accepted and the keyword dropped. A direct
+call with the wrong number of arguments stopped the build, where Python
+raises `TypeError` when the call is reached. A missing keyword-only argument
+was called positional, and one argument too many "were given".
+
+*Functions of numbers.* A module-level function that only does arithmetic,
+compares, loops and calls others like it is also written as a C function
+over machine integers and doubles. The ordinary function tries it first
+when every argument is an `int` that fits, and takes over from the top if
+it overflows, divides by zero or recurses too far - which it can do because
+such a function changes nothing. On the grid below the function-call row
+went from 113 ms to 33, against the interpreter's 153.
+
+Not done: `inspect.isfunction`, `inspect.isgeneratorfunction` and
+`__code__` answer as they do for a function written in C.
+
+**C.** *Compound literals* - `(struct P){ 1, 2 }`, `(int[]){ 1, 2, 3 }`,
+`&(int){ 5 }` - are objects of the block they stand in. *`vprintf`,
+`vfprintf`, `vsprintf` and `vsnprintf`* exist, on a formatter in `<stdio.h>`
+that reads its format as the program runs; `printf`, `fprintf`, `sprintf`
+and `snprintf` use it too when their format is not a literal, which was
+refused. *`qsort` and `bsearch`* exist. `int f();` followed by the
+declaration that says what it takes is accepted. A parameter written as an
+array may have any bound C allows: `int a[n]`, `int a[static 3]`. A string
+that fills a `char` array may wear braces.
+
+Not done, and refused by name: an array whose inner dimension or own
+length is a variable, `<setjmp.h>`, and `long double`.
+
+**C++.** `auto f(int a) -> double` is read as the function it declares, so
+its calls have a type. `[=, &total]` and `[&, count]` capture as written.
+`return { 1, 2, 3 };` from a function answering a `map` or a `set` fills
+it. `return c ? f() : g();` and `x = c ? f() : g();` compile where a side
+can throw. Two namespaces may declare the same function. A function
+template's default argument is accepted where the call always settles the
+parameter. A call through a pointer to a function or to a member function
+has a type, so it can be printed; `using Op = int (*)(int);` is the typedef
+it means. A literal with a suffix the program declares - `2_kb`, `"hi"_s` -
+is the call to its `operator""`. `int f(int x) try { ... } catch (...) {
+... }` is a function whose body holds the `try`.
+
+*Through a container of smart pointers.* `shapes[i]->area()` and
+`shapes[i]->width` on a `vector<unique_ptr<Shape>>` were left as an arrow
+on an object, which C refused: the element's own `operator->` is now what
+the arrow means, and a virtual method goes through the object's table. The
+same call where it answers an object - `cout << shapes[i]->name()`, or
+`string s = r->name();` on a reference to a `shared_ptr` - is handed room
+for its answer. `new Rect(*this)`, which is how `clone()` is written, copies
+with the copy C++ writes for a class whose author wrote none.
+
+Not done, and refused by name: a class declaring both a copy and a move
+constructor, a `const` and a non-`const` overload with different bodies, a
+template whose parameter is matched against a function pointer's type, a
+function template's default argument that no call argument settles, a
+`using` declaration choosing between two namespaces' functions of one name,
+and a pointer to a function answering a class.
+
+2717 tests; 1018 programs against clang++ on the host, and 5 more with no
+reference; 15 projects; 6672 builds across six targets; 135 Python programs
+against CPython through `compile-capi`, and 13 C programs against clang.
 
 ### 0.9.13 - where a value waits, and what a call costs
 

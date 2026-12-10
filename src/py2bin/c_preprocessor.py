@@ -3974,6 +3974,53 @@ long labs(long __value) { return __value < 0 ? -__value : __value; }
 double strtod(const char *__text, char **__end) { return __py2bin_strtod(__text, __end); }
 
 double atof(const char *__text) { return strtod(__text, (char **)0); }
+
+/* Sorting and searching through a comparison the program hands over. A
+   heap sort: in place, no room of its own, and never worse than n log n
+   whatever order the elements arrive in. Elements are moved a byte at a
+   time, since all that is known of one is its size. */
+static void __py2bin_sort_swap(char *__a, char *__b, size_t __size) {
+    size_t __i;
+    char __held;
+    for (__i = 0; __i < __size; __i = __i + 1) { __held = __a[__i]; __a[__i] = __b[__i]; __b[__i] = __held; }
+}
+static void __py2bin_sort_sift(char *__base, size_t __root, size_t __count, size_t __size,
+                               int (*__compare)(const void *, const void *)) {
+    size_t __child;
+    for (;;) {
+        __child = __root * 2 + 1;
+        if (__child >= __count) { return; }
+        if (__child + 1 < __count && __compare(__base + __child * __size, __base + (__child + 1) * __size) < 0) { __child = __child + 1; }
+        if (__compare(__base + __root * __size, __base + __child * __size) >= 0) { return; }
+        __py2bin_sort_swap(__base + __root * __size, __base + __child * __size, __size);
+        __root = __child;
+    }
+}
+void qsort(void *__start, size_t __count, size_t __size, int (*__compare)(const void *, const void *)) {
+    char *__base = (char *)__start;
+    size_t __i;
+    if (__count < 2 || __size == 0) { return; }
+    for (__i = __count / 2; __i > 0; __i = __i - 1) { __py2bin_sort_sift(__base, __i - 1, __count, __size, __compare); }
+    for (__i = __count - 1; __i > 0; __i = __i - 1) {
+        __py2bin_sort_swap(__base, __base + __i * __size, __size);
+        __py2bin_sort_sift(__base, 0, __i, __size, __compare);
+    }
+}
+void *bsearch(const void *__key, const void *__start, size_t __count, size_t __size,
+              int (*__compare)(const void *, const void *)) {
+    const char *__base = (const char *)__start;
+    size_t __low = 0;
+    size_t __high = __count;
+    size_t __middle;
+    int __order;
+    while (__low < __high) {
+        __middle = __low + (__high - __low) / 2;
+        __order = __compare(__key, __base + __middle * __size);
+        if (__order == 0) { return (void *)(__base + __middle * __size); }
+        if (__order < 0) { __high = __middle; } else { __low = __middle + 1; }
+    }
+    return (void *)0;
+}
 """
 
 
@@ -4084,6 +4131,184 @@ int putchar(int __c) { printf("%c", __c); return (unsigned char)__c; }
 #include <stdarg.h>
 #include <py2bin_stdin.h>
 #include <py2bin_strtod.h>
+/* Writing with a format that is read as the program runs. `printf` with a
+   literal format is laid out when the program is compiled; `vprintf` and
+   its family cannot be, because what they are handed is a `va_list` and a
+   format somebody else wrote. This reads the format a conversion at a
+   time, as C's own does. Numbers with a fraction are spelled by the
+   compiled formatter, one conversion each; everything else is spelled
+   here. Answers the length the whole text has, written or not. */
+static void __py2bin_fmt_put(char *__py2bin_to, size_t __cap, size_t *__n, int __c) {
+    if (*__n + 1 < __cap) { __py2bin_to[*__n] = (char)__c; }
+    *__n = *__n + 1;
+}
+static int __py2bin_vformat(char *__py2bin_to, size_t __cap, const char *__f, va_list __ap) {
+    size_t __n = 0;
+    char __body[512];
+    char __lead[4];
+    while (*__f) {
+        int __left = 0; int __plus = 0; int __space = 0; int __zero = 0; int __alt = 0;
+        int __width = 0; int __prec = -1; int __size = 0; int __conv;
+        int __blen = 0; int __llen = 0; int __zeros = 0; int __pad; int __i;
+        const char *__text = __body;
+        if (*__f != 37) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, *__f); __f = __f + 1; continue; }
+        __f = __f + 1;
+        for (;;) {
+            if (*__f == 45) { __left = 1; } else if (*__f == 43) { __plus = 1; }
+            else if (*__f == 32) { __space = 1; } else if (*__f == 48) { __zero = 1; }
+            else if (*__f == 35) { __alt = 1; } else { break; }
+            __f = __f + 1;
+        }
+        if (*__f == 42) { __width = va_arg(__ap, int); __f = __f + 1; if (__width < 0) { __left = 1; __width = -__width; } }
+        else { while (*__f >= 48 && *__f <= 57) { __width = __width * 10 + (*__f - 48); __f = __f + 1; } }
+        if (*__f == 46) {
+            __f = __f + 1; __prec = 0;
+            if (*__f == 42) { __prec = va_arg(__ap, int); __f = __f + 1; }
+            else { while (*__f >= 48 && *__f <= 57) { __prec = __prec * 10 + (*__f - 48); __f = __f + 1; } }
+        }
+        /* 1 hh, 2 h, 3 l, 4 ll and j, 5 z and t, 6 L */
+        if (*__f == 104) { __f = __f + 1; __size = 2; if (*__f == 104) { __f = __f + 1; __size = 1; } }
+        else if (*__f == 108) { __f = __f + 1; __size = 3; if (*__f == 108) { __f = __f + 1; __size = 4; } }
+        else if (*__f == 106) { __f = __f + 1; __size = 4; }
+        else if (*__f == 122 || *__f == 116) { __f = __f + 1; __size = 5; }
+        else if (*__f == 76) { __f = __f + 1; __size = 6; }
+        __conv = *__f;
+        if (__conv == 0) { break; }
+        __f = __f + 1;
+        if (__conv == 37) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 37); continue; }
+        if (__conv == 110) { continue; }
+        if (__conv == 99) { __body[0] = (char)va_arg(__ap, int); __blen = 1; }
+        else if (__conv == 115) {
+            __text = va_arg(__ap, const char *);
+            if (__text == 0) { __text = "(null)"; }
+            while (__text[__blen] && (__prec < 0 || __blen < __prec)) { __blen = __blen + 1; }
+        }
+        else if (__conv == 100 || __conv == 105 || __conv == 117 || __conv == 120 || __conv == 88 || __conv == 111 || __conv == 112) {
+            unsigned long long __v; int __neg = 0; unsigned long long __base = 10; char __rev[72]; int __r = 0;
+            if (__conv == 112) { __v = (unsigned long long)(size_t)va_arg(__ap, void *); __alt = 1; __conv = 120; }
+            else if (__conv == 100 || __conv == 105) {
+                long long __sv;
+                if (__size == 4) { __sv = va_arg(__ap, long long); }
+                else if (__size == 3) { __sv = va_arg(__ap, long); }
+                else if (__size == 5) { __sv = (long long)va_arg(__ap, size_t); }
+                else { __sv = va_arg(__ap, int); if (__size == 1) { __sv = (signed char)__sv; } else if (__size == 2) { __sv = (short)__sv; } }
+                if (__sv < 0) { __neg = 1; __v = (unsigned long long)0 - (unsigned long long)__sv; } else { __v = (unsigned long long)__sv; }
+            } else {
+                if (__size == 4) { __v = va_arg(__ap, unsigned long long); }
+                else if (__size == 3) { __v = va_arg(__ap, unsigned long); }
+                else if (__size == 5) { __v = va_arg(__ap, size_t); }
+                else { __v = va_arg(__ap, unsigned int); if (__size == 1) { __v = (unsigned char)__v; } else if (__size == 2) { __v = (unsigned short)__v; } }
+            }
+            if (__conv == 120 || __conv == 88) { __base = 16; } else if (__conv == 111) { __base = 8; }
+            if (__neg) { __lead[__llen] = 45; __llen = __llen + 1; }
+            else if (__conv == 100 || __conv == 105) {
+                if (__plus) { __lead[__llen] = 43; __llen = __llen + 1; } else if (__space) { __lead[__llen] = 32; __llen = __llen + 1; }
+            }
+            if (__alt && __base == 16 && __v != 0) { __lead[__llen] = 48; __lead[__llen + 1] = (char)__conv; __llen = __llen + 2; }
+            while (__v != 0) {
+                int __d = (int)(__v % __base);
+                __rev[__r] = (char)(__d < 10 ? 48 + __d : (__conv == 88 ? 55 : 87) + __d);
+                __r = __r + 1; __v = __v / __base;
+            }
+            if (__r == 0 && __prec != 0) { __rev[0] = 48; __r = 1; }
+            if (__alt && __base == 8 && (__r == 0 || __rev[__r - 1] != 48) && __prec <= __r) { __prec = __r + 1; }
+            if (__prec > __r) { __zeros = __prec - __r; }
+            else if (__prec < 0 && __zero && !__left && __width > __r + __llen) { __zeros = __width - __r - __llen; }
+            while (__r > 0) { __r = __r - 1; __body[__blen] = __rev[__r]; __blen = __blen + 1; }
+        }
+        else if (__conv == 102 || __conv == 70 || __conv == 101 || __conv == 69 || __conv == 103 || __conv == 71 || __conv == 97 || __conv == 65) {
+            double __d = va_arg(__ap, double);
+            char __num[480]; int __from = 0; int __finite;
+            if (__prec < 0) { __prec = 6; }
+            if (__prec > 300) { __prec = 300; }
+            if (__conv == 102 || __conv == 70) { snprintf(__num, 480, "%.*f", __prec, __d); }
+            else if (__conv == 101) { snprintf(__num, 480, "%.*e", __prec, __d); }
+            else if (__conv == 69) { snprintf(__num, 480, "%.*E", __prec, __d); }
+            else if (__conv == 71) { snprintf(__num, 480, "%.*G", __prec, __d); }
+            else { snprintf(__num, 480, "%.*g", __prec, __d); }
+            if (__num[0] == 45) { __lead[0] = 45; __llen = 1; __from = 1; }
+            else if (__plus) { __lead[0] = 43; __llen = 1; } else if (__space) { __lead[0] = 32; __llen = 1; }
+            while (__num[__from]) { __body[__blen] = __num[__from]; __blen = __blen + 1; __from = __from + 1; }
+            __finite = __blen > 0 && __body[0] >= 48 && __body[0] <= 57;
+            if (__zero && !__left && __finite && __width > __blen + __llen) { __zeros = __width - __blen - __llen; }
+        }
+        else { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 37); __py2bin_fmt_put(__py2bin_to, __cap, &__n, __conv); continue; }
+        __pad = __width - __llen - __zeros - __blen;
+        if (!__left) { while (__pad > 0) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 32); __pad = __pad - 1; } }
+        for (__i = 0; __i < __llen; __i = __i + 1) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, __lead[__i]); }
+        while (__zeros > 0) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 48); __zeros = __zeros - 1; }
+        for (__i = 0; __i < __blen; __i = __i + 1) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, __text[__i]); }
+        while (__pad > 0) { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 32); __pad = __pad - 1; }
+    }
+    if (__cap > 0) { __py2bin_to[__n < __cap ? __n : __cap - 1] = 0; }
+    return (int)__n;
+}
+int vsnprintf(char *__py2bin_to, size_t __cap, const char *__f, va_list __ap) { return __py2bin_vformat(__py2bin_to, __cap, __f, __ap); }
+int vsprintf(char *__py2bin_to, const char *__f, va_list __ap) { return __py2bin_vformat(__py2bin_to, (size_t)1 << 30, __f, __ap); }
+int vfprintf(FILE *__stream, const char *__f, va_list __ap) {
+    /* A piece at a time, so the text needs no room of its own size: each
+       conversion is formatted alone and written. */
+    char __piece[1024];
+    char __one[64];
+    int __total = 0;
+    while (*__f) {
+        int __k = 0;
+        if (*__f != 37) {
+            while (*__f && *__f != 37 && __k < 1000) { __piece[__k] = *__f; __k = __k + 1; __f = __f + 1; }
+            __piece[__k] = 0; fprintf(__stream, "%s", __piece); __total = __total + __k; continue;
+        }
+        __one[0] = 37; __k = 1; __f = __f + 1;
+        while (*__f && __k < 60) {
+            int __c = *__f;
+            __one[__k] = (char)__c; __k = __k + 1; __f = __f + 1;
+            if ((__c >= 65 && __c <= 90 && __c != 76) || (__c >= 97 && __c <= 122 && __c != 104 && __c != 108 && __c != 106 && __c != 122 && __c != 116) || __c == 37) { break; }
+        }
+        __one[__k] = 0;
+        if (__one[__k - 1] == 115) {
+            /* A string is as long as it is, so it is not copied through a
+               piece: padded by hand, written whole. */
+            int __pad; const char *__sv; int __len = 0; int __w = 0; int __p = -1; int __lf = 0; int __j = 1;
+            if (__one[__j] == 45) { __lf = 1; __j = __j + 1; }
+            if (__one[__j] == 42) { __w = va_arg(__ap, int); __j = __j + 1; if (__w < 0) { __lf = 1; __w = -__w; } }
+            else { while (__one[__j] >= 48 && __one[__j] <= 57) { __w = __w * 10 + (__one[__j] - 48); __j = __j + 1; } }
+            if (__one[__j] == 46) { __j = __j + 1; __p = 0; if (__one[__j] == 42) { __p = va_arg(__ap, int); } else { while (__one[__j] >= 48 && __one[__j] <= 57) { __p = __p * 10 + (__one[__j] - 48); __j = __j + 1; } } }
+            __sv = va_arg(__ap, const char *);
+            if (__sv == 0) { __sv = "(null)"; }
+            while (__sv[__len] && (__p < 0 || __len < __p)) { __len = __len + 1; }
+            __pad = __w - __len;
+            if (!__lf) { while (__pad > 0) { fprintf(__stream, " "); __pad = __pad - 1; __total = __total + 1; } }
+            __total = __total + __len;
+            while (__len > 0) {
+                int __take = __len < 1000 ? __len : 1000; int __q;
+                for (__q = 0; __q < __take; __q = __q + 1) { __piece[__q] = __sv[__q]; }
+                __piece[__take] = 0; fprintf(__stream, "%s", __piece);
+                __sv = __sv + __take; __len = __len - __take;
+            }
+            while (__pad > 0) { fprintf(__stream, " "); __pad = __pad - 1; __total = __total + 1; }
+            continue;
+        }
+        {
+            /* Formatted from a copy of the list, and then the list itself is
+               stepped past what the conversion read: one cell for its
+               value, and one for each `*`. */
+            va_list __mine; int __stars = 0; int __j; int __wrote;
+            va_copy(__mine, __ap);
+            __wrote = __py2bin_vformat(__piece, 1024, __one, __mine);
+            va_end(__mine);
+            for (__j = 0; __one[__j]; __j = __j + 1) { if (__one[__j] == 42) { __stars = __stars + 1; } }
+            if (__one[__k - 1] != 37) { __stars = __stars + 1; }
+            while (__stars > 0) { (void)va_arg(__ap, long long); __stars = __stars - 1; }
+            fprintf(__stream, "%s", __piece); __total = __total + (__wrote < 1023 ? __wrote : 1023);
+        }
+    }
+    return __total;
+}
+int vprintf(const char *__f, va_list __ap) { return vfprintf(stdout, __f, __ap); }
+/* The same, for a call whose format is not a literal. */
+static int __py2bin_printf_rt(const char *__f, ...) { va_list __ap; int __n; va_start(__ap, __f); __n = vfprintf(stdout, __f, __ap); va_end(__ap); return __n; }
+static int __py2bin_fprintf_rt(FILE *__stream, const char *__f, ...) { va_list __ap; int __n; va_start(__ap, __f); __n = vfprintf(__stream, __f, __ap); va_end(__ap); return __n; }
+static int __py2bin_sprintf_rt(char *__py2bin_to, const char *__f, ...) { va_list __ap; int __n; va_start(__ap, __f); __n = __py2bin_vformat(__py2bin_to, (size_t)1 << 30, __f, __ap); va_end(__ap); return __n; }
+static int __py2bin_snprintf_rt(char *__py2bin_to, size_t __cap, const char *__f, ...) { va_list __ap; int __n; va_start(__ap, __f); __n = __py2bin_vformat(__py2bin_to, __cap, __f, __ap); va_end(__ap); return __n; }
 /* Reading: one character at a time from standard input - through the one
    buffer `std::cin` reads, so a program that mixes the two reads in turn -
    or from a string, which is what `sscanf` is handed. The format is read as

@@ -28,6 +28,24 @@ import ast
 
 PREFIX = "_py2bin_cell_"
 
+#: What a cell holds before the name is bound, and again after `del`. The
+#: emitter spells it as one object nothing else can be.
+UNSET = "_py2bin_unset"
+
+
+def name_in_cell(node: ast.AST) -> str | None:
+    """The program's name a cell read stands for, if this is one."""
+
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id.startswith(PREFIX)
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == 0
+    ):
+        return node.value.id[len(PREFIX):]
+    return None
+
 
 class CellError(Exception):
     """A `nonlocal` this rewriting cannot express."""
@@ -153,6 +171,46 @@ class _ToCell(ast.NodeTransformer):
             ),
             node,
         )
+
+    def visit_Delete(self, node: ast.Delete):
+        """`del name` empties the cell; it does not take the cell apart.
+
+        Read first, because deleting a name that is not bound is the same
+        error as reading one.
+        """
+
+        made: list[ast.stmt] = []
+        for target in node.targets:
+            if not (isinstance(target, ast.Name) and target.id == self.name):
+                made.append(
+                    ast.copy_location(
+                        ast.Delete(targets=[self.visit(target)]), node
+                    )
+                )
+                continue
+            for context, statement in (
+                (ast.Load, ast.Expr),
+                (ast.Store, None),
+            ):
+                place = ast.Subscript(
+                    value=ast.Name(id=self.cell, ctx=ast.Load()),
+                    slice=ast.Constant(value=0),
+                    ctx=context(),
+                )
+                made.append(
+                    ast.copy_location(
+                        ast.Expr(value=place)
+                        if statement is ast.Expr
+                        else ast.Assign(
+                            targets=[place],
+                            value=ast.Name(id=UNSET, ctx=ast.Load()),
+                        ),
+                        node,
+                    )
+                )
+        for statement in made:
+            ast.fix_missing_locations(statement)
+        return made
 
     def _comprehension(self, node):
         # A comprehension that binds a name of this spelling has a variable
@@ -338,10 +396,10 @@ def _rewrite(function: ast.AST) -> None:
         function.body = [transformer.visit(node) for node in function.body]
         # A parameter already holds a value, so the cell starts from it; any
         # other name starts empty, exactly as an unassigned local does.
-        first = (
-            ast.Name(id=name, ctx=ast.Load())
-            if name in parameters
-            else ast.Constant(value=None)
+        # Empty is not `None`: a program can put `None` there itself, and
+        # reading the name before anything has is an error Python reports.
+        first = ast.Name(
+            id=name if name in parameters else UNSET, ctx=ast.Load()
         )
         function.body.insert(
             0,

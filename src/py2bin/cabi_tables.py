@@ -92,6 +92,13 @@ VETTED = [
     # and `PyObject_VectorcallMethod` skips even that, calling the function
     # found on the type without binding an object to hold the pair.
     "PyInstanceMethod_New", "PyObject_VectorcallMethod",
+    # What the type of a compiled function is made with, and what it calls:
+    # a type built from a description at start-up, collected like any
+    # other, binding as a function binds.
+    "PyType_FromSpec", "PyType_GenericAlloc", "PyObject_GC_UnTrack",
+    "PyObject_GC_Del", "PyMethod_New", "PyObject_GenericGetAttr",
+    "PyUnicode_CompareWithASCIIString", "PyLong_FromVoidPtr",
+    "PyNumber_ToBase",
     # The verdict without the object. `PyObject_RichCompare` answers `True`
     # or `False` and every condition then asked `PyObject_IsTrue` what that
     # meant - two calls where the interpreter makes one.

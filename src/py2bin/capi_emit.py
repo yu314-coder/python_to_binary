@@ -37,6 +37,8 @@ from pathlib import Path
 
 from .capi_cells import (
     CellError,
+    UNSET as _UNSET_CELL_NAME,
+    name_in_cell,
     expand as expand_cells,
     expand_comprehension_cells,
 )
@@ -48,6 +50,7 @@ from .capi_except_star import (
 from .capi_inline import expand_module as inline_calls, place_keywords
 from .capi_exact import exact_dicts, exact_lists, exact_strs
 from .capi_generators import GeneratorRewriteError, expand as expand_generators
+from .capi_twins import PRELUDE as _TWIN_PRELUDE, Twins, find as find_twins
 from .capi_ints import (
     ARITHMETIC as _MACHINE_OPS,
     COMPARISONS as _MACHINE_TESTS,
@@ -1247,6 +1250,319 @@ static void _py2bin_gc_turn(void) {
 }
 """
 
+#: What a compiled function is, as an object.
+#:
+#: `PyCFunction_New` gives a C function a Python object, and that object is
+#: a *built-in*: it has no `__dict__`, so `f.cache = {}` and everything
+#: `functools.wraps` writes failed; it calls itself `tuple.f` and says its
+#: module is `None`; it has no `__defaults__`; and it is not a descriptor, so
+#: `Class.method = f` made an attribute that was never handed the instance.
+#: Each of those is something programs do to functions every day.
+#:
+#: So the built-in is kept for what it is good at - being called - and held
+#: inside an object of a type made here, named `function`, which answers the
+#: rest: it has a dictionary, the names Python shows, the defaults, and it
+#: binds as a function does. A call goes through it to the built-in with the
+#: caller's own argument array, so nothing is packed on the way.
+#:
+#: Where its fields start is asked of the interpreter - the size of a bare
+#: `object` - rather than taken from a header.
+_FUNCTION_OBJECTS = r"""
+extern PyObject *PyType_FromSpec(void *spec);
+extern PyObject *PyType_GenericAlloc(PyObject *type, long long count);
+extern void PyObject_GC_UnTrack(void *object);
+extern void PyObject_GC_Del(void *object);
+extern PyObject *PyMethod_New(PyObject *function, PyObject *self);
+extern PyObject *PyObject_GenericGetAttr(PyObject *object, PyObject *name);
+extern int PyUnicode_CompareWithASCIIString(PyObject *text, const char *other);
+extern PyObject *PyLong_FromVoidPtr(void *pointer);
+extern PyObject *PyNumber_ToBase(PyObject *number, int base);
+
+struct _py2bin_slot { int slot; void *pfunc; };
+struct _py2bin_spec {
+    const char *name; int basicsize; int itemsize; unsigned int flags;
+    struct _py2bin_slot *slots;
+};
+struct _py2bin_member {
+    const char *name; int type; long long offset; int flags; const char *doc;
+};
+
+static PyObject *_py2bin_function_type = 0;
+static PyObject *_py2bin_function_none = 0;
+static PyObject *_py2bin_function_missing = 0;
+static long long _py2bin_function_at = 0;
+static struct _py2bin_member _py2bin_function_members[10];
+static struct PyMethodDef _py2bin_function_methods[2];
+static struct _py2bin_slot _py2bin_function_slots[10];
+static struct _py2bin_spec _py2bin_function_spec;
+
+/* 0 how it is called, 1 the compiled function, 2 __dict__, 3 __name__,
+   4 __qualname__, 5 __module__, 6 __doc__, 7 __defaults__,
+   8 __kwdefaults__, 9 __annotations__, 10 __closure__ - what a nested
+   function took from the scope around it, and nothing for any other.
+   Then two that are not this object's to release: 11 the compiled body,
+   12 what it is handed first, which the compiled function holds. */
+#define _PY2BIN_FN(object, field) \
+    (*(PyObject **)((char *)(object) + _py2bin_function_at + 8 * (field)))
+
+/* Straight to the compiled body, with the caller's own array. The count
+   carries a flag in its top bit, which says the slot before the array may
+   be borrowed; the body is handed the count alone. */
+static PyObject *_py2bin_function_vector(
+    PyObject *self, PyObject **arguments, long long count, PyObject *names
+) {
+    return ((PyObject *(*)(PyObject *, PyObject **, long long, PyObject *))
+            (void *)_PY2BIN_FN(self, 11))(
+        _PY2BIN_FN(self, 12), arguments, count & 0x7fffffffffffffffLL, names);
+}
+
+static PyObject *_py2bin_function_call(PyObject *self, PyObject *args, PyObject *kwargs) {
+    return PyObject_Call(_PY2BIN_FN(self, 1), args, kwargs);
+}
+
+static PyObject *_py2bin_function_bind(PyObject *self, PyObject *held, PyObject *kind) {
+    if (!held || held == _py2bin_function_none) { Py_IncRef(self); return self; }
+    return PyMethod_New(self, held);
+}
+
+static int _py2bin_function_traverse(
+    PyObject *self, int (*visit)(PyObject *, void *), void *argument
+) {
+    long long field;
+    int answered;
+    for (field = 1; field <= 10; field += 1) {
+        if (_PY2BIN_FN(self, field)) {
+            answered = visit(_PY2BIN_FN(self, field), argument);
+            if (answered) return answered;
+        }
+    }
+    return visit(_py2bin_function_type, argument);
+}
+
+static int _py2bin_function_clear(PyObject *self) {
+    long long field;
+    PyObject *held;
+    for (field = 1; field <= 10; field += 1) {
+        held = _PY2BIN_FN(self, field);
+        _PY2BIN_FN(self, field) = 0;
+        if (held) Py_DecRef(held);
+    }
+    return 0;
+}
+
+static void _py2bin_function_dealloc(PyObject *self) {
+    PyObject_GC_UnTrack(self);
+    _py2bin_function_clear(self);
+    PyObject_GC_Del(self);
+    Py_DecRef(_py2bin_function_type);
+}
+
+static PyObject *_py2bin_function_repr(PyObject *self) {
+    PyObject *where = PyLong_FromVoidPtr(self);
+    PyObject *spelled = where ? PyNumber_ToBase(where, 16) : 0;
+    PyObject *text = PyUnicode_FromString("<function ");
+    PyObject *next;
+    if (where) Py_DecRef(where);
+    if (!spelled || !text || !_PY2BIN_FN(self, 4)) {
+        if (spelled) Py_DecRef(spelled);
+        if (text) Py_DecRef(text);
+        return PyUnicode_FromString("<function>");
+    }
+    next = PyUnicode_Concat(text, _PY2BIN_FN(self, 4));
+    Py_DecRef(text);
+    text = next;
+    if (text) {
+        where = PyUnicode_FromString(" at ");
+        next = where ? PyUnicode_Concat(text, where) : 0;
+        if (where) Py_DecRef(where);
+        Py_DecRef(text);
+        text = next;
+    }
+    if (text) {
+        next = PyUnicode_Concat(text, spelled);
+        Py_DecRef(text);
+        text = next;
+    }
+    if (text) {
+        where = PyUnicode_FromString(">");
+        next = where ? PyUnicode_Concat(text, where) : 0;
+        if (where) Py_DecRef(where);
+        Py_DecRef(text);
+        text = next;
+    }
+    Py_DecRef(spelled);
+    return text;
+}
+
+/* What the object itself does not hold, asked of the compiled function:
+   its signature, which is what `inspect.signature` reads; and annotations,
+   which are an empty dictionary until something is written there. */
+static PyObject *_py2bin_function_getattr(PyObject *self, PyObject *name) {
+    PyObject *found = PyObject_GenericGetAttr(self, name);
+    PyObject *asked;
+    PyObject *reader;
+    if (found || !PyErr_ExceptionMatches(_py2bin_function_missing)) return found;
+    if (PyUnicode_CompareWithASCIIString(name, "__text_signature__") == 0) {
+        PyErr_Clear();
+        return PyObject_GetAttr(_PY2BIN_FN(self, 1), name);
+    }
+    if (PyUnicode_CompareWithASCIIString(name, "__dict__") == 0) {
+        PyErr_Clear();
+        if (!_PY2BIN_FN(self, 2)) _PY2BIN_FN(self, 2) = PyDict_New();
+        if (_PY2BIN_FN(self, 2)) Py_IncRef(_PY2BIN_FN(self, 2));
+        return _PY2BIN_FN(self, 2);
+    }
+    if (PyUnicode_CompareWithASCIIString(name, "__globals__") == 0) {
+        /* The dictionary of the module it was defined in. */
+        PyErr_Clear();
+        reader = PySys_GetObject("modules");
+        asked = reader && _PY2BIN_FN(self, 5)
+            ? PyObject_GetItem(reader, _PY2BIN_FN(self, 5)) : 0;
+        found = asked ? PyObject_GetAttrString(asked, "__dict__") : 0;
+        if (asked) Py_DecRef(asked);
+        return found;
+    }
+    if (PyUnicode_CompareWithASCIIString(name, "__annotations__") == 0) {
+        PyErr_Clear();
+        if (!_PY2BIN_FN(self, 9)) _PY2BIN_FN(self, 9) = PyDict_New();
+        if (_PY2BIN_FN(self, 9)) Py_IncRef(_PY2BIN_FN(self, 9));
+        return _PY2BIN_FN(self, 9);
+    }
+    if (PyUnicode_CompareWithASCIIString(name, "__signature__") == 0) {
+        asked = PyErr_GetRaisedException();
+        reader = PyImport_ImportModule("inspect");
+        found = reader ? PyObject_GetAttrString(reader, "signature") : 0;
+        if (reader) Py_DecRef(reader);
+        reader = found;
+        found = reader ? PyObject_CallOneArg(reader, _PY2BIN_FN(self, 1)) : 0;
+        if (reader) Py_DecRef(reader);
+        if (found) { if (asked) Py_DecRef(asked); return found; }
+        PyErr_Clear();
+        PyErr_SetRaisedException(asked);
+        return 0;
+    }
+    return 0;
+}
+
+/* Pickled, copied and sent to another process by the name it is found
+   under, which is how Python treats a function. */
+static PyObject *_py2bin_function_reduce(PyObject *self, PyObject *unused) {
+    PyObject *named = _PY2BIN_FN(self, 4);
+    if (!named) named = _py2bin_function_none;
+    Py_IncRef(named);
+    return named;
+}
+
+static int _py2bin_function_ready(void) {
+    PyObject *plain;
+    PyObject *size;
+    long long member = 0;
+    long long slot = 0;
+    PyObject *builtins;
+    if (_py2bin_function_type) return 1;
+    builtins = PyImport_ImportModule("builtins");
+    if (!builtins) return 0;
+    plain = PyObject_GetAttrString(builtins, "object");
+    size = plain ? PyObject_GetAttrString(plain, "__basicsize__") : 0;
+    if (plain) Py_DecRef(plain);
+    if (!size) { Py_DecRef(builtins); return 0; }
+    _py2bin_function_at = (long long)PyLong_AsLongLong(size);
+    Py_DecRef(size);
+    if (_py2bin_function_at < 16) { Py_DecRef(builtins); return 0; }
+    _py2bin_function_none = PyObject_GetAttrString(builtins, "None");
+    _py2bin_function_missing = PyObject_GetAttrString(builtins, "AttributeError");
+    Py_DecRef(builtins);
+    if (!_py2bin_function_none || !_py2bin_function_missing) return 0;
+#define _PY2BIN_FN_MEMBER(spelled, kind, field, frozen) \
+    _py2bin_function_members[member].name = spelled; \
+    _py2bin_function_members[member].type = kind; \
+    _py2bin_function_members[member].offset = _py2bin_function_at + 8 * (field); \
+    _py2bin_function_members[member].flags = frozen; \
+    _py2bin_function_members[member].doc = 0; \
+    member += 1;
+    _PY2BIN_FN_MEMBER("__vectorcalloffset__", 19, 0, 1)
+    _PY2BIN_FN_MEMBER("__dictoffset__", 19, 2, 1)
+    _PY2BIN_FN_MEMBER("__name__", 6, 3, 0)
+    _PY2BIN_FN_MEMBER("__qualname__", 6, 4, 0)
+    _PY2BIN_FN_MEMBER("__module__", 6, 5, 0)
+    _PY2BIN_FN_MEMBER("__doc__", 6, 6, 0)
+    _PY2BIN_FN_MEMBER("__defaults__", 6, 7, 0)
+    _PY2BIN_FN_MEMBER("__kwdefaults__", 6, 8, 0)
+    _PY2BIN_FN_MEMBER("__closure__", 6, 10, 1)
+    _py2bin_function_members[member].name = 0;
+    _py2bin_function_methods[0].ml_name = "__reduce__";
+    _py2bin_function_methods[0].ml_meth =
+        (PyObject *(*)(PyObject *, PyObject **, long long, PyObject *))_py2bin_function_reduce;
+    _py2bin_function_methods[0].ml_flags = 4;
+    _py2bin_function_methods[0].ml_doc = 0;
+    _py2bin_function_methods[1].ml_name = 0;
+#define _PY2BIN_FN_SLOT(number, what) \
+    _py2bin_function_slots[slot].slot = number; \
+    _py2bin_function_slots[slot].pfunc = (void *)(what); \
+    slot += 1;
+    _PY2BIN_FN_SLOT(50, _py2bin_function_call)
+    _PY2BIN_FN_SLOT(51, _py2bin_function_clear)
+    _PY2BIN_FN_SLOT(52, _py2bin_function_dealloc)
+    _PY2BIN_FN_SLOT(54, _py2bin_function_bind)
+    _PY2BIN_FN_SLOT(58, _py2bin_function_getattr)
+    _PY2BIN_FN_SLOT(64, _py2bin_function_methods)
+    _PY2BIN_FN_SLOT(66, _py2bin_function_repr)
+    _PY2BIN_FN_SLOT(71, _py2bin_function_traverse)
+    _PY2BIN_FN_SLOT(72, _py2bin_function_members)
+    _py2bin_function_slots[slot].slot = 0;
+    _py2bin_function_slots[slot].pfunc = 0;
+    _py2bin_function_spec.name = "function";
+    _py2bin_function_spec.basicsize = (int)(_py2bin_function_at + 8 * 13);
+    _py2bin_function_spec.itemsize = 0;
+    /* Collected, called through its vector, bound like a method, and not
+       made by calling the type. */
+    _py2bin_function_spec.flags = (1u << 14) | (1u << 11) | (1u << 17) | (1u << 7);
+    _py2bin_function_spec.slots = _py2bin_function_slots;
+    _py2bin_function_type = PyType_FromSpec(&_py2bin_function_spec);
+    return _py2bin_function_type != 0;
+}
+
+/* The object for one compiled function: `method` is its entry in the
+   table, `first` what its body is handed first. Takes over the three names. */
+static PyObject *_py2bin_function(
+    struct PyMethodDef *method, PyObject *first,
+    PyObject *name, PyObject *qualname, PyObject *module
+) {
+    PyObject *compiled = PyCFunction_New(method, first);
+    PyObject *made = 0;
+    PyObject *text;
+    if (compiled && name && qualname && module && _py2bin_function_ready()) {
+        made = PyType_GenericAlloc(_py2bin_function_type, 0);
+    }
+    if (!made) {
+        if (compiled) Py_DecRef(compiled);
+        if (name) Py_DecRef(name);
+        if (qualname) Py_DecRef(qualname);
+        if (module) Py_DecRef(module);
+        return 0;
+    }
+    _PY2BIN_FN(made, 0) = (PyObject *)(void *)_py2bin_function_vector;
+    _PY2BIN_FN(made, 1) = compiled;
+    _PY2BIN_FN(made, 3) = name;
+    _PY2BIN_FN(made, 4) = qualname;
+    _PY2BIN_FN(made, 5) = module;
+    _PY2BIN_FN(made, 11) = (PyObject *)(void *)method->ml_meth;
+    _PY2BIN_FN(made, 12) = first;
+    text = PyObject_GetAttrString(compiled, "__doc__");
+    if (!text) PyErr_Clear();
+    _PY2BIN_FN(made, 6) = text;
+    return made;
+}
+
+/* `__defaults__` or `__kwdefaults__`, as the `def` evaluated them. Takes
+   over `value`. */
+static void _py2bin_function_holds(PyObject *function, long long field, PyObject *value) {
+    PyObject *held = _PY2BIN_FN(function, field);
+    _PY2BIN_FN(function, field) = value;
+    if (held) Py_DecRef(held);
+}
+"""
+
 #: A frame for a module's body to run under. A compiled function makes no
 #: frame, so a program had none at all, and anything that looks up the stack
 #: for who is calling it found nobody: `sys._getframe(2)` in pydantic, as
@@ -1426,6 +1742,27 @@ static void _py2bin_find_floats(void) {
     if (kind) Py_DecRef(kind);
     if (probe) Py_DecRef(probe);
     PyErr_Clear();
+}
+"""
+
+#: What a cell holds while its name is unbound - see `capi_cells.UNSET`. One
+#: object made the first time it is asked for, which nothing in a program
+#: can be handed any other way.
+_UNSET_CELL = """
+static PyObject *_py2bin_unset_object = 0;
+static PyObject *_py2bin_unset(void) {
+    PyObject *builtins;
+    PyObject *plain;
+    if (!_py2bin_unset_object) {
+        builtins = PyImport_ImportModule("builtins");
+        plain = builtins ? PyObject_GetAttrString(builtins, "object") : 0;
+        if (builtins) Py_DecRef(builtins);
+        _py2bin_unset_object = plain ? PyObject_CallNoArgs(plain) : 0;
+        if (plain) Py_DecRef(plain);
+        if (!_py2bin_unset_object) return 0;
+    }
+    Py_IncRef(_py2bin_unset_object);
+    return _py2bin_unset_object;
 }
 """
 
@@ -1744,6 +2081,10 @@ class CApiEmitter:
         self.entry_file = "__main__.py"
         # Whether any loop was written, and so the collector's turn with it.
         self.takes_turns = False
+        #: The integer twins of each module written so far, and of the one
+        #: being written - see `capi_twins`.
+        self.twins_written: "list[Twins]" = []
+        self.twins: "Twins | None" = None
         #: Module names an unconditional top-level statement binds. A function
         #: body runs after the module body in every arrangement this compiles,
         #: so one of these is bound by the time any function can read it.
@@ -1759,6 +2100,8 @@ class CApiEmitter:
         #: which also gets a Python callable so the name can be *used* and
         #: not only called - as a sort key, or with `*args` spread into it.
         self.value_functions: list[tuple[str, int]] = []
+        #: The name and module each of those shows a program.
+        self.value_function_shown: dict[str, tuple[str, str]] = {}
 
     # --- helpers ---------------------------------------------------------
 
@@ -3413,6 +3756,37 @@ class CApiEmitter:
             )
             return self.checked(fetched, indent)
         held = self.reference(node.id)
+        if held is None and node.id == _UNSET_CELL_NAME:
+            target = self.temporary()
+            self.emit(f"{target} = _py2bin_unset();", indent)
+            return self.checked(target, indent)
+        if (
+            held is None
+            and self.current is not None
+            and node.id in self.current.body_binds
+            and node.id not in self.current.module_names
+            and not self.class_scope
+        ):
+            # A name this function binds further down is its local from the
+            # first line, so reading it up here is not a look at the module
+            # or the builtins: it is an error, and Python says which.
+            self.needs_unbound = True
+            target = self.temporary()
+            message = (
+                f"cannot access local variable {node.id!r} where it is not "
+                "associated with a value"
+            )
+            # A temporary may be one an earlier statement has finished with,
+            # so it is emptied rather than assumed empty.
+            self.emit(f"{target} = 0;", indent)
+            self.emit(
+                f"if (!{target}) {{ _py2bin_unbound(1, "
+                f"PyUnicode_FromString({_c_string(message)}), "
+                f"PyUnicode_FromString({_c_string(node.id)})); "
+                f"{self.failure()} }}",
+                indent,
+            )
+            return target
         if self.globals_in_dict and (
             held is None or held == f"g_{self.prefix}{node.id}"
         ):
@@ -3962,10 +4336,45 @@ class CApiEmitter:
             return self.checked(target, indent)
         raise self.fail(node, f"{type(node.op).__name__} is not translated here yet")
 
+    def read_cell(self, node: ast.Subscript, named: str, indent: int) -> str:
+        """A name that lives in a cell, which may hold nothing yet.
+
+        A closure can be called before the function around it has bound the
+        name it reads, and a name can be deleted while a closure still
+        refers to it. Python reports both; the cell used to start out
+        holding `None`, so both read as `None` and went on.
+        """
+
+        container, owned = self.operand(node.value, indent)
+        target = self.indexed(container, node.slice, indent, known_sequence=False)
+        self.release(container, owned, indent)
+        self.checked(target, indent)
+        free = (self.reference(node.value.id) or "").startswith("c_")
+        message = (
+            f"cannot access free variable {named!r} where it is not "
+            "associated with a value in enclosing scope"
+            if free
+            else f"cannot access local variable {named!r} where it is not "
+            "associated with a value"
+        )
+        self.needs_unbound = True
+        self.emit(
+            f"if ({target} == _py2bin_unset_object) {{ Py_DecRef({target}); "
+            f"{target} = 0; _py2bin_unbound({0 if free else 1}, "
+            f"PyUnicode_FromString({_c_string(message)}), "
+            f"PyUnicode_FromString({_c_string(named)})); "
+            f"{self.failure()} }}",
+            indent,
+        )
+        return target
+
     def subscript(self, node: ast.Subscript, indent: int) -> str:
         """`xs[k]` - the object protocol, so a list, a dict and a string all
         work without any of them being known about here."""
 
+        celled = name_in_cell(node)
+        if celled is not None:
+            return self.read_cell(node, celled, indent)
         container, owned = self.operand(node.value, indent)
         if not isinstance(node.slice, ast.Slice) and self.narrow_tree(node.slice):
             target = self.indexed(
@@ -5079,11 +5488,21 @@ class CApiEmitter:
         expected, defaulted = self.known_functions[node.func.id]
         if placed is None:
             if not expected - defaulted <= len(node.args) <= expected:
-                raise self.fail(
-                    node,
-                    f"{node.func.id}() takes {expected - defaulted} to "
-                    f"{expected} argument(s), {len(node.args)} given",
+                # The wrong number of arguments is a `TypeError` when the
+                # call is reached, and a program may never reach it, or may
+                # be waiting for it in an `except`. Sent through the
+                # function's object, which counts them and says so.
+                callable_value = self.name(
+                    ast.copy_location(
+                        ast.Name(id=node.func.id, ctx=ast.Load()), node
+                    ),
+                    indent,
                 )
+                target = self.invoke(
+                    callable_value, node.args, indent, node.keywords
+                )
+                self.release(callable_value, True, indent)
+                return target
             arguments = [self.expression(item, indent) for item in node.args]
             # A parameter the call leaves out is passed as NULL and the callee
             # puts its default in - evaluated there rather than here, so the
@@ -8224,12 +8643,47 @@ class CApiEmitter:
             value = self.expression(default, indent)
             self.emit(f"PyTuple_SetItem({held}, {place}, {value});", indent)
         target = self.temporary()
+        # The object a program sees, around the compiled function - see
+        # `_FUNCTION_OBJECTS`.
+        shown = "<lambda>" if isinstance(node, ast.Lambda) else label
+        qualified = display or self.qualified(shown)
         self.emit(
-            f"{target} = PyCFunction_New(&_py2bin_methods[{index}], {held});",
+            f"{target} = _py2bin_function(&_py2bin_methods[{index}], {held}, "
+            f"PyUnicode_FromString({_c_string(shown)}), "
+            f"PyUnicode_FromString({_c_string(qualified)}), "
+            f"PyUnicode_FromString({_c_string(self.module_name)}));",
             indent,
         )
         self.emit(f"Py_DecRef({held});", indent)
         self.checked(target, indent)
+        positional = len(arguments.defaults)
+        if positional:
+            kept = self.temporary()
+            self.emit(f"{kept} = PyTuple_New({positional});", indent)
+            self.checked(kept, indent)
+            for offset in range(positional):
+                item = f"PyTuple_GetItem({held}, {len(captures) + offset})"
+                self.emit(f"Py_IncRef({item});", indent)
+                self.emit(f"PyTuple_SetItem({kept}, {offset}, {item});", indent)
+            self.emit(f"_py2bin_function_holds({target}, 7, {kept});", indent)
+        named_defaults = [
+            (argument.arg, len(captures) + positional + offset)
+            for offset, (argument, default) in enumerate(
+                zip(arguments.kwonlyargs, arguments.kw_defaults)
+            )
+            if default is not None
+        ]
+        if named_defaults:
+            kept = self.temporary()
+            self.emit(f"{kept} = PyDict_New();", indent)
+            self.checked(kept, indent)
+            for named, place in named_defaults:
+                self.emit(
+                    f"PyDict_SetItem({kept}, {self.interned(named)}, "
+                    f"PyTuple_GetItem({held}, {place}));",
+                    indent,
+                )
+            self.emit(f"_py2bin_function_holds({target}, 8, {kept});", indent)
         if label in captures:
             # A nested function that calls itself. Its own name is a capture,
             # and at the moment the tuple is filled that name is not bound yet
@@ -8248,9 +8702,14 @@ class CApiEmitter:
                 f"PyTuple_SetItem({held}, {captures.index(label)}, {target});",
                 indent,
             )
+        if captures:
+            # After the slot above is filled: a tuple two things hold is one
+            # `PyTuple_SetItem` refuses.
+            self.emit(f"Py_IncRef({held});", indent)
+            self.emit(f"_py2bin_function_holds({target}, 10, {held});", indent)
 
         self.write_closure(
-            node, c_name, captures, display or self.qualified(label), label
+            node, c_name, captures, qualified, label
         )
         return target
 
@@ -8989,6 +9448,9 @@ class CApiEmitter:
             )
         )
         self.value_functions.append((self.prefix + node.name, index))
+        self.value_function_shown[self.prefix + node.name] = (
+            node.name, self.module_name
+        )
         outer = self.current
         self.current = function
         for name in parameters:
@@ -9220,6 +9682,22 @@ class CApiEmitter:
             self.refuse_positional_only_by_name(
                 positional[:named_from], display, indent
             )
+        if not wants_names and not arguments.kwarg:
+            # No parameter can be given by name and there is no `**` to take
+            # one, so nothing below looks at the names at all - and a call
+            # that passed some was answered as though it had not.
+            self.emit("if (_kwnames && PyObject_Size(_kwnames) > 0) {", indent)
+            unknown = self.temporary()
+            self.emit(f"{unknown} = PyTuple_GetItem(_kwnames, 0);", indent + 1)
+            self.emit(f"if (!{unknown}) {{ {self.failure()} }}", indent + 1)
+            self.raise_counted(
+                "TypeError",
+                f"{display}() got an unexpected keyword argument '",
+                unknown,
+                "'",
+                indent + 1,
+            )
+            self.emit("}", indent)
 
         def from_keywords(name: str, slot: str) -> None:
             if scanning:
@@ -9376,6 +9854,7 @@ class CApiEmitter:
                     missing_is_null,
                     display,
                     len(defaults) + offset,
+                    keyword_only=True,
                 )
 
         if not arguments.kwarg and source != "0":
@@ -9457,13 +9936,18 @@ class CApiEmitter:
         given = self.temporary()
         self.emit(f"{given} = PyLong_FromLongLong(_nargs);", indent + 1)
         self.checked(given, indent + 1)
-        self.raise_counted(
-            "TypeError",
-            f"{display}() takes {span} positional {plural} but ",
-            given,
-            " were given",
-            indent + 1,
-        )
+        for one, said in ((True, " was given"), (False, " were given")):
+            if one:
+                self.emit("if (_nargs == 1) {", indent + 1)
+            self.raise_counted(
+                "TypeError",
+                f"{display}() takes {span} positional {plural} but ",
+                given,
+                said,
+                indent + 1 + one,
+            )
+            if one:
+                self.emit("}", indent + 1)
         self.emit("}", indent)
 
     def supply_missing(
@@ -9476,6 +9960,7 @@ class CApiEmitter:
         missing_is_null: bool,
         display: str = "<lambda>",
         cell: int | None = None,
+        keyword_only: bool = False,
     ) -> None:
         """What to do when neither the tuple nor the keywords had it."""
 
@@ -9500,7 +9985,9 @@ class CApiEmitter:
             return
         self.emit(f"if (!{slot}) {{", indent)
         self.raise_type_error(
-            f"{display}() missing 1 required positional argument: {name!r}",
+            f"{display}() missing 1 required "
+            f"{'keyword-only' if keyword_only else 'positional'} argument: "
+            f"{name!r}",
             indent + 1,
         )
         self.emit("}", indent)
@@ -10036,6 +10523,14 @@ class CApiEmitter:
                 )
                 self.defined_at[node.name] = position
 
+        # Which of those are functions of integers and nothing else, and so
+        # are written a second time taking and answering machine words.
+        self.twins = Twins(self.prefix, find_twins(tree, self.known_functions))
+        if self.twins:
+            self.twins_written.append(self.twins)
+            if self.twins.loops:
+                self.takes_turns = True
+
         for position, node in enumerate(tree.body):
             for settled_name in self.settles(node):
                 self.certain_globals.add(settled_name)
@@ -10202,6 +10697,18 @@ class CApiEmitter:
                         self.emit(f"{base}_{offset} = {value};", indent)
                 slot = self.note_global(node.name)
                 held = f"_py2bin_fn_{self.prefix}{node.name}"
+                if node.args.defaults:
+                    kept = self.temporary()
+                    count = len(node.args.defaults)
+                    self.emit(f"{kept} = PyTuple_New({count});", indent)
+                    self.checked(kept, indent)
+                    for offset in range(count):
+                        self.emit(f"Py_IncRef({base}_{offset});", indent)
+                        self.emit(
+                            f"PyTuple_SetItem({kept}, {offset}, {base}_{offset});",
+                            indent,
+                        )
+                    self.emit(f"_py2bin_function_holds({held}, 7, {kept});", indent)
                 self.emit(f"Py_IncRef({held});", indent)
                 # What the *name* holds may need to answer questions the
                 # callable cannot - see `hold_attributes`. Calls to it are
@@ -10341,6 +10848,12 @@ class CApiEmitter:
             self.emit(f"    p_{name} = {function.default_cells[offset]};", 1)
             self.emit(f"    if (!p_{name}) {{ {self.failure()} }}", 1)
             self.emit("}", 1)
+        # Before the body owns anything: handed nothing but integers that
+        # fit a word, the function's twin is asked first, and when it
+        # answers there is nothing here to give back.
+        if self.twins is not None and node.name in self.twins:
+            for line in self.twins.entry(node.name, self.is_exact_int):
+                self.emit(line, 1)
         # The body owns its parameters, so rebinding one releases what it held
         # rather than dropping a reference the caller still owns.
         for name in parameters:
@@ -10388,7 +10901,7 @@ class CApiEmitter:
                 or "void"
             )
 
-        out = [_PROTOTYPES]
+        out = [_PROTOTYPES, _FUNCTION_OBJECTS, _UNSET_CELL]
         for function in self.functions:
             _fill_esave_marks(function)
         for function in self.functions:
@@ -10445,6 +10958,10 @@ class CApiEmitter:
             out.append(_FLOAT_READS)
         if self.takes_turns:
             out.append(_COLLECTOR_TURN)
+        if self.twins_written:
+            out.append(_TWIN_PRELUDE)
+            for twins in self.twins_written:
+                out.extend(twins.storage())
         out.append("")
         for function in self.functions:
             if function.name == _ENTRY_BODY:
@@ -10454,6 +10971,10 @@ class CApiEmitter:
             out.extend(function.body)
             out.append("}")
             out.append("")
+        # After the functions that enter them, which have their signatures
+        # already: a twin calls nothing but other twins.
+        for twins in self.twins_written:
+            out.extend(twins.bodies())
         entry = self.functions[-1]
         # The entry's body as a function of its own, so that it can be run
         # under a frame like any other module's. It leaves the process itself
@@ -10665,9 +11186,13 @@ class CApiEmitter:
             # too meant a function existed before its own `def` had run, so
             # `print(later(3))` above `def later(...)` answered rather than
             # raising the NameError Python raises.
+            shown, module = self.value_function_shown[name]
             out.append(
-                f"    _py2bin_fn_{name} = "
-                f"PyCFunction_New(&_py2bin_methods[{index}], 0);"
+                f"    _py2bin_fn_{name} = _py2bin_function("
+                f"&_py2bin_methods[{index}], 0, "
+                f"PyUnicode_FromString({_c_string(shown)}), "
+                f"PyUnicode_FromString({_c_string(shown)}), "
+                f"PyUnicode_FromString({_c_string(module)}));"
             )
             out.append(
                 f"    if (!_py2bin_fn_{name}) {{ PyErr_Print(); exit(1); }}"

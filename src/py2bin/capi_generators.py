@@ -1241,6 +1241,33 @@ def _refuse_scope_calls(node: ast.FunctionDef) -> None:
         )
 
 
+def _called(made: ast.ClassDef, kind: str) -> list[ast.stmt]:
+    """The machine's class, and what a program is told its objects are.
+
+    The class has a name of this module's choosing, one per function, so that
+    two machines never meet. That name is nothing a program wrote, and it
+    showed: `type(gen()).__name__` and every message that names the type of
+    an object said it. Python calls all of them by what they are.
+    """
+
+    said = [
+        ast.Assign(
+            targets=[
+                ast.Attribute(
+                    value=ast.Name(id=made.name, ctx=ast.Load()),
+                    attr=attribute,
+                    ctx=ast.Store(),
+                )
+            ],
+            value=ast.Constant(value=kind),
+        )
+        for attribute in ("__name__", "__qualname__")
+    ]
+    for statement in said:
+        ast.fix_missing_locations(ast.copy_location(statement, made))
+    return [made, *said]
+
+
 def rewrite(
     node: ast.FunctionDef,
     index: int,
@@ -3051,7 +3078,9 @@ def expand(tree: ast.Module) -> ast.Module:
                 made, maker = rewrite(
                     plain, counter, awaitable=not agen, asynchronous=agen
                 )
-                made_here.append(made)
+                made_here.extend(
+                    _called(made, "async_generator" if agen else "coroutine")
+                )
                 rebuilt.append(maker)
                 continue
             if isinstance(statement, ast.FunctionDef) and is_generator(statement):
@@ -3061,7 +3090,7 @@ def expand(tree: ast.Module) -> ast.Module:
                 # blocks, or the blocks would hold a `def` that still yields.
                 statement.body = walk(statement.body)
                 made, maker = rewrite(statement, counter)
-                made_here.append(made)
+                made_here.extend(_called(made, "generator"))
                 rebuilt.append(maker)
                 continue
             if isinstance(statement, ast.ClassDef):

@@ -812,6 +812,17 @@ _PyObject_Repr = _bind("PyObject_Repr", _HANDLE, _HANDLE)
 _PyObject_Size = _bind("PyObject_Size", _SSIZE, _HANDLE)
 _PyObject_GetAttr = _bind("PyObject_GetAttr", _HANDLE, _HANDLE, _HANDLE)
 _PyInstanceMethod_New = _bind("PyInstanceMethod_New", _HANDLE, _HANDLE)
+_PyType_FromSpec = _bind("PyType_FromSpec", _HANDLE, _HANDLE)
+_PyType_GenericAlloc = _bind("PyType_GenericAlloc", _HANDLE, _HANDLE, _SSIZE)
+_PyObject_GC_UnTrack = _bind("PyObject_GC_UnTrack", None, _HANDLE)
+_PyObject_GC_Del = _bind("PyObject_GC_Del", None, _HANDLE)
+_PyMethod_New = _bind("PyMethod_New", _HANDLE, _HANDLE, _HANDLE)
+_PyObject_GenericGetAttr = _bind("PyObject_GenericGetAttr", _HANDLE, _HANDLE, _HANDLE)
+_PyUnicode_CompareWithASCIIString = _bind(
+    "PyUnicode_CompareWithASCIIString", ctypes.c_int, _HANDLE, ctypes.c_char_p
+)
+_PyLong_FromVoidPtr = _bind("PyLong_FromVoidPtr", _HANDLE, _HANDLE)
+_PyNumber_ToBase = _bind("PyNumber_ToBase", _HANDLE, _HANDLE, ctypes.c_int)
 _PyObject_RichCompareBool = _bind(
     "PyObject_RichCompareBool", ctypes.c_int, _HANDLE, _HANDLE, ctypes.c_int
 )
@@ -1066,6 +1077,42 @@ def PyObject_GetAttr(handle: int, name: int) -> int:
 
 def PyInstanceMethod_New(function: int) -> int:
     return _handle(_PyInstanceMethod_New(function))
+
+
+def PyType_FromSpec(spec: int) -> int:
+    return _handle(_PyType_FromSpec(spec))
+
+
+def PyType_GenericAlloc(kind: int, count: int) -> int:
+    return _handle(_PyType_GenericAlloc(kind, count))
+
+
+def PyObject_GC_UnTrack(held: int) -> None:
+    _PyObject_GC_UnTrack(held)
+
+
+def PyObject_GC_Del(held: int) -> None:
+    _PyObject_GC_Del(held)
+
+
+def PyMethod_New(function: int, held: int) -> int:
+    return _handle(_PyMethod_New(function, held))
+
+
+def PyObject_GenericGetAttr(handle: int, name: int) -> int:
+    return _handle(_PyObject_GenericGetAttr(handle, name))
+
+
+def PyUnicode_CompareWithASCIIString(text: int, other: bytes | str) -> int:
+    return int(_PyUnicode_CompareWithASCIIString(text, _cstring(other)))
+
+
+def PyLong_FromVoidPtr(pointer: int) -> int:
+    return _handle(_PyLong_FromVoidPtr(pointer))
+
+
+def PyNumber_ToBase(number: int, base: int) -> int:
+    return _handle(_PyNumber_ToBase(number, base))
 
 
 def PyObject_RichCompareBool(left: int, right: int, operation: int) -> int:
