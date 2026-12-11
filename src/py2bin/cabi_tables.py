@@ -97,6 +97,7 @@ VETTED = [
     # other, binding as a function binds.
     "PyType_FromSpec", "PyType_GenericAlloc", "PyObject_GC_UnTrack",
     "PyObject_GC_Del", "PyMethod_New", "PyObject_GenericGetAttr",
+    "PyObject_GenericSetAttr",
     "PyUnicode_CompareWithASCIIString", "PyLong_FromVoidPtr",
     "PyNumber_ToBase",
     # The verdict without the object. `PyObject_RichCompare` answers `True`

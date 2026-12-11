@@ -818,6 +818,9 @@ _PyObject_GC_UnTrack = _bind("PyObject_GC_UnTrack", None, _HANDLE)
 _PyObject_GC_Del = _bind("PyObject_GC_Del", None, _HANDLE)
 _PyMethod_New = _bind("PyMethod_New", _HANDLE, _HANDLE, _HANDLE)
 _PyObject_GenericGetAttr = _bind("PyObject_GenericGetAttr", _HANDLE, _HANDLE, _HANDLE)
+_PyObject_GenericSetAttr = _bind(
+    "PyObject_GenericSetAttr", ctypes.c_int, _HANDLE, _HANDLE, _HANDLE
+)
 _PyUnicode_CompareWithASCIIString = _bind(
     "PyUnicode_CompareWithASCIIString", ctypes.c_int, _HANDLE, ctypes.c_char_p
 )
@@ -1101,6 +1104,10 @@ def PyMethod_New(function: int, held: int) -> int:
 
 def PyObject_GenericGetAttr(handle: int, name: int) -> int:
     return _handle(_PyObject_GenericGetAttr(handle, name))
+
+
+def PyObject_GenericSetAttr(handle: int, name: int, value: int) -> int:
+    return int(_PyObject_GenericSetAttr(handle, name, value))
 
 
 def PyUnicode_CompareWithASCIIString(text: int, other: bytes | str) -> int:

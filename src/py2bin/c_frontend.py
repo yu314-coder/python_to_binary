@@ -29,8 +29,8 @@ What is implemented
   to ``float`` only where C requires the extra precision removed, which is
   ``FLT_EVAL_METHOD == 1``. A floating argument or result crosses a call as its
   IEEE bit pattern in an integer register; that ABI is py2bin's own and never
-  meets a platform C function. ``long double`` is rejected rather than quietly
-  aliased to ``double``;
+  meets a platform C function. ``long double`` is a type of its own with the
+  format of ``double``, which ``<float.h>`` states;
 * real memory: local arrays (including multi-dimensional), ``&x``, ``*p``,
   pointer arithmetic, and ``a[i]``, all with loads and stores at the right
   width;
@@ -71,7 +71,7 @@ What is implemented
 
 What is rejected
 ----------------
-``long double``, a variadic function *type* (a pointer to one), a
+A variadic function *type* (a pointer to one), a
 function type with an unspecified ``()`` parameter list, a function whose own
 declarator is not the plain ``TYPE *... name(params)`` (write a typedef for the
 result type), ``extern`` objects (py2bin compiles one translation unit and has
@@ -130,8 +130,12 @@ from .native.ir import (
     Jump,
     JumpIfFalse,
     Label,
+    LongJump,
     Module,
     Operation,
+    SetJump,
+    SetStackPointer,
+    StackPointer,
     Return as IRReturn,
     SlotAddress,
     Store,
@@ -404,14 +408,6 @@ class Lexer:
             self.source[self.index].isalnum() or self.source[self.index] == "_"
         ):
             self.error("unsupported floating literal suffix", line, column)
-        if suffix == "l":
-            self.error(
-                "'long double' is not implemented by py2bin's C compiler; it has "
-                "'float' and 'double', and would have to pretend a wider type was "
-                "wider than double to accept this",
-                line,
-                column,
-            )
         try:
             value = float.fromhex(text) if hexadecimal else float(text)
         except (ValueError, OverflowError):
@@ -740,6 +736,63 @@ class ArrayType:
 
     def __str__(self) -> str:
         return f"{self.element}[{'' if self.count is None else self.count}]"
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class VariableArrayType(ArrayType):
+    """An array whose length is worked out as the program runs (C11 6.7.6.2).
+
+    ``count`` is None, so everything that asks for a size it can know while
+    compiling is told there is none; ``length`` is the expression the
+    declarator wrote, or a number where only an inner bound varies -
+    ``int a[3][n]``. Two of these are never equal: each declarator is its own
+    type, with its own length, and what they share is settled by
+    :func:`compatible`.
+    """
+
+    length: object = None
+
+    def __str__(self) -> str:
+        return f"{self.element}[*]"
+
+
+def varies(ctype: "CType") -> bool:
+    """Whether an array type's size is only known as the program runs."""
+
+    while isinstance(ctype, ArrayType):
+        if isinstance(ctype, VariableArrayType):
+            return True
+        ctype = ctype.element
+    return False
+
+
+def _arrays_agree(left: "CType", right: "CType") -> bool:
+    """Two array types one of which varies, whose elements are compatible.
+
+    C makes them compatible and leaves a difference in length undefined
+    (C11 6.7.6.2p6), which is all a compiler can do about a length it does
+    not have.
+    """
+
+    if not (isinstance(left, ArrayType) and isinstance(right, ArrayType)):
+        return False
+    if not (varies(left) or varies(right)):
+        return False
+    if left.element == right.element:
+        return True
+    return _arrays_agree(left.element, right.element)
+
+
+def _agree(left: "CType", right: "CType") -> bool:
+    """`left == right`, with pointers to arrays that vary taken as agreeing."""
+
+    if left == right:
+        return True
+    if isinstance(left, PointerType) and isinstance(right, PointerType):
+        return _arrays_agree(left.target, right.target) or _agree(
+            left.target, right.target
+        )
+    return False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1108,6 +1161,12 @@ BOOL = IntegerType("_Bool", 1, False, 0)
 # arithmetic conversions pick the floating type in a mixed expression.
 FLOAT = FloatingType("float", 4, 6)
 DOUBLE = FloatingType("double", 8, 7)
+#: `long double` is a type of its own, as C requires, and has the format of
+#: `double`, as C allows (C11 6.2.5p10: its values include those of double,
+#: and may be no more than those). <float.h> says so: every LDBL_ macro there
+#: is the DBL_ one. A platform whose own compiler makes it wider prints more
+#: digits of a long double than this does, and the same digits of a double.
+LONG_DOUBLE = FloatingType("long double", 8, 8)
 
 _CTYPE_OF_ABI.update(
     {
@@ -1268,16 +1327,12 @@ _SPECIFIER_COMBINATIONS: dict[tuple[str, ...], CType] = {
     ("unsigned", "long", "long", "int"): ULLONG,
     ("float",): FLOAT,
     ("double",): DOUBLE,
+    ("long", "double"): LONG_DOUBLE,
 }
 
 #: Specifier lists that name a real C type py2bin will not pretend to have.
-#: ``long double`` is the whole list: accepting it would promise a precision
-#: wider than double that this backend does not compute in.
-_REJECTED_COMBINATIONS: dict[tuple[str, ...], str] = {
-    ("long", "double"): "'long double' is not implemented by py2bin's C compiler; "
-    "it evaluates floating expressions in double precision, and accepting the "
-    "name would promise a wider type than it computes with",
-}
+#: There are none at present; the table stays so that one can be named.
+_REJECTED_COMBINATIONS: dict[tuple[str, ...], str] = {}
 
 
 def size_of(ctype: CType) -> int | None:
@@ -1336,6 +1391,8 @@ def arithmetic_conversions(left: CType, right: CType) -> CType:
     """
 
     if is_floating(left) or is_floating(right):
+        if left == LONG_DOUBLE or right == LONG_DOUBLE:
+            return LONG_DOUBLE
         if left == DOUBLE or right == DOUBLE:
             return DOUBLE
         return FLOAT
@@ -1459,7 +1516,9 @@ def compatible(left: CType, right: CType) -> bool:
             return False
         if isinstance(left.target, VoidType) or isinstance(right.target, VoidType):
             return True
-        return left.target == right.target
+        return left.target == right.target or _arrays_agree(
+            left.target, right.target
+        )
     return False
 
 
@@ -1904,6 +1963,9 @@ _UNSUPPORTED_KEYWORDS = {
 _IGNORED_SPECIFIERS = frozenset(
     {
         "inline", "__inline", "__inline__", "__forceinline",
+        # C11's promise that a function does not come back. Nothing here is
+        # built on the promise, so it is read and dropped like `inline`.
+        "_Noreturn",
         # How a call is made, which py2bin decides for itself from the
         # target - so each of these says nothing here and is read and
         # dropped. A platform header writes one on nearly every prototype,
@@ -1971,6 +2033,9 @@ class Parser:
         self.functions: dict[str, Function] = {}
         #: Above zero while a function's own parameters are being read.
         self.parameters_being_read = 0
+        #: Set while a member of a struct or a typedef is read: C lets
+        #: neither have a length that varies.
+        self.constant_bounds = 0
         #: Declared `f()`, saying nothing of parameters, and not yet said.
         self.unprototyped: set[str] = set()
         self.externs: dict[str, CType] = {}
@@ -2184,7 +2249,7 @@ class Parser:
                 if not self.accept(","):
                     break
                 continue
-            ctype, name = self.declarator(base)
+            ctype, name = self.declarator_of_known_size(base)
             if not name:
                 self.error("a typedef needs a name", keyword)
             existing = self.typedefs.get(name)
@@ -2335,7 +2400,7 @@ class Parser:
                     if not self.accept(","):
                         break
                     continue
-                ctype, member_name = self.declarator(base)
+                ctype, member_name = self.declarator_of_known_size(base)
                 if self.at(":"):
                     self.take(":")
                     width = self.bitfield_width(ctype, member_name, name_token)
@@ -2733,6 +2798,15 @@ class Parser:
         self.declared_token = name_token
         return ctype, name
 
+    def declarator_of_known_size(self, base: CType) -> "tuple[CType, str]":
+        """A declarator in which every array bound has to be a constant."""
+
+        self.constant_bounds += 1
+        try:
+            return self.declarator(base)
+        finally:
+            self.constant_bounds -= 1
+
     def check_composition(self, ctype: CType) -> None:
         """Refuse a derived type C does not have, wherever it was composed.
 
@@ -2842,7 +2916,12 @@ class Parser:
             if kind == "array":
                 if isinstance(base, FunctionType):
                     self.error(f"an array of {base} is not a type C has")
-                base = ArrayType(base, payload)  # type: ignore[arg-type]
+                if payload is not None and (
+                    not isinstance(payload, int) or varies(base)
+                ):
+                    base = VariableArrayType(base, None, payload)
+                else:
+                    base = ArrayType(base, payload)  # type: ignore[arg-type]
             else:
                 if isinstance(base, (ArrayType, FunctionType)):
                     self.error(f"a function cannot return {base}")
@@ -2902,9 +2981,25 @@ class Parser:
 
         return self.declarator_suffix(base)
 
-    def array_length(self) -> int:
+    def array_length(self) -> "int | Node":
+        """The bound in ``[...]``: a number, or an expression for a later time.
+
+        Inside a function - a block, or a parameter list - a bound that is
+        not a constant is a length worked out when the declaration is
+        reached, and the expression itself is what comes back. Anywhere else
+        C wants a constant and so does this.
+        """
+
         token = self.token
-        value = ConstantEvaluator(self.filename, self.enumerators).value(self.assignment_expression())
+        written = self.assignment_expression()
+        try:
+            value = ConstantEvaluator(self.filename, self.enumerators).value(written)
+        except CCompileError:
+            if self.constant_bounds or not (
+                len(self.shadowing) > 1 or self.parameters_being_read
+            ):
+                raise
+            return written
         if value <= 0:
             self.error("an array needs a positive constant length", token)
         return value
@@ -3070,7 +3165,9 @@ class Parser:
             # An unsuffixed floating constant has type double; 'f' makes it a
             # float, and the lexer already rounded its value to binary32.
             return FloatLiteral(
-                token, float(token.value), FLOAT if token.suffix == "f" else DOUBLE
+                token,
+                float(token.value),
+                {"f": FLOAT, "l": LONG_DOUBLE}.get(token.suffix, DOUBLE),
             )
         if token.kind == "string":
             self.take()
@@ -3990,7 +4087,7 @@ class Parser:
         for position, ((old, _old_name), (new, _new_name)) in enumerate(
             zip(previous.parameters, parameters), 1
         ):
-            if old != new:
+            if not _agree(old, new):
                 self.error(
                     f"parameter {position} of {previous.name!r} was declared "
                     f"{old} and is now declared {new}",
@@ -4180,7 +4277,10 @@ def _abi_kind(held: CType, result: bool = False) -> "str | None":
         # `float` is the same register at half the width, and no call here
         # converts to or from single precision: None, and bind_libraries
         # says so by name where the function is called.
-        return "f64" if held.size == 8 else None
+        # A `long double` is not that register on every platform - x86-64
+        # outside Windows passes one in memory, sixteen bytes of it - so it
+        # crosses to no platform function at all.
+        return "f64" if held.size == 8 and held != LONG_DOUBLE else None
     if isinstance(held, IntegerType):
         return "int"
     return None
@@ -4642,6 +4742,24 @@ class Local:
     ctype: CType
     slot: int
     static: bool = False
+    #: An array whose length varies: the slot holds the address of its room,
+    #: which is on the stack below the frame.
+    indirect: bool = False
+
+
+@dataclasses.dataclass(slots=True)
+class _VariableSite:
+    """One declaration of an array whose length varies, in one function.
+
+    ``saved`` is where the stack pointer was when the declaration last took
+    its room, ``count`` how many times it has, and ``marked`` what the
+    counts of the declarations around it added up to at that moment.
+    """
+
+    scope: object
+    saved: int
+    count: int
+    marked: int
 
 
 @dataclasses.dataclass(slots=True)
@@ -4656,6 +4774,11 @@ class FunctionContext:
     labels: dict[str, str] = dataclasses.field(default_factory=dict)
     defined: set[str] = dataclasses.field(default_factory=set)
     pending: list[tuple[str, Token]] = dataclasses.field(default_factory=list)
+    #: The arrays of varying length this function declares, in the order
+    #: they are written, and where its own first operation is: the slots
+    #: those declarations keep their books in are cleared there.
+    sites: "list[_VariableSite]" = dataclasses.field(default_factory=list)
+    entry: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -4917,6 +5040,13 @@ class Lowerer:
         self.calls_are_real = target in CALL_CAPABLE_TARGETS
         self.lowered: dict[str, IRFunction] = {}
         self.lowering: set[str] = set()
+        #: The functions a `setjmp` is in, which keep nothing in a register.
+        self.sets_a_jump: set[str] = set()
+        #: Whether the program calls `atexit`; None until it is asked.
+        self.at_exit: "bool | None" = None
+        #: id(type) -> (the type, the slot its length is kept in), for each
+        #: array type whose length was worked out at its declaration.
+        self.lengths: "dict[int, tuple[CType, int]]" = {}
         # File-scope objects. They live in the module's static storage block
         # rather than any frame, which is what lets one object be the same
         # object in the entry point and in every function body.
@@ -5047,6 +5177,8 @@ class Lowerer:
 
         if local.static:
             return GlobalAddress(local.slot)
+        if local.indirect:
+            return IntLoad(local.slot)
         return SlotAddress(local.slot)
 
     # --- conversions ---
@@ -5263,7 +5395,7 @@ class Lowerer:
                 # pointer -- which is why (*fp)(x) and fp(x) are the same call,
                 # and why **fp is still legal C.
                 return target, pointer.expr
-            if size_of(target) is None:
+            if size_of(target) is None and not varies(target):
                 self.error(
                     f"cannot dereference {pointer.ctype}: {target} is an incomplete "
                     "type whose layout py2bin deliberately does not model",
@@ -5449,6 +5581,8 @@ class Lowerer:
         if isinstance(node, AlignofType):
             return Value(ULONG, IntConstant(align_of(node.ctype)))
         if isinstance(node, SizeofType):
+            if varies(node.ctype):
+                return Value(ULONG, self.size_as_it_runs(node.ctype, node.token))
             size = size_of(node.ctype)
             if size is None:
                 self.error(
@@ -5456,6 +5590,16 @@ class Lowerer:
                 )
             return Value(ULONG, IntConstant(size))
         if isinstance(node, SizeofExpression):
+            held = (
+                None
+                if isinstance(node.operand, StringLiteral)
+                else self.type_unevaluated(node.operand)
+            )
+            if held is not None and varies(held):
+                # The one `sizeof` that is worked out as the program runs
+                # (C11 6.5.3.4p2): the lengths were noted when the array
+                # was declared.
+                return Value(ULONG, self.size_as_it_runs(held, node.token))
             return Value(ULONG, IntConstant(self.sizeof_expression(node.operand)))
         if isinstance(node, Call):
             return self.call(node)
@@ -5741,7 +5885,13 @@ class Lowerer:
             element = size_of(ctype.target)
             if element is None:
                 self.error(
-                    f"cannot step a {ctype}: {ctype.target} is an incomplete type",
+                    f"cannot step a {ctype}: {ctype.target} is an incomplete type"
+                    + (
+                        "; a pointer to an array whose length varies is "
+                        "stepped with `p = p + 1`"
+                        if varies(ctype.target)
+                        else ""
+                    ),
                     node.token,
                 )
             step = element
@@ -5839,12 +5989,21 @@ class Lowerer:
                 self.error(
                     f"cannot subtract {right.ctype} from {left.ctype}", token
                 )
+            difference = _binary("sub", left.expr, right.expr)
+            if varies(left.ctype.target):
+                return Value(
+                    LLONG,
+                    _binary(
+                        "sdiv",
+                        difference,
+                        self.size_as_it_runs(left.ctype.target, token),
+                    ),
+                )
             element = size_of(left.ctype.target)
             if not element:
                 self.error(
                     "pointer subtraction needs a complete element type", token
                 )
-            difference = _binary("sub", left.expr, right.expr)
             return Value(LLONG, _binary("sdiv", difference, IntConstant(element)))
         pointer, count = (left, right)
         if not isinstance(pointer.ctype, PointerType):
@@ -5856,14 +6015,22 @@ class Lowerer:
                 f"a pointer can only be offset by an integer, not {count.ctype}",
                 token,
             )
-        element = size_of(pointer.ctype.target)
-        if element is None:
-            self.error(
-                f"cannot do arithmetic on {pointer.ctype}: {pointer.ctype.target} is "
-                "an incomplete type whose size py2bin does not know",
-                token,
-            )
-        scaled = _binary("mul", count.expr, IntConstant(element))
+        if varies(pointer.ctype.target):
+            # A row of `int a[n][m]` is m ints, and m is a number the frame
+            # holds: the step is multiplied out as the program runs.
+            count = Value(count.ctype, self.materialize(count.expr))
+            width: IntExpression = self.size_as_it_runs(pointer.ctype.target, token)
+        else:
+            element = size_of(pointer.ctype.target)
+            if element is None:
+                self.error(
+                    f"cannot do arithmetic on {pointer.ctype}: "
+                    f"{pointer.ctype.target} is "
+                    "an incomplete type whose size py2bin does not know",
+                    token,
+                )
+            width = IntConstant(element)
+        scaled = _binary("mul", count.expr, width)
         name = "add" if operator == "+" else "sub"
         return Value(pointer.ctype, _binary(name, pointer.expr, scaled))
 
@@ -6303,6 +6470,50 @@ class Lowerer:
         return ctype, FunctionAddress(name)
 
 
+    def math_of_another_width(self, node: Call) -> "Value | None":
+        """``sqrtl(x)`` and ``sinf(x)``: a <math.h> function by its other names.
+
+        C gives every function of <math.h> three names - `sqrt` for double,
+        `sqrtf` for float and `sqrtl` for long double - and here the three
+        are one computation: every floating expression is worked out in
+        double precision, and long double has the format of double. So the
+        name with a suffix is the name without it, answering the type the
+        suffix says. Only for a function <math.h> itself provides, and only
+        where the program has not declared the longer name to mean something.
+        """
+
+        suffix = node.name[-1:]
+        if suffix not in ("l", "f") or len(node.name) < 2:
+            return None
+        if (
+            node.name in self.unit.functions
+            or node.name in self.unit.externs
+            or self.lookup(node.name) is not None
+        ):
+            return None
+        plain = node.name[:-1]
+        if self.lookup(plain) is not None or plain in self.unit.externs:
+            return None
+        known = self.unit.functions.get(plain)
+        if known is None:
+            if plain not in _MATH_BUILTINS:
+                return None
+        else:
+            # A header py2bin ships is named `<math.h>` where a token of it
+            # says where it came from.
+            if (known.token.origin or "") != "<math.h>":
+                return None
+            if known.result != DOUBLE or any(
+                held != DOUBLE for held, _name in known.parameters
+            ):
+                return None
+        value = self.call(Call(node.token, plain, list(node.arguments)))
+        if value.ctype != DOUBLE:
+            return None
+        if suffix == "l":
+            return Value(LONG_DOUBLE, value.expr)
+        return Value(FLOAT, self.narrow(value.expr, FLOAT))
+
     def math_builtin(self, node: Call) -> Value:
         """Lower a one-instruction C math function.
 
@@ -6499,6 +6710,91 @@ class Lowerer:
         self.emit(FileCall(kind, slot, tuple(arguments)))
         return Value(LONG, IntLoad(slot))
 
+    def jump_builtin(self, node: Call) -> Value:
+        """``setjmp(env)`` and ``longjmp(env, value)``, which <setjmp.h> names.
+
+        `setjmp` writes into the buffer where it is and what the registers a
+        callee keeps hold, and answers 0; `longjmp` puts all of that back,
+        and the `setjmp` answers again, this time with the value carried.
+
+        The function a `setjmp` is in keeps none of its variables in a
+        register. C leaves one that changed after the `setjmp` indeterminate
+        unless it is `volatile`; kept in the frame, every one of them has the
+        value it was last given, `volatile` or not.
+        """
+
+        context = self.functions[-1]
+        setting = node.name == "__py2bin_setjmp"
+        if len(node.arguments) != (1 if setting else 2):
+            self.error(
+                "setjmp() takes the jump buffer"
+                if setting
+                else "longjmp() takes the jump buffer and a value",
+                node.token,
+            )
+        buffer = self.rvalue(node.arguments[0])
+        if not isinstance(buffer.ctype, PointerType):
+            self.error(
+                f"a jump buffer is a `jmp_buf`, not {buffer.ctype}", node.token
+            )
+        if not setting:
+            value = self.rvalue(node.arguments[1])
+            if not is_integer(value.ctype):
+                self.error("longjmp() carries an integer", node.token)
+            carried = self.materialize(self.fit(value.expr, INT))
+            self.emit(LongJump(self.materialize(buffer.expr), carried))
+            return Value(INT, IntConstant(0))
+        if not (context.call_body or context.is_main):
+            self.error(
+                f"setjmp() in {context.function.name}(), which target "
+                f"{self.target!r} has no call for: every function is written "
+                "into its caller there, and there is no frame to come back to",
+                node.token,
+            )
+        self.sets_a_jump.add(context.function.name)
+        slot = self.new_temp()
+        self.emit(SetJump(self.materialize(buffer.expr), slot))
+        return Value(INT, self.fit(IntLoad(slot), INT))
+
+    def registers_at_exit(self) -> bool:
+        """Whether this program calls `atexit` anywhere at all.
+
+        Asked of the whole unit, since the call may be written below the
+        `exit` that has to honour it. A program that never calls it leaves
+        exactly as it did before there was anything to run.
+        """
+
+        if self.at_exit is None:
+            found = False
+            if "__py2bin_run_at_exit" in self.unit.functions:
+                pending: "list[object]" = [
+                    function.body
+                    for function in self.unit.functions.values()
+                    if function.body is not None
+                ]
+                seen: "set[int]" = set()
+                while pending and not found:
+                    node = pending.pop()
+                    if isinstance(node, (list, tuple)):
+                        pending.extend(node)
+                        continue
+                    if not dataclasses.is_dataclass(node) or id(node) in seen:
+                        continue
+                    seen.add(id(node))
+                    if isinstance(node, Call) and node.name == "atexit":
+                        found = True
+                    for field in dataclasses.fields(node):
+                        if field.name != "token":
+                            pending.append(getattr(node, field.name))
+            self.at_exit = found
+        return self.at_exit
+
+    def run_at_exit(self, token: Token) -> None:
+        """Call what `atexit` was handed, where the program is leaving."""
+
+        if self.registers_at_exit():
+            self.discard(Call(token, "__py2bin_run_at_exit", []))
+
     def exit_builtin(self, node: Call) -> None:
         """`exit(status)` and `abort()`: stop the process, here and now.
 
@@ -6520,7 +6816,11 @@ class Lowerer:
         value = self.rvalue(node.arguments[0])
         if not is_integer(value.ctype):
             self.error(f"{node.name}() needs an integer status", node.token)
-        self.emit(ExitValue(self.fit(value.expr, INT)))
+        status = self.materialize(self.fit(value.expr, INT))
+        if node.name == "exit":
+            # `_Exit` leaves without them, which is what it is for.
+            self.run_at_exit(node.token)
+        self.emit(ExitValue(status))
 
     def argument_limit(self) -> int:
         """How many arguments this target can pass.
@@ -6717,6 +7017,9 @@ class Lowerer:
 
     def call(self, node: Call) -> Value:
         node = self.formatted_as_it_runs(node)
+        narrower = self.math_of_another_width(node)
+        if narrower is not None:
+            return narrower
         if node.name == "__py2bin_copy_into" and node.name not in self.unit.functions:
             return self.copy_into(node)
         if node.name == "__py2bin_default_into" and node.name not in self.unit.functions:
@@ -6754,6 +7057,11 @@ class Lowerer:
             return self.atomic_add_builtin(node, swap=True)
         if node.name in _FILE_BUILTINS and node.name not in self.unit.functions:
             return self.file_builtin(node)
+        if (
+            node.name in ("__py2bin_setjmp", "__py2bin_longjmp")
+            and node.name not in self.unit.functions
+        ):
+            return self.jump_builtin(node)
         if node.name in _EXIT_BUILTINS and node.name not in self.unit.functions:
             self.exit_builtin(node)
             # `exit` does not come back, and C says its type is void. A caller
@@ -7621,10 +7929,15 @@ class Lowerer:
                 self.new_label(f"return_{function.name}"),
                 False,
                 call_body=True,
+                entry=len(self.operations),
             )
+            for parameter_type, _name in function.parameters:
+                # `int a[n][m]`: m is read on the way in, once.
+                self.settle_lengths(parameter_type, function.token)
             self.functions.append(context)
             self.block(function.body)
             self.functions.pop()
+            self.clear_sites(context)
             self.check_labels(context)
             # Falling off the end of a non-void function is undefined in C.
             # Returning a defined 0 is the one choice that cannot surprise:
@@ -7643,7 +7956,7 @@ class Lowerer:
                 wanted,
                 self.peak_slots,
                 self.operations,
-                register_homes=True,
+                register_homes=function.name not in self.sets_a_jump,
             )
         finally:
             (
@@ -7721,6 +8034,8 @@ class Lowerer:
             self.emit(Store(result_slot, IntConstant(0)))
         return_label = self.new_label(f"return_{function.name}")
         context = FunctionContext(function, result_slot, return_label, False)
+        for parameter_type, _name in function.parameters:
+            self.settle_lengths(parameter_type, node.token)
         self.functions.append(context)
         self.active.append(function.name)
         saved_breaks, self.break_targets = self.break_targets, []
@@ -7923,6 +8238,181 @@ class Lowerer:
                 )
             self.scopes[-1][name] = local
 
+    # --- arrays whose length varies ----------------------------------------
+    #
+    # `int v[n];` takes its room from the stack when the declaration is
+    # reached. The frame's own slots are reached from the frame pointer, so
+    # the stack pointer is free to move below them, and a function's return
+    # takes it back from the frame pointer whatever was taken.
+    #
+    # What a declaration reached again has to give back is the question. C
+    # ends the life of such an array when control leaves its scope, which a
+    # `break`, a `continue` or a `goto` does without passing any one place.
+    # So nothing is given back on the way out; it is given back on the way
+    # back in. A declaration remembers where the stack pointer was when it
+    # last took its room, and reached again it starts from there: whatever
+    # was taken since belonged to that turn of its scope, or to a scope
+    # entered after it, and all of that is over. The one case where the
+    # remembered place is stale is when a declaration around it - earlier in
+    # an enclosing scope - has run again in between and moved everything; so
+    # each declaration counts its runs, and a remembered place is used only
+    # while the counts of the declarations around it are what they were.
+
+    def length_of(self, ctype: "VariableArrayType", token: Token) -> IntExpression:
+        """How many elements an array type has, as a value."""
+
+        if isinstance(ctype.length, int):
+            return IntConstant(ctype.length)
+        noted = self.lengths.get(id(ctype))
+        if noted is not None and noted[0] is ctype:
+            return IntLoad(noted[1])
+        # A type that names no object - `sizeof(int[n])`, a cast - has its
+        # length worked out where it is written.
+        value = self.rvalue(ctype.length)  # type: ignore[arg-type]
+        if not is_integer(value.ctype):
+            self.error("the length of an array is an integer", token)
+        return self.materialize(self.fit(value.expr, LLONG))
+
+    def size_as_it_runs(self, ctype: CType, token: Token) -> IntExpression:
+        """The size of a type in bytes, as a value."""
+
+        if isinstance(ctype, VariableArrayType):
+            return _binary(
+                "mul",
+                self.length_of(ctype, token),
+                self.size_as_it_runs(ctype.element, token),
+            )
+        size = size_of(ctype)
+        if size is None:
+            self.error(f"{ctype} is an incomplete type, and has no size", token)
+        return IntConstant(size)
+
+    def settle_lengths(self, ctype: CType, token: Token) -> None:
+        """Work out every length a declared type writes, now, and keep it.
+
+        C evaluates the bound when the declaration is reached and the type
+        keeps that value whatever happens to the variables in it afterwards,
+        so each is put in a slot of its own.
+        """
+
+        while isinstance(ctype, (PointerType, ArrayType)):
+            if isinstance(ctype, VariableArrayType) and not isinstance(
+                ctype.length, int
+            ):
+                value = self.rvalue(ctype.length)  # type: ignore[arg-type]
+                if not is_integer(value.ctype):
+                    self.error("the length of an array is an integer", token)
+                slot = self.allocate(8)
+                self.emit(Store(slot, self.fit(value.expr, LLONG)))
+                self.lengths[id(ctype)] = (ctype, slot)
+            ctype = ctype.target if isinstance(ctype, PointerType) else ctype.element
+
+    def declare_variable_array(
+        self, name: str, ctype: CType, initializer: object, token: Token
+    ) -> None:
+        """``int v[n];``: take the room from the stack, and name it."""
+
+        context = self.functions[-1]
+        if not (context.call_body or context.is_main):
+            self.error(
+                f"{name!r} is an array whose length varies, in a function "
+                f"target {self.target!r} has no call for: every function is "
+                "written into its caller there, and has no frame of its own "
+                "to take the room from",
+                token,
+            )
+        if initializer is not None:
+            self.error(
+                f"{name!r} is an array whose length varies, and C gives such "
+                "an array no initializer (C11 6.7.9p3)",
+                token,
+            )
+        scope = self.scopes[-1]
+        if name in scope:
+            self.error(f"{name!r} is already declared in this scope", token)
+        self.settle_lengths(ctype, token)
+        local = Local(ctype, self.allocate(8), indirect=True)
+        around = [
+            site.count
+            for site in context.sites
+            if any(site.scope is open_scope for open_scope in self.scopes)
+        ]
+        # Above every slot this function has used so far, not merely those
+        # in use: these three are cleared where the function starts, and a
+        # slot an earlier statement borrowed for its own working would be
+        # written by that statement after the clearing.
+        self.stack_slots = max(self.stack_slots, self.peak_slots)
+        site = _VariableSite(
+            scope, self.allocate(8), self.allocate(8), self.allocate(8)
+        )
+        context.sites.append(site)
+        total: IntExpression = IntConstant(0)
+        for count in around:
+            total = _binary("add", total, IntLoad(count))
+        fresh = self.new_label("room_fresh")
+        ready = self.new_label("room_ready")
+        self.emit(JumpIfFalse(IntLoad(site.saved), fresh))
+        self.emit(
+            JumpIfFalse(IntCompare("eq", IntLoad(site.marked), total), fresh)
+        )
+        self.emit(SetStackPointer(IntLoad(site.saved)))
+        self.emit(Jump(ready))
+        self.emit(Label(fresh))
+        self.emit(Store(site.saved, StackPointer()))
+        self.emit(Store(site.marked, total))
+        self.emit(Label(ready))
+        self.emit(
+            Store(site.count, _binary("add", IntLoad(site.count), IntConstant(1)))
+        )
+        # Rounded up to sixteen bytes, so the stack pointer keeps whatever
+        # alignment it had.
+        wanted = _binary(
+            "and",
+            _binary("add", self.size_as_it_runs(ctype, token), IntConstant(15)),
+            IntConstant(-16),
+        )
+        self.emit(
+            Store(local.slot, _binary("sub", IntLoad(site.saved), wanted))
+        )
+        if self.target.startswith("windows-"):
+            # Windows grows a stack one page at a time, by a guard page
+            # below what is in use: room taken past it has to be touched a
+            # page at a time on the way down, or the first use of the far
+            # end faults where nothing is mapped.
+            page = self.allocate(8)
+            again = self.new_label("room_page")
+            reached = self.new_label("room_reached")
+            self.emit(Store(page, IntLoad(site.saved)))
+            self.emit(Label(again))
+            self.emit(
+                JumpIfFalse(
+                    IntCompare(
+                        "ge",
+                        _binary("sub", IntLoad(page), IntConstant(4096)),
+                        IntLoad(local.slot),
+                    ),
+                    reached,
+                )
+            )
+            self.emit(Store(page, _binary("sub", IntLoad(page), IntConstant(4096))))
+            self.emit(HeapStore(IntLoad(page), IntConstant(0), 8))
+            self.emit(Jump(again))
+            self.emit(Label(reached))
+        self.emit(SetStackPointer(IntLoad(local.slot)))
+        scope[name] = local
+
+    def clear_sites(self, context: FunctionContext) -> None:
+        """Start a function with no room remembered and nothing counted."""
+
+        if not context.sites:
+            return
+        cleared = [
+            Store(slot, IntConstant(0))
+            for site in context.sites
+            for slot in (site.saved, site.count, site.marked)
+        ]
+        self.operations[context.entry : context.entry] = cleared
+
     def declaration(self, node: Declaration) -> None:
         if node.stored:
             self.stored_declaration(node)
@@ -7940,6 +8430,10 @@ class Lowerer:
                 # `char s[] = { "text" };` - C lets a string that fills an
                 # array wear braces, and it means what it means without.
                 initializer = initializer[1][0]
+            if varies(ctype):
+                self.declare_variable_array(name, ctype, initializer, node.token)
+                continue
+            self.settle_lengths(ctype, node.token)
             if isinstance(ctype, ArrayType) and ctype.count is None:
                 ctype = self.deduce_array(ctype, initializer, node.token)
             local = self.declare(name, ctype, node.token)
@@ -8846,6 +9340,9 @@ class Lowerer:
             return
         stored = self.assign_convert(value, result, node.token, "this 'return'")
         if context.is_main:
+            if self.registers_at_exit():
+                stored = self.materialize(stored)
+                self.run_at_exit(node.token)
             self.emit(ExitValue(stored))
             return
         # A floating result travels back in the integer result register as the
@@ -9404,13 +9901,7 @@ class Lowerer:
             specifier = chr(data[position])
             position += 1
             if specifier in _FLOAT_CONVERSIONS:
-                if length == "L":
-                    self.error(
-                        f"printf conversion %L{specifier} names a long double, "
-                        "which py2bin's C compiler does not implement",
-                        literal.token,
-                    )
-                if length not in {"", "l"}:
+                if length not in {"", "l", "L"}:
                     # C11 7.21.6.1: 'l' before a floating conversion has no
                     # effect, because the argument is a double either way.
                     self.error(
@@ -10909,15 +11400,20 @@ class Lowerer:
         # Before main's first statement: C11 5.1.2p1 gives every object with
         # static storage duration its initial value before the program starts.
         self.declare_globals()
-        context = FunctionContext(main, None, self.new_label("return_main"), True)
+        context = FunctionContext(
+            main, None, self.new_label("return_main"), True,
+            entry=len(self.operations),
+        )
         self.functions.append(context)
         self.active.append("main")
         self.block(main.body)
         self.active.pop()
         self.functions.pop()
+        self.clear_sites(context)
         self.check_labels(context)
         self.emit(Label(context.return_label))
         # C99: falling off the end of main returns 0.
+        self.run_at_exit(main.token)
         self.emit(Exit(0))
         # After the exit, so nothing can fall into it.
         self.emit_float_dispatch()
@@ -10931,7 +11427,7 @@ class Lowerer:
             self.peak_slots,
             list(self.lowered.values()),
             static_bytes=self.static_bytes,
-            register_homes=True,
+            register_homes="main" not in self.sets_a_jump,
         )
 
 

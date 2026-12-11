@@ -44,6 +44,10 @@ from .ir import (
     Module,
     Return,
     SlotAddress,
+    StackPointer,
+    SetStackPointer,
+    SetJump,
+    LongJump,
     Store,
     Write,
     WriteRuntime,
@@ -734,7 +738,7 @@ def _simple(expression) -> bool:
     if isinstance(
         expression,
         (IntConstant, IntLoad, SlotAddress, GlobalAddress, FunctionAddress,
-         CStringConstant),
+         CStringConstant, StackPointer),
     ):
         answer = True
     elif isinstance(expression, IntUnary):
@@ -1406,6 +1410,9 @@ def _expression(
     if isinstance(expression, SlotAddress):
         words.extend(_slot_address(expression.slot, slot_base))
         return
+    if isinstance(expression, StackPointer):
+        words.append(0x910003E0)  # mov x0, sp
+        return
     if isinstance(expression, GlobalAddress):
         if refs is None:
             # Only the encoders that run _emit_static_block establish X28, and
@@ -1832,6 +1839,69 @@ def _heap_store(words: list[int], operation, slot_base: int, refs) -> None:
     words.append(instruction | (scaled << 10) | (1 << 5))
 
 
+#: Where each pair of registers a callee keeps goes in a jump buffer:
+#: (first, second, byte offset). X29 and X30 are the frame the `SetJump` is
+#: in and the address that frame returns to.
+_KEPT_PAIRS = ((19, 20, 0), (21, 22, 16), (23, 24, 32), (25, 26, 48),
+               (27, 28, 64), (29, 30, 80))
+_KEPT_FLOAT_PAIRS = ((8, 9, 112), (10, 11, 128), (12, 13, 144), (14, 15, 160))
+
+
+def _stack_operation(words: list[int], operation, slot_base: int, refs) -> bool:
+    """Encode the operations that move the stack pointer, or leave here.
+
+    One encoding for every ARM64 platform: none of them asks the system for
+    anything. False when `operation` is not one of them.
+    """
+
+    if isinstance(operation, SetStackPointer):
+        _expression(words, operation.value, slot_base, refs)
+        words.append(0x9100001F)  # mov sp, x0
+        return True
+    if isinstance(operation, SetJump):
+        _expression(words, operation.buffer, slot_base, refs)
+        for first, second, offset in _KEPT_PAIRS:
+            # stp x<first>, x<second>, [x0, #offset]
+            words.append(0xA9000000 | ((offset // 8) << 15) | (second << 10) | first)
+        words.append(0x910003E1)  # mov x1, sp
+        words.append(0xF9000001 | (12 << 10))  # str x1, [x0, #96]
+        # adr x1, <the store below>: seven instructions on from this one.
+        after = 7 * 4
+        words.append(0x10000001 | ((after & 3) << 29) | ((after >> 2) << 5))
+        words.append(0xF9000001 | (13 << 10))  # str x1, [x0, #104]
+        for first, second, offset in _KEPT_FLOAT_PAIRS:
+            # stp d<first>, d<second>, [x0, #offset]
+            words.append(0x6D000000 | ((offset // 8) << 15) | (second << 10) | first)
+        words.append(0xD2800000)  # mov x0, #0
+        # A LongJump arrives here, with what it carries in x0.
+        _store_slot(words, operation.dest_slot, slot_base)
+        return True
+    if isinstance(operation, LongJump):
+        _expression(words, operation.value, slot_base, refs)
+        words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+        _expression(words, operation.buffer, slot_base, refs)
+        words.append(0xAA0003E1)  # mov x1, x0
+        words.extend((0xF94003E0, 0x910043FF))  # ldr x0, [sp]; add sp, #16
+        words.append(0xF100001F)  # cmp x0, #0
+        words.append(0x9A801400)  # cinc x0, x0, eq
+        for first, second, offset in _KEPT_PAIRS:
+            # ldp x<first>, x<second>, [x1, #offset]
+            words.append(
+                0xA9400000 | ((offset // 8) << 15) | (second << 10) | (1 << 5) | first
+            )
+        words.append(0xF9400022 | (12 << 10))  # ldr x2, [x1, #96]
+        words.append(0x9100005F)  # mov sp, x2
+        words.append(0xF9400022 | (13 << 10))  # ldr x2, [x1, #104]
+        for first, second, offset in _KEPT_FLOAT_PAIRS:
+            # ldp d<first>, d<second>, [x1, #offset]
+            words.append(
+                0x6D400000 | ((offset // 8) << 15) | (second << 10) | (1 << 5) | first
+            )
+        words.append(0xD61F0040)  # br x2
+        return True
+    return False
+
+
 def _condition(words: list[int], condition, slot_base: int, refs):
     """Work out a branch's condition; the branch is taken when it is false.
 
@@ -2023,6 +2093,8 @@ def encode_windows(
         labels = {}
         branches = []
         for operation in operations:
+            if _stack_operation(words, operation, slot_base, refs):
+                continue
             if isinstance(operation, Return):
                 if operation.value is not None:
                     _expression(words, operation.value, slot_base, refs)
@@ -2401,6 +2473,8 @@ def _emit_operations(
     labels: dict[str, int] = {}
     branches: list[tuple[int, str, bool]] = []
     for operation in operations:
+        if _stack_operation(words, operation, slot_base, refs):
+            continue
         if isinstance(operation, HeapInit):
             # x0=addr=0, x1=len, x2=prot RW=3, x3=flags, x4=fd=-1, x5=off=0
             words.extend(_mov(0, 0))

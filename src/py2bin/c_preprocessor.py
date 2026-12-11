@@ -3908,6 +3908,26 @@ static int __py2bin_heap_owns(void *__block) {
     return 1;
 }
 
+/* What `atexit` has been handed, in the order it was. `exit`, and a return
+   from `main`, call them last first - the compiler writes that call where a
+   program that uses `atexit` leaves. Thirty-two is what C guarantees. */
+static void (*__py2bin_at_exit[32])(void);
+static int __py2bin_at_exit_count;
+
+int atexit(void (*__function)(void)) {
+    if (__py2bin_at_exit_count >= 32) return 1;
+    __py2bin_at_exit[__py2bin_at_exit_count] = __function;
+    __py2bin_at_exit_count = __py2bin_at_exit_count + 1;
+    return 0;
+}
+
+void __py2bin_run_at_exit(void) {
+    while (__py2bin_at_exit_count > 0) {
+        __py2bin_at_exit_count = __py2bin_at_exit_count - 1;
+        __py2bin_at_exit[__py2bin_at_exit_count]();
+    }
+}
+
 void free(void *__block) {
     size_t *__head;
     size_t __class;
@@ -6096,6 +6116,25 @@ _BUILTIN_HEADERS = {
     # bring is the handful of functions that go with them, written in C.
     "wchar.h": _WCHAR_H,
     "uchar.h": _NULL,
+    # A jump buffer is 192 bytes the compiler fills in itself: the registers
+    # a callee keeps, the two pointers of the frame, and where to come back
+    # to. `setjmp` is a macro, as C says it may be, over the one operation
+    # that does that; no signal mask exists here to save, so the `sig`
+    # forms are the plain ones.
+    "setjmp.h": """
+#ifndef __PY2BIN_SETJMP_H
+#define __PY2BIN_SETJMP_H
+typedef long long jmp_buf[24];
+typedef long long sigjmp_buf[24];
+#define setjmp(__py2bin_env) __py2bin_setjmp(__py2bin_env)
+#define _setjmp(__py2bin_env) __py2bin_setjmp(__py2bin_env)
+#define sigsetjmp(__py2bin_env, __py2bin_mask) __py2bin_setjmp(__py2bin_env)
+#define longjmp(__py2bin_env, __py2bin_value) __py2bin_longjmp(__py2bin_env, __py2bin_value)
+#define _longjmp(__py2bin_env, __py2bin_value) __py2bin_longjmp(__py2bin_env, __py2bin_value)
+#define siglongjmp(__py2bin_env, __py2bin_value) __py2bin_longjmp(__py2bin_env, __py2bin_value)
+#endif
+""",
+    "stdnoreturn.h": "#define noreturn _Noreturn\n",
     "stdbool.h": "#define bool _Bool\n#define true 1\n#define false 0\n"
     "#define __bool_true_false_are_defined 1\n",
     # <math.h> supplies its functions as C source that py2bin then

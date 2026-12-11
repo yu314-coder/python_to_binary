@@ -799,6 +799,7 @@ _CABI_SYMBOLS: dict[str, tuple[str, tuple[str, ...]]] = {
     "PyObject_GC_Del": ("PyObject_GC_Del", ("ptr",)),
     "PyMethod_New": ("PyMethod_New", ("ptr", "ptr")),
     "PyObject_GenericGetAttr": ("PyObject_GenericGetAttr", ("ptr", "ptr")),
+    "PyObject_GenericSetAttr": ("PyObject_GenericSetAttr", ("ptr", "ptr", "ptr")),
     "PyUnicode_CompareWithASCIIString": (
         "PyUnicode_CompareWithASCIIString", ("ptr", "cstr")
     ),
@@ -975,6 +976,7 @@ _CABI_RESULTS: dict[str, str] = {
     "PyObject_GC_Del": "void",
     "PyMethod_New": "ptr",
     "PyObject_GenericGetAttr": "ptr",
+    "PyObject_GenericSetAttr": "int",
     "PyUnicode_CompareWithASCIIString": "int",
     "PyLong_FromVoidPtr": "ptr",
     "PyNumber_ToBase": "ptr",

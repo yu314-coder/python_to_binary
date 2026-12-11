@@ -42,6 +42,10 @@ from .ir import (
     Label,
     Module,
     SlotAddress,
+    StackPointer,
+    SetStackPointer,
+    SetJump,
+    LongJump,
     Store,
     Write,
     WriteRuntime,
@@ -152,6 +156,9 @@ def _expression(
     if isinstance(expression, SlotAddress):
         displacement = slot_base + expression.slot * 8
         code.extend(b"\x48\x8d\x85" + struct.pack("<i", displacement))  # lea rax,[rbp+d]
+        return
+    if isinstance(expression, StackPointer):
+        code.extend(b"\x48\x89\xe0")  # mov rax, rsp
         return
     if isinstance(expression, IntUnary):
         _expression(code, expression.operand, slot_base, refs)
@@ -871,6 +878,61 @@ def _file_call_shape(operation, system) -> tuple[int, tuple]:
 _AT_FORMS = frozenset({"mkdir", "rmdir", "unlink", "rename", "access"})
 
 
+def _stack_operation(code: bytearray, operation, slot_base: int, refs) -> bool:
+    """Encode the operations that move the stack pointer, or leave here.
+
+    One encoding for every x86-64 platform: none of them asks the system for
+    anything. The registers kept are those either convention has a callee
+    keep - RDI and RSI are Windows', and cost nothing elsewhere. False when
+    `operation` is not one of them.
+    """
+
+    if isinstance(operation, SetStackPointer):
+        _expression(code, operation.value, slot_base, refs)
+        code.extend(b"\x48\x89\xc4")  # mov rsp, rax
+        return True
+    if isinstance(operation, SetJump):
+        _expression(code, operation.buffer, slot_base, refs)
+        code.extend(b"\x48\x89\x18")      # mov [rax], rbx
+        code.extend(b"\x48\x89\x68\x08")  # mov [rax+8], rbp
+        code.extend(b"\x48\x89\x60\x10")  # mov [rax+16], rsp
+        code.extend(b"\x4c\x89\x60\x18")  # mov [rax+24], r12
+        code.extend(b"\x4c\x89\x68\x20")  # mov [rax+32], r13
+        code.extend(b"\x4c\x89\x70\x28")  # mov [rax+40], r14
+        code.extend(b"\x4c\x89\x78\x30")  # mov [rax+48], r15
+        code.extend(b"\x48\x89\x78\x38")  # mov [rax+56], rdi
+        code.extend(b"\x48\x89\x70\x40")  # mov [rax+64], rsi
+        # lea rcx, [rip+6]: the store below, past the two instructions between.
+        code.extend(b"\x48\x8d\x0d" + struct.pack("<i", 6))
+        code.extend(b"\x48\x89\x48\x48")  # mov [rax+72], rcx
+        code.extend(b"\x31\xc0")          # xor eax, eax
+        # A LongJump arrives here, with what it carries in rax.
+        displacement = slot_base + operation.dest_slot * 8
+        code.extend(b"\x48\x89\x85" + struct.pack("<i", displacement))
+        return True
+    if isinstance(operation, LongJump):
+        _expression(code, operation.value, slot_base, refs)
+        code.extend(b"\x50")  # push rax
+        _expression(code, operation.buffer, slot_base, refs)
+        code.extend(b"\x48\x89\xc1")  # mov rcx, rax
+        code.extend(b"\x58")  # pop rax
+        code.extend(b"\x48\x85\xc0")  # test rax, rax
+        code.extend(b"\x75\x05")  # jnz over the next instruction
+        code.extend(b"\xb8\x01\x00\x00\x00")  # mov eax, 1
+        code.extend(b"\x48\x8b\x19")      # mov rbx, [rcx]
+        code.extend(b"\x48\x8b\x69\x08")  # mov rbp, [rcx+8]
+        code.extend(b"\x48\x8b\x61\x10")  # mov rsp, [rcx+16]
+        code.extend(b"\x4c\x8b\x61\x18")  # mov r12, [rcx+24]
+        code.extend(b"\x4c\x8b\x69\x20")  # mov r13, [rcx+32]
+        code.extend(b"\x4c\x8b\x71\x28")  # mov r14, [rcx+40]
+        code.extend(b"\x4c\x8b\x79\x30")  # mov r15, [rcx+48]
+        code.extend(b"\x48\x8b\x79\x38")  # mov rdi, [rcx+56]
+        code.extend(b"\x48\x8b\x71\x40")  # mov rsi, [rcx+64]
+        code.extend(b"\xff\x61\x48")      # jmp [rcx+72]
+        return True
+    return False
+
+
 def _emit_x86_operations(
     code: bytearray,
     operations,
@@ -884,6 +946,8 @@ def _emit_x86_operations(
     labels: dict[str, int] = {}
     branches: list[tuple[int, str]] = []
     for operation in operations:
+        if _stack_operation(code, operation, slot_base, refs):
+            continue
         if isinstance(operation, HeapInit):
             code.extend(b"\x31\xff")  # xor edi, edi (addr = 0)
             code.extend(b"\x48\xc7\xc6" + struct.pack("<I", operation.size))
@@ -1315,6 +1379,8 @@ def encode_windows(
         labels = {}
         branches = []
         for operation in operations:
+            if _stack_operation(code, operation, slot_base, refs):
+                continue
             if isinstance(operation, Return):
                 if operation.value is not None:
                     _expression(code, operation.value, slot_base, refs)

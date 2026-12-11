@@ -287,10 +287,20 @@ class IndirectCall:
     arguments: tuple["IntExpression", ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class StackPointer:
+    """Where the stack pointer is, as a number.
+
+    Read as a statement's whole value - `Store(slot, StackPointer())` - so
+    that nothing an expression is holding on the stack is under it.
+    """
+
+
 IntExpression = (
     IntConstant
     | IntLoad
     | SlotAddress
+    | StackPointer
     | GlobalAddress
     | FunctionAddress
     | IntUnary
@@ -517,6 +527,46 @@ class Return:
     value: IntExpression | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class SetStackPointer:
+    """Move the stack pointer to ``value``.
+
+    How an array whose length is only known as the program runs gets its
+    room: the frame's slots are reached from the frame pointer, which this
+    leaves alone, and a function's epilogue takes the stack pointer back from
+    the frame pointer, so whatever was taken is given back on return. The
+    value must keep the alignment the stack pointer had.
+    """
+
+    value: "IntExpression"
+
+
+@dataclass(frozen=True, slots=True)
+class SetJump:
+    """C's ``setjmp``: note where this is in ``buffer``, and answer 0.
+
+    ``buffer`` is the address of 192 bytes. What is written there is the
+    registers a callee must keep, the frame and stack pointers, and the
+    address of the instruction after this one. ``dest_slot`` receives 0 now,
+    and the value a `LongJump` carries each time one comes back here.
+    """
+
+    buffer: "IntExpression"
+    dest_slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class LongJump:
+    """C's ``longjmp``: go back to where ``buffer`` was filled in.
+
+    ``value`` is what the `SetJump` there answers this time, and 1 if it is
+    0, which is C's rule. Nothing after this runs.
+    """
+
+    buffer: "IntExpression"
+    value: "IntExpression"
+
+
 Operation = (
     Write
     | Store
@@ -533,6 +583,9 @@ Operation = (
     | FileCall
     | EntryArguments
     | Return
+    | SetStackPointer
+    | SetJump
+    | LongJump
 )
 
 

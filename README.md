@@ -2522,7 +2522,7 @@ first thing to notice. And a `return` here is signalled by raising
 
 ### The interpreter surface it may use
 
-- A fixed table of 109 exported CPython entry points:
+- A fixed table of 110 exported CPython entry points:
   `PyBytes_FromStringAndSize`, `PyCFunction_New`, `PyDict_New`,
   `PyDict_SetItem`, `PyErr_Clear`, `PyErr_ExceptionMatches`,
   `PyErr_GetHandledException`, `PyErr_GetRaisedException`, `PyErr_Occurred`,
@@ -2546,7 +2546,7 @@ first thing to notice. And a `return` here is signalled by raising
   `PyNumber_ToBase`, `PyNumber_TrueDivide`, `PyNumber_Xor`, `PyObject_Call`,
   `PyObject_CallNoArgs`, `PyObject_CallOneArg`, `PyObject_DelItem`,
   `PyObject_Format`, `PyObject_GC_Del`, `PyObject_GC_UnTrack`,
-  `PyObject_GenericGetAttr`, `PyObject_GetAttr`, `PyObject_GetAttrString`,
+  `PyObject_GenericGetAttr`, `PyObject_GenericSetAttr`, `PyObject_GetAttr`, `PyObject_GetAttrString`,
   `PyObject_GetItem`, `PyObject_GetIter`, `PyObject_IsInstance`,
   `PyObject_IsTrue`, `PyObject_Repr`, `PyObject_RichCompare`,
   `PyObject_RichCompareBool`, `PyObject_SetAttr`, `PyObject_SetAttrString`,
@@ -2990,6 +2990,71 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - what the last round refused
+
+The note below ended each language with a list of what was refused by name.
+This is those lists, done.
+
+**Python (`compile-capi`).** *`__code__`.* A compiled function has no
+bytecode, so there is no code object that is it. It now carries a
+description of itself - its parameters, its local names, the names it
+shares with the scopes around it, and whether it is a generator, a
+coroutine or an async generator - and the first time `__code__` is asked
+for, that description is compiled into a real code object with the
+function's name, qualified name and first line. So `co_argcount`,
+`co_kwonlyargcount`, `co_posonlyargcount`, `co_varnames`, `co_freevars`,
+`co_cellvars` and the kind flags in `co_flags` are what CPython gives, and
+everything that reads them works: `inspect.isfunction`,
+`isgeneratorfunction`, `iscoroutinefunction`, `isasyncgenfunction`,
+`getfullargspec`, and `isinstance(f, types.FunctionType)`. The body is not
+in it: `co_code` and `co_consts` are those of an empty function, and the
+program's source is still not in the executable. Assigning to `__code__` is
+refused when the assignment is reached, since the body is machine code and
+would not change. A function a decorator writes on - `functools.wraps`,
+`abstractmethod` - says it is a function too, and copies as itself.
+
+**C.** *Arrays whose length is worked out as the program runs* - `int
+a[n]`, `double m[rows][cols]`, a parameter `int m[n][k]`, `sizeof a` - are
+given their room when the declaration is reached and give it back when the
+block ends, a loop's on every turn; `goto` and `longjmp` leave them as C
+says. *`<setjmp.h>`*: `setjmp` and `longjmp`, saving and restoring the
+registers a call must keep, on ARM64 and x86-64. *`long double`* is
+accepted with the format of `double` on every target - which is what it is
+on ARM64 macOS and on Windows, and fewer digits than x86-64 Linux gives it.
+`_Noreturn` and `<stdnoreturn.h>` are read, and `atexit` exists: what it is
+handed runs, last first, at `exit` and when `main` returns.
+
+**C++.** *A class with both a copy and a move.* Which one a line runs is
+read off the line: `T b = std::move(a);`, `b = std::move(a);`, a member or
+base built from a moved one, `return std::move(x);`, a returned parameter
+or local that is not built in place, a temporary assigned, and an argument
+handed to a function taking the class. A moved `const` object is copied, as
+C++ says. A temporary handed to a parameter taken by value is the
+parameter, with no copy between. Still refused by name, because the line
+that moves is written for a type it does not know or is not written at all:
+a move into a library template (`v.push_back(std::move(x))`), such a class
+as a template argument, a function template handed one (`std::swap`), and
+the move C++ writes for a class that only holds one.
+
+*A `const` and a plain method of one name with different bodies.* The call
+is sent to the one the object's constness chooses - read from the
+declaration of a local, a parameter, a member, a global, what a call
+answers, or `this` inside a `const` method - and refused by name where that
+cannot be read.
+
+*Pointers to functions and classes.* A pointer to a function that takes or
+answers a class - a typedef, a table of them, a parameter, a member - is
+called with the room for its answer handed over like any other call. A
+template parameter is matched against a function pointer's type: `template
+<class R, class... A> R call(R (*f)(A...), A... a)`. A function template's
+default argument is used where no call argument settles the parameter.
+`using ns::f;` names the one function it names where two namespaces
+declare it.
+
+2718 tests; 1034 programs against clang++ on the host, and 5 more with no
+reference; 15 projects; 6774 builds across six targets; 137 Python programs
+against CPython through `compile-capi`, and 30 C programs against clang.
+
 ### 0.9.13 - every kind of function, in all three languages
 
 Programs written to use each kind of function a language has - one kind at
@@ -3028,9 +3093,6 @@ it overflows, divides by zero or recurses too far - which it can do because
 such a function changes nothing. On the grid below the function-call row
 went from 113 ms to 33, against the interpreter's 153.
 
-Not done: `inspect.isfunction`, `inspect.isgeneratorfunction` and
-`__code__` answer as they do for a function written in C.
-
 **C.** *Compound literals* - `(struct P){ 1, 2 }`, `(int[]){ 1, 2, 3 }`,
 `&(int){ 5 }` - are objects of the block they stand in. *`vprintf`,
 `vfprintf`, `vsprintf` and `vsnprintf`* exist, on a formatter in `<stdio.h>`
@@ -3040,9 +3102,6 @@ refused. *`qsort` and `bsearch`* exist. `int f();` followed by the
 declaration that says what it takes is accepted. A parameter written as an
 array may have any bound C allows: `int a[n]`, `int a[static 3]`. A string
 that fills a `char` array may wear braces.
-
-Not done, and refused by name: an array whose inner dimension or own
-length is a variable, `<setjmp.h>`, and `long double`.
 
 **C++.** `auto f(int a) -> double` is read as the function it declares, so
 its calls have a type. `[=, &total]` and `[&, count]` capture as written.
@@ -3064,13 +3123,6 @@ same call where it answers an object - `cout << shapes[i]->name()`, or
 `string s = r->name();` on a reference to a `shared_ptr` - is handed room
 for its answer. `new Rect(*this)`, which is how `clone()` is written, copies
 with the copy C++ writes for a class whose author wrote none.
-
-Not done, and refused by name: a class declaring both a copy and a move
-constructor, a `const` and a non-`const` overload with different bodies, a
-template whose parameter is matched against a function pointer's type, a
-function template's default argument that no call argument settles, a
-`using` declaration choosing between two namespaces' functions of one name,
-and a pointer to a function answering a class.
 
 2717 tests; 1018 programs against clang++ on the host, and 5 more with no
 reference; 15 projects; 6672 builds across six targets; 135 Python programs

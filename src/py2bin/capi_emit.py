@@ -958,6 +958,19 @@ class _py2bin_abstract:
         self._py2bin_held = _py2bin_fn
         self.__doc__ = _py2bin_fn.__doc__
 
+    # It stands for the function inside and is one to whoever asks:
+    # `isinstance(f, FunctionType)` reads `__class__` where the type says
+    # no, and a function is copied as itself.
+    @property
+    def __class__(self):
+        return self._py2bin_held.__class__
+
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, _py2bin_memo):
+        return self
+
     def __get__(self, _py2bin_obj, _py2bin_owner=None):
         if _py2bin_obj is None:
             # Itself, not the function inside: read off the class is exactly
@@ -1013,6 +1026,11 @@ class _py2bin_abstract:
         return _py2bin_base.replace(
             parameters=_py2bin_parts, return_annotation=_py2bin_back
         )
+
+
+_py2bin_abstract.__name__ = "function"
+_py2bin_abstract.__qualname__ = "function"
+_py2bin_abstract.__module__ = "builtins"
 '''
 
 #: The in-place form of each operator, for `x += y` and its relatives. The
@@ -1274,6 +1292,7 @@ extern void PyObject_GC_UnTrack(void *object);
 extern void PyObject_GC_Del(void *object);
 extern PyObject *PyMethod_New(PyObject *function, PyObject *self);
 extern PyObject *PyObject_GenericGetAttr(PyObject *object, PyObject *name);
+extern int PyObject_GenericSetAttr(PyObject *object, PyObject *name, PyObject *value);
 extern int PyUnicode_CompareWithASCIIString(PyObject *text, const char *other);
 extern PyObject *PyLong_FromVoidPtr(void *pointer);
 extern PyObject *PyNumber_ToBase(PyObject *number, int base);
@@ -1293,7 +1312,7 @@ static PyObject *_py2bin_function_missing = 0;
 static long long _py2bin_function_at = 0;
 static struct _py2bin_member _py2bin_function_members[10];
 static struct PyMethodDef _py2bin_function_methods[2];
-static struct _py2bin_slot _py2bin_function_slots[10];
+static struct _py2bin_slot _py2bin_function_slots[12];
 static struct _py2bin_spec _py2bin_function_spec;
 
 /* 0 how it is called, 1 the compiled function, 2 __dict__, 3 __name__,
@@ -1301,7 +1320,11 @@ static struct _py2bin_spec _py2bin_function_spec;
    8 __kwdefaults__, 9 __annotations__, 10 __closure__ - what a nested
    function took from the scope around it, and nothing for any other.
    Then two that are not this object's to release: 11 the compiled body,
-   12 what it is handed first, which the compiled function holds. */
+   12 what it is handed first, which the compiled function holds. 13 is
+   `__code__` once something has asked for it, and 14 to 17 what it is made
+   from: a description of the function, the file, its name and its
+   qualified name as the `def` gave them. 18 is its first line, a number
+   and not an object. */
 #define _PY2BIN_FN(object, field) \
     (*(PyObject **)((char *)(object) + _py2bin_function_at + 8 * (field)))
 
@@ -1330,7 +1353,8 @@ static int _py2bin_function_traverse(
 ) {
     long long field;
     int answered;
-    for (field = 1; field <= 10; field += 1) {
+    for (field = 1; field <= 17; field += 1) {
+        if (field == 11 || field == 12) continue;
         if (_PY2BIN_FN(self, field)) {
             answered = visit(_PY2BIN_FN(self, field), argument);
             if (answered) return answered;
@@ -1342,12 +1366,186 @@ static int _py2bin_function_traverse(
 static int _py2bin_function_clear(PyObject *self) {
     long long field;
     PyObject *held;
-    for (field = 1; field <= 10; field += 1) {
+    for (field = 1; field <= 17; field += 1) {
+        if (field == 11 || field == 12) continue;
         held = _PY2BIN_FN(self, field);
         _PY2BIN_FN(self, field) = 0;
         if (held) Py_DecRef(held);
     }
     return 0;
+}
+
+/* The description's own code object among what `code` holds, however deep. */
+static PyObject *_py2bin_code_within(PyObject *code) {
+    PyObject *held = PyObject_GetAttrString(code, "co_consts");
+    PyObject *kind = PyObject_GetAttrString(code, "__class__");
+    PyObject *one;
+    PyObject *its;
+    PyObject *found = 0;
+    long long index;
+    long long count = held ? PyObject_Size(held) : 0;
+    for (index = 0; index < count && !found; index += 1) {
+        one = PyTuple_GetItem(held, index);
+        its = one ? PyObject_GetAttrString(one, "__class__") : 0;
+        if (its) Py_DecRef(its); else PyErr_Clear();
+        if (!one || its != kind) continue;
+        its = PyObject_GetAttrString(one, "co_name");
+        if (its && PyUnicode_CompareWithASCIIString(its, "__py2bin_described") == 0) {
+            Py_IncRef(one);
+            found = one;
+        } else {
+            found = _py2bin_code_within(one);
+        }
+        if (its) Py_DecRef(its);
+    }
+    if (held) Py_DecRef(held);
+    if (kind) Py_DecRef(kind);
+    return found;
+}
+
+static void _py2bin_function_no(PyObject *said) {
+    if (!said) return;
+    PyErr_SetObject(_py2bin_function_missing, said);
+    Py_DecRef(said);
+}
+
+/* Takes over `named` and `value`. */
+static int _py2bin_function_kept(PyObject *given, PyObject *named, PyObject *value) {
+    int answered = -1;
+    if (named && value) answered = PyDict_SetItem(given, named, value);
+    if (named) Py_DecRef(named);
+    if (value) Py_DecRef(value);
+    return answered;
+}
+
+/* `__code__`. A compiled function has no bytecode, so there is no code
+   object that *is* it. What it carries instead is a description: its
+   parameters, its local names and the names it shares with the scopes
+   around it, and whether it is a generator or a coroutine - written as a
+   function with nothing in its body. Compiled here, the first time it is
+   asked for, that gives a real code object which says of the function
+   everything a code object says that is not the body. */
+static PyObject *_py2bin_function_code(PyObject *self) {
+    PyObject *builtins;
+    PyObject *compiler;
+    PyObject *whole = 0;
+    PyObject *found;
+    PyObject *changed;
+    PyObject *given;
+    PyObject *none;
+    PyObject *held;
+    int kept;
+    PyObject *made = _PY2BIN_FN(self, 13);
+    if (made) { Py_IncRef(made); return made; }
+    if (!_PY2BIN_FN(self, 14)) {
+        _py2bin_function_no(PyUnicode_FromString(
+            "this compiled function has no '__code__': py2bin kept no "
+            "description of it to make one from"));
+        return 0;
+    }
+    builtins = PyImport_ImportModule("builtins");
+    compiler = builtins ? PyObject_GetAttrString(builtins, "compile") : 0;
+    if (builtins) Py_DecRef(builtins);
+    given = compiler ? PyTuple_New(3) : 0;
+    if (given) {
+        Py_IncRef(_PY2BIN_FN(self, 14));
+        PyTuple_SetItem(given, 0, _PY2BIN_FN(self, 14));
+        Py_IncRef(_PY2BIN_FN(self, 15));
+        PyTuple_SetItem(given, 1, _PY2BIN_FN(self, 15));
+        PyTuple_SetItem(given, 2, PyUnicode_FromString("exec"));
+        whole = PyObject_Call(compiler, given, 0);
+        Py_DecRef(given);
+    }
+    if (compiler) Py_DecRef(compiler);
+    if (!whole) return 0;
+    found = _py2bin_code_within(whole);
+    Py_DecRef(whole);
+    if (!found) {
+        if (!PyErr_Occurred()) _py2bin_function_no(
+            PyUnicode_FromString("'__code__' could not be made"));
+        return 0;
+    }
+    changed = PyObject_GetAttrString(found, "replace");
+    given = PyDict_New();
+    none = PyTuple_New(0);
+    if (changed && given && none) {
+        held = _PY2BIN_FN(self, 16);
+        Py_IncRef(held);
+        kept = _py2bin_function_kept(given, PyUnicode_FromString("co_name"), held);
+        held = _PY2BIN_FN(self, 17);
+        Py_IncRef(held);
+        if (kept == 0) kept = _py2bin_function_kept(
+            given, PyUnicode_FromString("co_qualname"), held);
+        else Py_DecRef(held);
+        if (kept == 0) kept = _py2bin_function_kept(
+            given, PyUnicode_FromString("co_firstlineno"),
+            PyLong_FromLongLong((long long)_PY2BIN_FN(self, 18)));
+        made = kept == 0 ? PyObject_Call(changed, none, given) : 0;
+    }
+    if (changed) Py_DecRef(changed);
+    if (given) Py_DecRef(given);
+    if (none) Py_DecRef(none);
+    Py_DecRef(found);
+    if (!made) return 0;
+    _PY2BIN_FN(self, 13) = made;
+    Py_IncRef(made);
+    return made;
+}
+
+/* What `__code__` is to be made from; see above. Takes over the four
+   objects; the line is a number and not one. */
+static void _py2bin_function_described(
+    PyObject *function, PyObject *described, PyObject *file,
+    PyObject *name, PyObject *qualname, long long line
+) {
+    if (!function || !described || !file || !name || !qualname) {
+        if (described) Py_DecRef(described);
+        if (file) Py_DecRef(file);
+        if (name) Py_DecRef(name);
+        if (qualname) Py_DecRef(qualname);
+        PyErr_Clear();
+        return;
+    }
+    _PY2BIN_FN(function, 14) = described;
+    _PY2BIN_FN(function, 15) = file;
+    _PY2BIN_FN(function, 16) = name;
+    _PY2BIN_FN(function, 17) = qualname;
+    _PY2BIN_FN(function, 18) = (PyObject *)(void *)line;
+}
+
+/* Anything may be written on a function but the two things that say what
+   it is. Python swaps a function's body by assigning `__code__`; this one's
+   body is machine code, and taking the assignment would leave a function
+   that says it runs one thing and runs another. */
+static int _py2bin_function_setattr(PyObject *self, PyObject *name, PyObject *value) {
+    if (PyUnicode_CompareWithASCIIString(name, "__code__") == 0) {
+        _py2bin_function_no(PyUnicode_FromString(
+            "the '__code__' of a function py2bin compiled cannot be "
+            "replaced: its body is machine code, not the code object"));
+        return -1;
+    }
+    if (PyUnicode_CompareWithASCIIString(name, "__class__") == 0) {
+        _py2bin_function_no(PyUnicode_FromString(
+            "the '__class__' of a function py2bin compiled cannot be replaced"));
+        return -1;
+    }
+    return PyObject_GenericSetAttr(self, name, value);
+}
+
+/* The type every Python function is of. `isinstance(f, FunctionType)`
+   asks an object's `__class__` where its type says no, and a compiled
+   function is a function in every way a program can ask about. */
+static PyObject *_py2bin_function_class = 0;
+static PyObject *_py2bin_function_kind(void) {
+    PyObject *types;
+    if (!_py2bin_function_class) {
+        types = PyImport_ImportModule("types");
+        _py2bin_function_class = types
+            ? PyObject_GetAttrString(types, "FunctionType") : 0;
+        if (types) Py_DecRef(types);
+    }
+    if (_py2bin_function_class) Py_IncRef(_py2bin_function_class);
+    return _py2bin_function_class;
 }
 
 static void _py2bin_function_dealloc(PyObject *self) {
@@ -1398,10 +1596,18 @@ static PyObject *_py2bin_function_repr(PyObject *self) {
    its signature, which is what `inspect.signature` reads; and annotations,
    which are an empty dictionary until something is written there. */
 static PyObject *_py2bin_function_getattr(PyObject *self, PyObject *name) {
-    PyObject *found = PyObject_GenericGetAttr(self, name);
+    PyObject *found;
     PyObject *asked;
     PyObject *reader;
+    if (PyUnicode_CompareWithASCIIString(name, "__class__") == 0) {
+        return _py2bin_function_kind();
+    }
+    found = PyObject_GenericGetAttr(self, name);
     if (found || !PyErr_ExceptionMatches(_py2bin_function_missing)) return found;
+    if (PyUnicode_CompareWithASCIIString(name, "__code__") == 0) {
+        PyErr_Clear();
+        return _py2bin_function_code(self);
+    }
     if (PyUnicode_CompareWithASCIIString(name, "__text_signature__") == 0) {
         PyErr_Clear();
         return PyObject_GetAttr(_PY2BIN_FN(self, 1), name);
@@ -1507,12 +1713,13 @@ static int _py2bin_function_ready(void) {
     _PY2BIN_FN_SLOT(58, _py2bin_function_getattr)
     _PY2BIN_FN_SLOT(64, _py2bin_function_methods)
     _PY2BIN_FN_SLOT(66, _py2bin_function_repr)
+    _PY2BIN_FN_SLOT(69, _py2bin_function_setattr)
     _PY2BIN_FN_SLOT(71, _py2bin_function_traverse)
     _PY2BIN_FN_SLOT(72, _py2bin_function_members)
     _py2bin_function_slots[slot].slot = 0;
     _py2bin_function_slots[slot].pfunc = 0;
     _py2bin_function_spec.name = "function";
-    _py2bin_function_spec.basicsize = (int)(_py2bin_function_at + 8 * 13);
+    _py2bin_function_spec.basicsize = (int)(_py2bin_function_at + 8 * 19);
     _py2bin_function_spec.itemsize = 0;
     /* Collected, called through its vector, bound like a method, and not
        made by calling the type. */
@@ -2102,6 +2309,8 @@ class CApiEmitter:
         self.value_functions: list[tuple[str, int]] = []
         #: The name and module each of those shows a program.
         self.value_function_shown: dict[str, tuple[str, str]] = {}
+        #: name -> (what its `__code__` is made from, first line, file)
+        self.value_function_described: dict[str, tuple[str, int, str]] = {}
 
     # --- helpers ---------------------------------------------------------
 
@@ -8656,6 +8865,16 @@ class CApiEmitter:
         )
         self.emit(f"Py_DecRef({held});", indent)
         self.checked(target, indent)
+        described = self.described(node, shown)
+        if described is not None:
+            self.emit(
+                f"_py2bin_function_described({target}, "
+                f"PyUnicode_FromString({_c_string(described[0])}), "
+                f"PyUnicode_FromString({_c_string(self.described_file)}), "
+                f"PyUnicode_FromString({_c_string(shown)}), "
+                f"PyUnicode_FromString({_c_string(qualified)}), {described[1]});",
+                indent,
+            )
         positional = len(arguments.defaults)
         if positional:
             kept = self.temporary()
@@ -9413,6 +9632,21 @@ class CApiEmitter:
             self.emit(f"Py_DecRef({doc});", indent)
         return namespace
 
+    def described(self, node: ast.AST, shown: str) -> "tuple[str, int] | None":
+        """The description of the function `node` defines, and its first line."""
+
+        decorators = getattr(node, "decorator_list", None) or []
+        line = min(
+            [getattr(node, "lineno", 0)]
+            + [getattr(one, "lineno", 0) for one in decorators]
+        )
+        written = getattr(self, "descriptions", {}).get((line, shown))
+        if not written:
+            return None
+        at = self.descriptions_taken.get((line, shown), 0)
+        self.descriptions_taken[(line, shown)] = at + 1
+        return written[min(at, len(written) - 1)], line
+
     def write_wrapper(self, node: ast.FunctionDef) -> None:
         """A Python callable for a module-level `def`.
 
@@ -9451,6 +9685,11 @@ class CApiEmitter:
         self.value_function_shown[self.prefix + node.name] = (
             node.name, self.module_name
         )
+        described = self.described(node, node.name)
+        if described is not None:
+            self.value_function_described[self.prefix + node.name] = (
+                *described, self.described_file
+            )
         outer = self.current
         self.current = function
         for name in parameters:
@@ -10285,6 +10524,11 @@ class CApiEmitter:
 
         if entry and origin:
             self.entry_file = Path(origin).name
+        # What each function's `__code__` is made from, read before anything
+        # below rewrites the tree.
+        self.descriptions = _descriptions(tree)
+        self.descriptions_taken: "dict[tuple[int, str], int]" = {}
+        self.described_file = origin or "<compiled>"
         # A refusal names the file it is in. One emitter writes every module
         # of the program, and it was made with the entry's path - so a
         # construct refused in an imported module was reported at its own
@@ -11197,6 +11441,15 @@ class CApiEmitter:
             out.append(
                 f"    if (!_py2bin_fn_{name}) {{ PyErr_Print(); exit(1); }}"
             )
+            described = self.value_function_described.get(name)
+            if described is not None:
+                out.append(
+                    f"    _py2bin_function_described(_py2bin_fn_{name}, "
+                    f"PyUnicode_FromString({_c_string(described[0])}), "
+                    f"PyUnicode_FromString({_c_string(described[2])}), "
+                    f"PyUnicode_FromString({_c_string(shown)}), "
+                    f"PyUnicode_FromString({_c_string(shown)}), {described[1]});"
+                )
         for name, key in self.linked:
             # Registered under its own name *before* the body runs, so an
             # import of it - even from inside its own body - finds this object
@@ -11687,6 +11940,87 @@ def warn_as_python_would(tree: ast.Module, path: Path | str) -> None:
             look(child, in_finally, deeper)
 
     look(tree, False, False)
+
+
+def _described(code) -> "str | None":
+    """A function with this code object's shape and nothing in its body.
+
+    Its parameters, its locals in the order they are numbered, the names it
+    shares with what is around it and inside it, and its kind. It is what a
+    compiled function's `__code__` is made from when a program asks: the
+    body is machine code, and none of the source travels in the binary.
+    """
+
+    names = list(code.co_varnames)
+    if not all(name.isidentifier() for name in names):
+        return None
+    positional = code.co_argcount
+    only = code.co_posonlyargcount
+    at = positional + code.co_kwonlyargcount
+    parameters = names[:only]
+    if only:
+        parameters.append("/")
+    parameters.extend(names[only:positional])
+    if code.co_flags & 0x04:
+        parameters.append(f"*{names[at]}")
+        at += 1
+    elif code.co_kwonlyargcount:
+        parameters.append("*")
+    parameters.extend(names[positional: positional + code.co_kwonlyargcount])
+    if code.co_flags & 0x08:
+        parameters.append(f"**{names[at]}")
+        at += 1
+    taken = set(names[:at])
+    shared = [name for name in code.co_freevars if name.isidentifier()]
+    held = [name for name in code.co_cellvars if name.isidentifier()]
+    body = [f"{name} = None" for name in names[at:]]
+    body.extend(f"{name} = None" for name in held if name not in taken)
+    if held:
+        body.append(f"(lambda: ({', '.join(held)},))")
+    if shared:
+        body.append(f"({', '.join(shared)},)")
+    if code.co_flags & (0x20 | 0x200):
+        body.append("yield")
+    if not body:
+        body.append("pass")
+    word = "async def" if code.co_flags & (0x80 | 0x200) else "def"
+    lines = [f"{word} __py2bin_described({', '.join(parameters)}):"]
+    lines.extend(f"    {line}" for line in body)
+    if shared or code.co_flags & 0x10:
+        around = ["def __py2bin_around():"]
+        around.extend(f"    {name} = None" for name in shared)
+        around.extend(f"    {line}" for line in lines)
+        lines = around
+    return "\n".join(lines) + "\n"
+
+
+def _descriptions(tree: ast.Module) -> "dict[tuple[int, str], list[str]]":
+    """Each function a module defines, described: (first line, name) -> them.
+
+    Read off what Python itself compiles the module to, before anything
+    here has rewritten it - a generator is a class by the time it is
+    emitted, and no longer says that it was one.
+    """
+
+    found: "dict[tuple[int, str], list[str]]" = {}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            whole = compile(copy.deepcopy(tree), "<described>", "exec", dont_inherit=True)
+    except (SyntaxError, ValueError, TypeError, RecursionError):
+        return found
+    kind = type(whole)
+    pending = [whole]
+    while pending:
+        code = pending.pop()
+        inner = [one for one in code.co_consts if isinstance(one, kind)]
+        pending.extend(reversed(inner))
+        if code is whole or code.co_name.startswith("<") and code.co_name != "<lambda>":
+            continue
+        written = _described(code)
+        if written is not None:
+            found.setdefault((code.co_firstlineno, code.co_name), []).append(written)
+    return found
 
 
 def python_to_capi_c(source: str, path: Path | str = "<string>") -> str:
