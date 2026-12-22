@@ -37,10 +37,12 @@ from __future__ import annotations
 import bisect
 import functools
 import itertools
-import re
 import sys
+import zlib
 from dataclasses import dataclass, field, replace as _a_copy_with
 from pathlib import Path
+
+from . import patterns as re
 
 
 class CppTranslationError(ValueError):
@@ -196,6 +198,8 @@ class Method:
     #: method Windows calls, so a call through it is written the way Windows
     #: makes one - and so is every override of it, declared so or not.
     platform: bool = False
+    #: How many of the last parameters have a default, so may be left out.
+    optional: int = 0
 
 
 @dataclass
@@ -585,48 +589,46 @@ def _map_code(text: str, change) -> str:
     """
 
     out = []
-    chunk = []
-    index = 0
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char in "\"'":
-            # The prefix goes with the literal: `L"hi"` blanked to `L     `
-            # leaves an `L` standing, and an `L` reads as a name.
-            code = "".join(chunk)
-            prefix = ""
-            for spelled in ("u8", "L", "u", "U"):
-                if not code.endswith(spelled):
-                    continue
-                before = code[: -len(spelled)]
-                if before and (before[-1].isalnum() or before[-1] == "_"):
-                    continue
-                prefix = spelled
-                break
-            out.append(change(code[: len(code) - len(prefix)]))
-            chunk = []
-            quote = char
-            literal = [prefix, char]
-            index += 1
-            while index < length:
-                # A literal ends on its own line: see `_past_literal`.
-                if text[index] == "\n":
-                    break
-                if text[index] == "\\" and index + 1 < length:
-                    literal.append(text[index:index + 2])
-                    index += 2
-                    continue
-                literal.append(text[index])
-                if text[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            out.append("".join(literal))
-            continue
-        chunk.append(char)
-        index += 1
-    out.append(change("".join(chunk)))
+    began = 0
+    while True:
+        found = _A_QUOTE.search(text, began)
+        if found is None:
+            break
+        at = found.start()
+        # The prefix goes with the literal: `L"hi"` blanked to `L     `
+        # leaves an `L` standing, and an `L` reads as a name.
+        opens = _opens_with_its_prefix(text, began, at)
+        out.append(change(text[began:opens]))
+        # A literal ends on its own line: see `_past_literal`.
+        began = _LITERAL_REST[text[at]].match(text, at + 1).end()
+        out.append(text[opens:began])
+    out.append(change(text[began:]))
     return "".join(out)
+
+
+_A_QUOTE = re.compile("[\"']")
+_LITERAL_OPENS = re.compile("[#\"']")
+_LITERAL_REST = {
+    quote: re.compile(rf"(?:\\[\s\S]|[^\\\n{quote}]|\\\Z)*{quote}?")
+    for quote in "\"'"
+}
+
+
+def _opens_with_its_prefix(text: str, began: int, at: int) -> int:
+    """Where the literal whose quote is at `at` begins, `L` or `u8` and all."""
+
+    for spelled in ("u8", "L", "u", "U"):
+        start = at - len(spelled)
+        if start < began or not text.startswith(spelled, start):
+            continue
+        if start > began and (text[start - 1].isalnum() or text[start - 1] == "_"):
+            continue
+        return start
+    return at
+
+
+_A_BRACE_OR_QUOTE = re.compile("[{}\"']")
+
 
 def _matching(text: str, opening: int) -> int:
     """The index just past the brace that closes the one at `opening`.
@@ -639,22 +641,20 @@ def _matching(text: str, opening: int) -> int:
 
     depth = 0
     index = opening
-    while index < len(text):
-        piece = text[index]
-        if piece in "\"'":
-            quote = piece
-            index += 1
-            while index < len(text) and text[index] not in (quote, "\n"):
-                index += 2 if text[index] == "\\" else 1
-            index += 1
-            continue
+    while True:
+        found = _A_BRACE_OR_QUOTE.search(text, index)
+        if found is None:
+            break
+        index = found.end()
+        piece = found.group()
         if piece == "{":
             depth += 1
         elif piece == "}":
             depth -= 1
             if depth == 0:
-                return index + 1
-        index += 1
+                return index
+        else:
+            index = _LITERAL_REST[piece].match(text, index).end()
     raise ValueError(
         f"unbalanced braces: the '{{' on line {_line_of(text, opening)} is "
         f"never closed"
@@ -2243,7 +2243,7 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
                     opening = index
                     break
                 depth -= 1
-        owner = re.search(r"([A-Za-z_]\w*)\s*$", code[:opening])
+        owner = re.before(r"([A-Za-z_]\w*)\s*$", code, opening)
         if owner is not None:
             place = sum(
                 1 for start, _end in _argument_spans(code, opening) if start <= at
@@ -2301,7 +2301,7 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
             aliases[name] = shape
             continue
         if not name:
-            aliased = re.search(r"\busing\s+([A-Za-z_]\w*)\s*=\s*$", code[:start])
+            aliased = re.before(r"\busing\s+([A-Za-z_]\w*)\s*=\s*$", code, start)
             if aliased is not None:
                 aliases[aliased.group(1)] = shape
             elif _enclosing_parameter_list(code, start) is not None:
@@ -2380,7 +2380,7 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
             shut = _closing_paren(code, opens)
             if in_a_declarator(at) or at in wrapped or shut < 0:
                 continue
-            if re.search(r"[\w>\]]\s*$", code[:at]):
+            if re.before(r"[\w>\]]\s*$", code, at):
                 continue  # a type in front: it declares one, and calls nothing
             wrapped.add(at)
             edits.append(
@@ -2401,7 +2401,7 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
         for one in re.finditer(r"(?<![\w.>:~])(&\s*)?([A-Za-z_]\w*)\b(?!\s*[(\w])", code[start:end]):
             name = one.group(2)
             entry = functions.get(name)
-            if entry is None or re.search(r"(?:\.|->)\s*$", code[: start + one.start()]):
+            if entry is None or re.before(r"(?:\.|->)\s*$", code, start + one.start()):
                 continue
             shape, first_ends, defined_ends = entry
             if not shape.needed:
@@ -2508,7 +2508,7 @@ def _enclosing_parameter_list(code: str, at: int) -> "int | None":
             depth += 1
         elif char == "(":
             if depth == 0:
-                if not re.search(r"[A-Za-z_]\w*\s*$", code[:index]):
+                if not re.before(r"[A-Za-z_]\w*\s*$", code, index):
                     return None
                 shut = _closing_paren(code, index)
                 return shut if shut >= 0 else None
@@ -2729,7 +2729,7 @@ def _methods_declared_both_ways(text: str, code: str) -> "set[str]":
         name = head.group(2)
         if name in _NOT_A_TYPE or name in _NOT_A_FUNCTION:
             continue
-        if re.search(r"\boperator\s*$", code[: head.start()]):
+        if re.before(r"\boperator\s*$", code, head.start()):
             continue
         shut = _closing_paren(code, head.end() - 1)
         if shut < 0:
@@ -2932,6 +2932,8 @@ def _declarations_of(name: str, code: str, since: int, until: int, lead: str):
         between = found.group(3)
         if between.count("(") != between.count(")") or between.count("<") != between.count(">"):
             continue
+        if re.search(r"\)\s*:(?!:)", between):
+            continue  # `P(int x) : a(x), b(x)`, which builds and declares nothing
         spelled = re.sub(r"[\s*&]+$", "", spelled)
         if "*" in between[between.rindex(","):] or found.group(4).strip():
             spelled += " *"
@@ -2993,9 +2995,7 @@ def _the_declaration(name: str, code: str, at: int):
                 )
         # Not the function's own: the class's, if it is a class's method.
         owner = None
-        qualified = re.search(
-            r"([A-Za-z_]\w*)\s*::\s*~?[A-Za-z_]\w*\s*$", code[:start]
-        )
+        qualified = re.before(r"([A-Za-z_]\w*)\s*::\s*~?[A-Za-z_]\w*\s*$", code, start)
         if qualified is not None:
             opened = re.search(
                 rf"\b(?:class|struct)\s+{re.escape(qualified.group(1))}\b[^;{{}}()]*\{{",
@@ -3067,10 +3067,41 @@ def _answers_spelled(name: str, code: str) -> "set[str]":
     return found
 
 
-def _members_spelled(name: str, code: str) -> "list[str]":
-    """How each class that has a data member of this name declares it."""
+def _members_spelled(
+    name: str, code: str, owner: "str | None" = None
+) -> "list[str]":
+    """How each class that has a data member of this name declares it.
+
+    Only the class `owner`, or the nearest of its bases that has one, where
+    that is known and does.
+    """
 
     spelled: "list[str]" = []
+    if owner is not None:
+        waiting = [owner]
+        reached: "set[str]" = set()
+        while waiting:
+            one = waiting.pop(0)
+            if one in reached:
+                continue
+            reached.add(one)
+            for opened in re.finditer(
+                rf"\b(?:class|struct)\s+{re.escape(one)}\s*(?:final\s*)?(:[^;{{}}()]*)?\{{",
+                code,
+            ):
+                closes = _matching(code, opened.end() - 1)
+                inside = _bodies_blanked(code[opened.end(): closes - 1])
+                spelled.extend(
+                    how
+                    for _found, how in _declarations_of(name, inside, 0, len(inside), ";{}:")
+                )
+                waiting.extend(
+                    base
+                    for base in re.findall(r"[A-Za-z_]\w*", _outside_angles(opened.group(1) or ""))
+                    if base not in ("public", "private", "protected", "virtual")
+                )
+            if spelled:
+                return spelled
     for opened in re.finditer(r"\b(?:class|struct)\s+[A-Za-z_]\w*[^;{}()]*\{", code):
         closes = _matching(code, opened.end() - 1)
         inside = _bodies_blanked(code[opened.end(): closes - 1])
@@ -3122,8 +3153,8 @@ def _how_it_is_held(expression: str, code: str, at: int, depth: int = 0):
             fixed = fixed or bool(base)
         return (fixed, reached, plain)
 
-    def member(base: "bool | None", name: str):
-        declared = _members_spelled(name, code)
+    def member(base: "bool | None", name: str, owner: "str | None" = None):
+        declared = _members_spelled(name, code, _base_name(owner))
         if not declared:
             return (base, None, None)
         answers = {
@@ -3227,9 +3258,11 @@ def _how_it_is_held(expression: str, code: str, at: int, depth: int = 0):
         return unknown
     before = expression[: name.start()].rstrip()
     if before.endswith("."):
-        return member(_how_it_is_held(before[:-1], code, at, depth + 1)[0], name.group(1))
+        fixed, _reached, how = _how_it_is_held(before[:-1], code, at, depth + 1)
+        return member(fixed, name.group(1), how)
     if before.endswith("->"):
-        return member(_how_it_is_held(before[:-2], code, at, depth + 1)[1], name.group(1))
+        _fixed, reached, how = _how_it_is_held(before[:-2], code, at, depth + 1)
+        return member(reached, name.group(1), how.replace("*", " ") if how else None)
     if before:
         return unknown
     spelled_name = name.group(1)
@@ -3311,17 +3344,13 @@ def _const_twins_told_apart(text: str, filename: str) -> str:
         # And a call with nothing in front, inside a `const` method: that
         # is a call on `this`, which is const there.
         for call in re.finditer(rf"(?<![\w.>:~]){re.escape(name)}\s*\(", code):
-            if re.search(r"[\w>*&]\s*$", code[: call.start()]) and not re.search(
-                r"\b(?:return|else|throw|case)\s*$", code[: call.start()]
-            ):
+            if re.before(r"[\w>*&]\s*$", code, call.start()) and not re.before(r"\b(?:return|else|throw|case)\s*$", code, call.start()):
                 continue  # declared here, not called
             around = _function_around(code, call.start())
             if around is None or not around[3]:
                 continue
             start = around[0]
-            qualified = re.search(
-                r"([A-Za-z_]\w*)\s*::\s*[A-Za-z_]\w*\s*$", code[:start]
-            )
+            qualified = re.before(r"([A-Za-z_]\w*)\s*::\s*[A-Za-z_]\w*\s*$", code, start)
             owner = None
             if qualified is not None:
                 opened = re.search(
@@ -3399,12 +3428,303 @@ def _base_name(spelled: "str | None") -> "str | None":
     return plain if plain.isidentifier() else None
 
 
+#: `T(const T &` - the head of a copy constructor.
+_TAKES_ITS_OWN_KIND = re.compile(
+    r"\b([A-Za-z_]\w*)\s*\(\s*const\s+\1\b\s*(?:<[^<>]*>\s*)?&(?!&)"
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _classes_shipped() -> "frozenset[str]":
+    """Every class py2bin's own C++ headers define.
+
+    What their copies do is py2bin's to know: nothing a program can see
+    depends on how many are made.
+    """
+
+    return frozenset(
+        found
+        for header in _BUILTIN_CPP_HEADERS.values()
+        for found in re.findall(
+            r"\b(?:class|struct)\s+([A-Za-z_]\w*)\s*[:{]",
+            header("darwin-arm64") if callable(header) else header,
+        )
+    )
+
+
+def _has_a_copy_and_a_move(name: str, flat: str) -> "tuple[bool, bool]":
+    """Whether that class writes both constructors, and both assignments."""
+
+    own = re.escape(name)
+
+    def both(head: str) -> bool:
+        return all(
+            re.search(rf"{head}\s*\(\s*{taken}\s*\w*\s*\)(?!\s*(?:noexcept\s*)?=)", flat)
+            for taken in (rf"const\s+{own}\s*&", rf"{own}\s*&&")
+        )
+
+    return both(rf"(?<![\w~:]){own}"), both(r"\boperator\s*=")
+
+
+def _data_members(flat: str) -> "list[tuple[str, str]] | None":
+    """(type, name) of each object a class body declares, in order.
+
+    `flat` has its methods' bodies emptied. None where one is written in a
+    way this does not read: an array, a nested type, a function pointer.
+    """
+
+    found: "list[tuple[str, str]]" = []
+    bare = re.sub(r"\{\s*\}", ";", re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", flat))
+    for statement in bare.split(";"):
+        statement = statement.strip()
+        if not statement or statement[0] in ":,":
+            continue
+        if re.match(r"(?:static|friend|using)\b", statement):
+            continue
+        if re.match(r"(?:class|struct|union|enum|typedef|template)\b", statement):
+            return None
+        written = re.sub(r"=.*$", "", statement, flags=re.S)
+        if re.search(r"\boperator\b", statement) or "(" in _outside_angles(written):
+            if re.search(r"\(\s*\*", written):
+                return None
+            continue
+        if any(one in statement for one in "[]{}&") or statement.startswith("const "):
+            return None
+        parts = _split_at_the_top(statement)
+        first = re.match(
+            r"(.+?[\s*>])([A-Za-z_]\w*)\s*(?:=.*)?$", parts[0].strip(), re.S
+        )
+        if first is None:
+            return None
+        found.append((first.group(1).strip(), first.group(2)))
+        for part in parts[1:]:
+            more = re.match(r"(\**)\s*([A-Za-z_]\w*)\s*(?:=.*)?$", part.strip(), re.S)
+            if more is None:
+                return None
+            found.append((first.group(1).replace("*", " ").strip() + more.group(1), more.group(2)))
+    return found
+
+
+def _moves_written_out(text: str) -> str:
+    """The moves C++ makes and nobody writes, written.
+
+    A class that declares no copy, move or destructor of its own is moved a
+    member at a time, so one that holds an object with both a copy and a
+    move has both itself. And `std::swap(a, b)` is three moves, in a body
+    written for a type it does not know.
+    """
+
+    code = _without_literals(text)
+    bodies: "dict[str, tuple[int, int, str, str]]" = {}
+    built: "set[str]" = set()
+    assigned: "set[str]" = set()
+    for name, opens, closes, inherits in _class_definitions(code):
+        if name in bodies or re.search(r"\btemplate\s*<[^;{}]*>\s*$", code[: code.rfind(name, 0, opens)][:-7].rstrip() + " "):
+            continue
+        flat = _bodies_blanked(code[opens + 1: closes - 1])
+        bodies[name] = (opens, closes, flat, inherits)
+        constructs, assigns = _has_a_copy_and_a_move(name, flat)
+        if constructs:
+            built.add(name)
+        if assigns:
+            assigned.add(name)
+    if not built:
+        return text
+    additions: "dict[str, str]" = {}
+    grew = True
+    while grew:
+        grew = False
+        for name, (opens, closes, flat, inherits) in bodies.items():
+            if name in built:
+                continue
+            own = re.escape(name)
+            if re.search(
+                rf"~\s*{own}\s*\(|\boperator\s*=\s*\(|(?<![\w~:]){own}\s*\(\s*(?:const\s+)?{own}\s*&",
+                flat,
+            ):
+                continue
+            parents = [
+                one.strip()
+                for one in _split_at_the_top(inherits.lstrip(":"))
+                if one.strip()
+            ]
+            if any(re.search(r"\bvirtual\b|<|::", one) for one in parents):
+                continue
+            parents = [one.split()[-1] for one in parents]
+            members = _data_members(flat)
+            if members is None:
+                continue
+            held = [*parents, *(_base_name(spelled) for spelled, _name in members)]
+            if not any(one in built for one in held):
+                continue
+            # An inner class that will have both, but has not been reached.
+            if any(
+                one in bodies and one not in built and one != name
+                and any(other in built for other in re.findall(r"[A-Za-z_]\w*", bodies[one][2]))
+                for one in held
+                if one is not None
+            ):
+                continue
+            if not re.search(rf"(?<![\w~:]){own}\s*\(", flat):
+                # Nothing builds it but what C++ writes, which a constructor
+                # written here takes away; and `{a, b}` fills no such class.
+                if re.search(
+                    rf"(?<![\w:]){own}\b\s*(?:[A-Za-z_]\w*\s*)?(?:=\s*)?\{{",
+                    code[:max(opens - len(inherits) - len(name) - 16, 0)] + code[closes:],
+                ):
+                    continue
+                starts = f"{name}() {{}} "
+            else:
+                starts = ""
+            taken = [*((one, "") for one in parents), *((name_, name_) for _t, name_ in members)]
+
+            kinds = {name_: _base_name(spelled) for spelled, name_ in members}
+
+            # Written the way the pass below writes a move, since what each
+            # of these is is known here and nowhere near where it is read.
+            def listed(moved: bool) -> str:
+                said = []
+                for target, member in taken:
+                    source = f"__py2bin_o.{member}" if member else "__py2bin_o"
+                    if moved and (kinds[member] if member else target) in built:
+                        source += ", 0"
+                    said.append(f"{target}({source})")
+                return ", ".join(said)
+
+            def each(moved: bool) -> str:
+                return " ".join(
+                    f"{member}.{_MOVE_ASSIGN}(__py2bin_o.{member});"
+                    if moved and kinds[member] in assigned
+                    else f"{member} = __py2bin_o.{member};"
+                    for _target, member in taken
+                )
+
+            wrote = (
+                f"\npublic: {starts}{name}(const {name} &__py2bin_o) : {listed(False)} {{}} "
+                f"{name}({name} &&__py2bin_o) : {listed(True)} {{}} "
+            )
+            built.add(name)
+            if not parents and all(
+                one in assigned for one in held if one in bodies and one in built
+            ):
+                wrote += (
+                    f"{name} &operator=(const {name} &__py2bin_o) {{ {each(False)} return *this; }} "
+                    f"{name} &operator=({name} &&__py2bin_o) {{ {each(True)} return *this; }} "
+                )
+                assigned.add(name)
+            additions[name] = wrote
+            grew = True
+    edits = [(bodies[name][1] - 1, bodies[name][1] - 1, wrote) for name, wrote in additions.items()]
+    for found in re.finditer(r"(?<![\w.>:])(std\s*::\s*)?swap\s*\(", code):
+        around = _function_around(code, found.start())
+        if around is None:
+            continue
+        shut = _closing_paren(code, found.end() - 1)
+        lead = code[: found.start()].rstrip()
+        if shut < 0 or not code[shut + 1:].lstrip().startswith(";") or not (
+            lead[-1:] in ";{})" or lead.endswith("else")
+        ):
+            continue
+        given = [one.strip() for one in _split_at_the_top(text[found.end(): shut])]
+        if len(given) != 2 or not all(
+            re.fullmatch(r"[A-Za-z_*][\w.\s]*(?:(?:->|\.|\[\w+\])[\w.\s]*)*", one) for one in given
+        ):
+            continue
+        kinds = {
+            _base_name(_how_it_is_held(one, code, found.start())[2]) for one in given
+        }
+        if len(kinds) != 1:
+            continue
+        (held,) = kinds
+        if held not in built or held not in assigned:
+            continue
+        if found.group(1) is None and (
+            re.search(rf"\bswap\s*\(\s*{held}\s*&", code)
+            or not re.search(r"\busing\s+(?:namespace\s+std|std\s*::\s*swap)\s*;", code)
+        ):
+            continue
+        end = shut + 1 + code[shut + 1:].index(";") + 1
+        one, other = given
+        edits.append(
+            (
+                found.start(),
+                end,
+                f"{{ {held} __py2bin_swapped(std::move({one})); "
+                f"{one} = std::move({other}); {other} = std::move(__py2bin_swapped); }}",
+            )
+        )
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _makes_no_values(
+    template: str, given: str, name: str, code: str, asked: "tuple[str, ...]" = ()
+) -> bool:
+    """Whether a class template only ever points at what it is given.
+
+    `unique_ptr<T>` keeps a `T *` and hands out a `T &`. `vector<T>` keeps a
+    `T *` too and fills it, which its `new T[n]` or a `T` of its own says.
+    Asked of the parameters `name` is given for: a deleter kept by value
+    says nothing of what it deletes.
+    """
+
+    found = False
+    places = [
+        index
+        for index, one in enumerate(_split_at_the_top(given))
+        if re.search(rf"\b{re.escape(name)}\b", one)
+    ]
+    for head in re.finditer(
+        rf"\btemplate\s*<([^{{}};()]*)>\s*(?:class|struct)\s+{re.escape(template)}\b[^;{{}}()]*\{{",
+        code,
+    ):
+        found = True
+        try:
+            body = code[head.end(): _matching(code, head.end() - 1)]
+        except ValueError:
+            return False
+        body = re.sub(r"\b(?:typedef|using)\b[^;{}]*;", ";", body)
+        declared = _split_at_the_top(head.group(1))
+        for index, one in enumerate(declared):
+            named = re.search(r"([A-Za-z_]\w*)\s*(?:=.*)?$", one.strip(), re.S)
+            if named is None or (index not in places and "..." not in one):
+                continue
+            taken = re.escape(named.group(1))
+            if re.search(
+                rf"(?<![\w.>]){taken}\s+[A-Za-z_]|(?<![\w.>]){taken}\s*\(|\bnew\b[^;]*\b{taken}\b",
+                body,
+            ):
+                return False
+            # A `stack<T>` makes none itself, and the container it keeps
+            # does - named in its head, as what it is left to be.
+            for held in re.finditer(
+                rf"(?<![\w.>])([A-Za-z_]\w*)\s*<([^<>;{{}}()]*\b{taken}\b[^<>;{{}}()]*)>",
+                f"{head.group(1)};{body}",
+            ):
+                if held.group(1) in (template, *asked):
+                    continue
+                if re.search(
+                    rf"\btemplate\s*<[^{{}};()]*>\s*(?:class|struct)\s+{held.group(1)}\b[^;{{}}()]*\{{",
+                    code,
+                ) and not _makes_no_values(
+                    held.group(1), held.group(2), named.group(1), code, (*asked, template)
+                ):
+                    return False
+    return found
+
+
 def _copies_and_moves_told_apart(text: str, filename: str) -> str:
     """Each move of an object whose class declares a copy and a move."""
 
-    if "&&" not in text:
-        return text
     code = _without_literals(text)
+    if "&&" not in code and all(
+        one.group(1) in _classes_shipped() for one in _TAKES_ITS_OWN_KIND.finditer(code)
+    ):
+        return text
+    if "&&" in code:
+        text = _moves_written_out(text)
+        code = _without_literals(text)
     edits: "list[tuple[int, int, str]]" = []
     #: class -> the bases it names
     bases: "dict[str, str]" = {}
@@ -3412,6 +3732,8 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
     bodies: "dict[str, str]" = {}
     moving: "set[str]" = set()       # a copy and a move constructor
     assigning: "set[str]" = set()    # a copy and a move assignment
+    copying: "set[str]" = set()      # a copy constructor written, and no move
+    outside = _bodies_blanked(code)
 
     def heads(name: str, flat: str, base: int, what: str):
         """Each constructor or `operator=` head of `name` in `flat`."""
@@ -3438,7 +3760,6 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
         flat = _bodies_blanked(code[opens + 1: closes - 1])
         bodies[name] = flat
         own = re.escape(name)
-        outside = _bodies_blanked(code)
         for what, into, written in (
             (rf"(?<![\w~:]){own}\s*\(", moving, "constructor"),
             (r"\boperator\s*=\s*\(", assigning, "assignment"),
@@ -3451,6 +3772,13 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
             )
             found.extend(heads(name, outside, 0, elsewhere))
             kinds = {kind for kind, *_rest in found}
+            if (
+                into is moving
+                and kinds == {"copy"}
+                and not any(one[4] for one in found)
+                and name not in _classes_shipped()
+            ):
+                copying.add(name)
             if kinds != {"copy", "move"} or any(one[4] for one in found):
                 continue
             into.add(name)
@@ -3468,7 +3796,7 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                         (start + spelled.start(), end - 1, _MOVE_ASSIGN)
                     )
     either = moving | assigning
-    if not either:
+    if not either and not copying:
         return text
 
     def refuse(at: int, what: str):
@@ -3627,10 +3955,14 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
             named = re.match(r"(.*\s)([A-Za-z_]\w*)$", part, re.S)
             if named is None or "&" in part or "*" in _outside_angles(part):
                 return None
-            return named.group(1).strip() if _base_name(named.group(1)) in moving else None
+            return (
+                named.group(1).strip()
+                if _base_name(named.group(1)) in moving | copying
+                else None
+            )
 
         names = set()
-        for name in moving:
+        for name in moving | copying:
             for one in re.finditer(
                 rf"([A-Za-z_]\w*)\s*\((?:[^()]|\([^()]*\))*(?<![\w:&*]){re.escape(name)}"
                 rf"(?:\s*<[^<>]*>)?\s+[A-Za-z_]\w*\s*[,)=]",
@@ -3643,10 +3975,23 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                 if any(call.start() == head[0] for head in heads):
                     continue
                 given = _argument_spans(code, call.end() - 1)
-                fitting = [head for head in heads if len(head[3]) == len(given)]
+                fitting = [
+                    head
+                    for head in heads
+                    if len(head[3]) == len(given)
+                    or (
+                        # What is left out has a default.
+                        len(head[3]) > len(given)
+                        and all(
+                            "=" in code[start:end]
+                            for start, end in head[3][len(given):]
+                        )
+                    )
+                ]
                 places: "dict[int, str]" = {}
+                asked: "dict[int, str | None]" = {}
                 for head in fitting:
-                    for place, span in enumerate(head[3]):
+                    for place, span in enumerate(head[3][: len(given)]):
                         taken = by_value(span)
                         if taken is None:
                             continue
@@ -3654,6 +3999,8 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                         argument = code[start:end].strip()
                         lead = len(code[start:end]) - len(code[start:end].lstrip())
                         moved = re.match(_A_MOVE_CALL, argument)
+                        if moved is not None and _base_name(taken) in copying:
+                            continue  # nothing to move by: the copy it says
                         if moved is not None:
                             shut = _closing_paren(argument, moved.end() - 1)
                             if shut != len(argument) - 1:
@@ -3667,6 +4014,7 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                                 continue
                             if constant is not False:
                                 continue  # a copy, or refused below
+                            asked[place] = _base_name(taken)
                             places[place] = (
                                 f"{typed(taken)}("
                                 f"{text[start + lead + moved.end(): start + lead + shut].strip()}, 0)"
@@ -3681,6 +4029,7 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                             _closing_paren(argument, built.end() - 1) == len(argument) - 1
                             or (argument[built.end() - 1] == "{" and argument.endswith("}"))
                         ):
+                            asked[place] = _base_name(taken)
                             places[place] = text[start:end].strip()
                             continue
                         if argument.endswith(")"):
@@ -3692,8 +4041,29 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                                     "&" not in one and _base_name(one) == _base_name(taken)
                                     for one in answers
                                 ):
+                                    asked[place] = _base_name(taken)
                                     places[place] = text[start:end].strip()
                 if not places:
+                    continue
+                # An overload taking something else there is not the one meant:
+                # the temporary is exactly what the others ask for.
+                fitting = [
+                    head
+                    for head in fitting
+                    if all(
+                        place < len(head[3])
+                        and _base_name(by_value(head[3][place]) or "") == asked[place]
+                        for place in places
+                    )
+                ]
+                # With no move to run instead, the worst that comes of
+                # leaving a call as it is written is one copy more.
+                only_copied = all(
+                    _base_name(by_value(head[3][place]) or "") not in moving
+                    for head in fitting
+                    for place in places
+                )
+                if only_copied and (len(fitting) != 1 or fitting[0][4] < 0):
                     continue
                 if len(fitting) != 1 or fitting[0][4] < 0:
                     refuse(
@@ -3710,6 +4080,8 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                 if re.search(r"\b(?:virtual|template)\b|::\s*$", spelled) or re.search(
                     r"\b(?:override|final)\b", code[shut:body]
                 ) or re.search(r"\btemplate\s*<[^;{}]*>\s*$", code[:begins]):
+                    if only_copied:
+                        continue
                     refuse(
                         call.start(),
                         f"a temporary is handed to {callee}(), which takes it "
@@ -3718,7 +4090,11 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                         f"temporary only for a function defined where it is "
                         f"declared",
                     )
-                variant = f"{callee}__py2bin_handed_" + "_".join(str(one) for one in sorted(places))
+                # Named for what it is handed and how many it takes, so that two
+                # overloads each get a form of their own.
+                variant = f"{callee}__py2bin_handed_{len(spans)}_" + "_".join(
+                    f"{one}_{asked[one]}" for one in sorted(places)
+                )
                 if variant not in written and not re.search(
                     rf"\b{re.escape(variant)}\s*\(", code
                 ):
@@ -3751,6 +4127,8 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
         for start, end, new in sorted(set(handed), reverse=True):
             out = out[:start] + new + out[end:]
         return _copies_and_moves_told_apart(out, filename)
+    if not either:
+        return text
 
     for found in re.finditer(_A_MOVE_CALL, code):
         opens = found.end() - 1
@@ -3784,6 +4162,15 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
             )
         if name not in either:
             inner = holds_one(name)
+            if inner is not None and re.search(
+                rf"~\s*{re.escape(name)}\s*\(|(?<![\w~:]){re.escape(name)}\s*\(\s*const\s+{re.escape(name)}\s*&",
+                bodies[name],
+            ) and not re.search(
+                rf"(?<![\w~:]){re.escape(name)}\s*\(\s*{re.escape(name)}\s*&&", bodies[name]
+            ):
+                # Its own destructor or copy, and no move: C++ writes it no
+                # move either, and moving one is the copy.
+                continue
             if inner is not None:
                 refuse(
                     found.start(),
@@ -3961,9 +4348,7 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
             # In the form of a function that is handed a temporary, the
             # parameter is spelled as a reference to it and is as much the
             # function's own to move out of.
-            handed = re.search(
-                r"__py2bin_handed_[\d_]+\s*$", code[: around[0]]
-            ) is not None
+            handed = re.before(r"__py2bin_handed_\w+\s*$", code, around[0]) is not None
             if not re.search(
                 rf"(?<![\w:]){re.escape(name)}(?:\s*<[^<>]*>)?\s{'*&?' if handed else '+'}\s*"
                 rf"{re.escape(found.group(1))}\s*(?:,|=|$)",
@@ -4027,13 +4412,30 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                 (found.start(1), found.end(1), f"{typed(answers)}({local}, 0)")
             )
     # Inside a template the type is a parameter, and what is moved there is
-    # not written as a move of this class - so the class is kept out of one.
+    # not written as a move of this class - so the class is kept out of one
+    # that makes values of it. A holder of pointers makes none.
     for name in either:
-        used = re.search(
-            rf"(?<![\w:.>])([A-Za-z_]\w*)\s*<[^<>;{{}}()]*(?<![\w])\b{re.escape(name)}\b[^<>;{{}}()]*>",
+        for used in re.finditer(
+            rf"(?<![\w.>])([A-Za-z_]\w*)\s*<[^<>;{{}}()]*(?<![\w])\b{re.escape(name)}\b[^<>;{{}}()]*>",
             code,
-        )
-        if used is not None and used.group(1) not in (name, "operator", "template"):
+        ):
+            if used.group(1) in (name, "operator", "template"):
+                continue
+            inside = used.group(0)[used.group(0).index("<") + 1: -1]
+            if _makes_no_values(used.group(1), inside, name, code):
+                continue
+            called = re.match(r"\s*\(", code[used.end():])
+            if called is not None and used.group(1) not in bodies:
+                # A function: `make_shared<Buf>(3)` builds one from what it is
+                # handed, which is a copy or a move only where that is one.
+                shut = _closing_paren(code, used.end() + called.end() - 1)
+                handed = code[used.end() + called.end(): shut] if shut > 0 else name
+                words = set(re.findall(r"[A-Za-z_]\w*", handed))
+                if not words & {name, "move", "forward"} and not any(
+                    _base_name(_how_it_is_held(word, code, used.start())[2]) in either
+                    for word in words
+                ):
+                    continue
             refuse(
                 used.start(),
                 f"{name} declares both a copy and a move, and is used here "
@@ -4478,12 +4880,17 @@ def _substituted(
             at += 1
     if pack_name:
         body = _expanded_pack(body, pack_name, pack_arguments)
-    for parameter, argument in fixed:
+    if fixed:
+        # All of them at once: what stands for one parameter may be spelled
+        # like another. `map<int, C>`, whose own third parameter is called C,
+        # had the program's class taken for the comparison.
+        stands_for = dict(fixed)
+        named = re.compile(
+            rf"\b(?:{'|'.join(re.escape(name) for name in stands_for)})\b"
+        )
         body = _map_code(
             body,
-            lambda part, p=parameter, a=argument: re.sub(
-                rf"\b{re.escape(p)}\b", a, part
-            ),
+            lambda part: named.sub(lambda one: stands_for[one.group(0)], part),
         )
     # `const T &` given a `const char *` says `const` twice, which no reader
     # takes for a type: the parameter had none, and what was printed through
@@ -4950,18 +5357,18 @@ def _function_definitions(text: str) -> "dict[str, tuple[str, str]]":
     # newline, so scanned raw it began on the last word of a `#define G`
     # above a definition and read `define G\nstring` as the return type.
     # Anything done from that start touches the directive.
-    for match in _DEFINITION.finditer(_without_literals(text)):
-        if _depth_at(text, match.end() - 1) != 0:
+    for returns, name, parameters, depth in _definitions(_without_literals(text)):
+        if depth != 0:
             continue
-        returns = match.group(1).strip()
+        returns = returns.strip()
         # `static int bigger(...)` - how it is stored is not part of its
         # type, and a typedef for a pointer to it cannot carry the word.
         while returns.split() and returns.split()[0] in _STORAGE:
             returns = returns.split(None, 1)[1] if " " in returns else ""
         words = returns.split()
-        if not words or words[0] in _NOT_A_TYPE or match.group(2) in _NOT_A_TYPE:
+        if not words or words[0] in _NOT_A_TYPE or name in _NOT_A_TYPE:
             continue
-        found[match.group(2)] = (returns, match.group(3).strip())
+        found[name] = (returns, parameters.strip())
     return found
 
 
@@ -5296,6 +5703,78 @@ def _deduced_type(expression: str, text: str, before: int = -1) -> "str | None":
     return found
 
 
+#: What a type in front of a name has nowhere in it.
+_NOT_IN_A_TYPE = ";{}()=!?|"
+
+
+def _around_the_name(pattern, name: str, code: str):
+    """Each match of a declaration's `pattern` for `name`, looked for there.
+
+    The pattern begins at a type, and every word of the unit might be one. A
+    name is rarer: from each place it stands, back to the last character no
+    type holds, is all of the text a declaration of it could be in.
+    """
+
+    spans: "list[list[int]]" = []
+    for found in re.finditer(
+        rf"\b{re.escape(name)}\b\s*(?:[=;,)\[({{]|:(?!:))", code
+    ):
+        start = 0
+        for char in _NOT_IN_A_TYPE:
+            start = max(start, code.rfind(char, start, found.start()) + 1)
+        end = min(found.end() + 1, len(code))
+        if spans and (start <= spans[-1][0] or start < spans[-1][1] - 2):
+            spans[-1][1] = end
+        else:
+            spans.append([start, end])
+    for start, end in spans:
+        yield from pattern.finditer(code, start, end)
+
+
+#: How many declarations of one name are asked whether they still hold.
+_SCOPES_ASKED = 24
+
+_A_PAREN_OR_BRACE = re.compile(r"[(){}]")
+
+
+def _still_in_scope(code: str, at: int, before: int) -> bool:
+    """Whether what is declared at `at` can still be named at `before`."""
+
+    braces = parens = 0
+    for one in _A_PAREN_OR_BRACE.finditer(code, at, before):
+        letter = one.group()
+        if letter == "{":
+            braces += 1
+        elif letter == "}":
+            braces -= 1
+            if braces < 0:
+                return False
+        elif letter == "(":
+            parens += 1
+        elif parens:
+            parens -= 1
+        elif not braces:
+            # Declared in the parentheses this closes - a parameter, or what
+            # a loop is over - so it is good for the body that follows them.
+            index = one.end()
+            while True:
+                follows = re.compile(r"[;{}]").search(code, index)
+                if follows is None or follows.start() >= before:
+                    return True
+                if follows.group() != "{":
+                    return False
+                try:
+                    index = _matching(code, follows.start())
+                except ValueError:
+                    return True  # a part of a program, which ends in the body
+                if index >= before:
+                    return True
+                # `: at{x} {` - one of a constructor's members, not its body.
+                if not re.match(r"\s*[,{]", code[index: index + 40]):
+                    return False
+    return True
+
+
 def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | None":
     """What type an argument has, as far as this can tell without a type system.
 
@@ -5376,7 +5855,7 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
     code = _without_literals(text)
     found = [
         match
-        for match in pattern.finditer(code)
+        for match in _around_the_name(pattern, spelled, code)
         # A declaration starts a statement. `return x * x;` reads exactly like
         # one declaring a pointer `x` of type `x`, and taking it for one gave
         # a lambda the return type `x *`.
@@ -5403,8 +5882,10 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
     # `BridgeSession *` and was handed the address of a holder.
     promised = [
         one
-        for one in re.finditer(
-            rf"(?<![.\w>])auto\b[\s*&]*{re.escape(spelled)}\s*=(?!=)", code
+        for one in _around_the_name(
+            re.compile(rf"(?<![.\w>])auto\b[\s*&]*{re.escape(spelled)}\s*=(?!=)"),
+            spelled,
+            code,
         )
         if _could_start_a_declaration(code, one.start())
     ]
@@ -5437,6 +5918,17 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
     # in scope; falling back to the first anywhere when the call comes first.
     earlier = [match for match in found if before < 0 or match.start() < before]
     declared = earlier[-1] if earlier else found[0]
+    if before >= 0 and len({match.group(1, 2) for match in earlier}) > 1:
+        # Nearest above and over already is not in scope: `int hide(int adj)`
+        # ahead of `main` said what `adj` was in `main` too.
+        declared = next(
+            (
+                match
+                for match in reversed(earlier[-_SCOPES_ASKED:])
+                if _still_in_scope(code, match.start(), before)
+            ),
+            declared,
+        )
     # C++ never declares `this`; the one declaration of it written as a
     # statement is the translator's, saying whose method the body in view is.
     # It answers over any `struct X *this` parameter of a method elsewhere in
@@ -5868,6 +6360,29 @@ def _tags_a_typedef_names(text: str) -> "dict[str, str]":
     return found
 
 
+def _heads_of(text: str, owner: str):
+    """Each `class owner {` in the text, as `_CLASS_HEAD` matches it.
+
+    Looked for by the name. What the pattern begins with, `class` or
+    `struct`, stands in front of every use of a class once this translator
+    has written one out, and there are thousands.
+    """
+
+    at = text.find(owner) if owner else -1
+    while at >= 0:
+        back = at
+        while back and text[back - 1].isspace():
+            back -= 1
+        if back < at:
+            for word in ("struct", "class"):
+                if text.endswith(word, 0, back):
+                    head = _CLASS_HEAD.match(text, back - len(word))
+                    if head is not None and head.group(2) == owner:
+                        yield head
+                    break
+        at = text.find(owner, at + len(owner))
+
+
 def _member_result(text: str, owner: str, spelled: str) -> "str | None":
     """What the member matching `spelled` on that class is declared to answer.
 
@@ -5889,15 +6404,11 @@ def _member_result(text: str, owner: str, spelled: str) -> "str | None":
         bases = list((_BASES or {}).get(owner, ()))
         index = int(through.group(1) or 0)
         return f"struct {bases[index]}" if index < len(bases) else None
-    if plain is not None and not any(
-        head.group(2) == owner for head in _CLASS_HEAD.finditer(text)
-    ):
+    if plain is not None and next(_heads_of(text, owner), None) is None:
         for member, held in _CLASS_MEMBERS.get(owner, ()):
             if member == plain.group(1):
                 return held
-    for head in _CLASS_HEAD.finditer(text):
-        if head.group(2) != owner:
-            continue
+    for head in _heads_of(text, owner):
         try:
             closing = _matching(text, head.end() - 1)
         except ValueError:
@@ -6103,6 +6614,32 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
         _matching(spelled, spelled.index("{")) == len(spelled)
     ):
         return braced.group(1)
+    # `new D(7)` and `new int[n]`: a pointer to what was made.
+    made = re.match(
+        r"new\s+((?:(?:const|unsigned|signed|long|short)\s+)*[A-Za-z_]\w*"
+        r"(?:\s*<[^;(){}]*>)?(?:\s*\*)*)\s*(?=$|[({\[])",
+        spelled,
+    )
+    if made is not None:
+        after = spelled[made.end():]
+        ends = (
+            0
+            if not after
+            else _closing_paren(after, 0) + 1
+            if after[0] == "("
+            else _matching(after, 0)
+            if after[0] == "{"
+            else after.rfind("]") + 1
+        )
+        if ends == len(after) or (after[0] == "[" and re.fullmatch(r"\s*[({][\s)}]*", after[ends:])):
+            kind = made.group(1).strip()
+            shaped = re.fullmatch(r"([A-Za-z_]\w*)\s*<(.*)>", kind, re.S)
+            if shaped is not None:
+                kind = _instantiated_name(
+                    shaped.group(1),
+                    [one.strip() for one in _split_template_arguments(shaped.group(2)) if one.strip()],
+                )
+            return f"{kind} *"
     # `sizeof(int)` and `alignof(T)` are sizes, whatever they measure.
     if re.fullmatch(r"(?:sizeof|alignof|_Alignof)\s*\(.*\)|sizeof\s+[A-Za-z_]\w*", spelled, re.S):
         return "size_t"
@@ -6838,7 +7375,10 @@ def _answer_through_a_pointer(
             code,
         )
         if one.group(1).split()[0] not in _NOT_A_TYPE
-    ]
+    ] if re.search(
+        # Asked first of the name alone, which is quick to find or to miss.
+        rf"\b{re.escape(name)}\s*(?:\[[^\]]*\]\s*)?\)\s*\(", code
+    ) else []
     if declared:
         above = [one for one in declared if before < 0 or one.start() < before]
         return (above[-1] if above else declared[0]).group(1).strip()
@@ -7040,10 +7580,11 @@ def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
         # reading it is not an option; but py2bin wrote the name itself, and
         # what it says is an object of that class on the heap.
         made = plain.group(1)
-        for tail in ("__new_array", "__new_copy", "__new"):
-            if not made.endswith(tail):
-                continue
-            held = made[: -len(tail)]
+        # Named after the constructor it runs where the class has several:
+        # `Res__new__1(7)`, `Res__new__1__int(7)`.
+        allocates = re.fullmatch(r"(.+)__new(?:_array|_copy|__\d\w*)?", made)
+        if allocates is not None:
+            held = allocates.group(1)
             if held in _CLASS_NAMES or _names_a_class(text, held):
                 return f"{held} *"
         # `greater<int>()` is not a call to a function - it builds one of
@@ -7178,11 +7719,7 @@ def _declared_return(
 
     where = text
     if owner is not None:
-        found = None
-        for head in _CLASS_HEAD.finditer(text):
-            if head.group(2) == owner:
-                found = head
-                break
+        found = next(_heads_of(text, owner), None)
         if found is None:
             # The class has been taken apart by now and its body is gone
             # from the text - but its methods have not gone anywhere: each
@@ -7323,7 +7860,7 @@ def _deduce_arguments(
     is unambiguous.
     """
 
-    wanted = [part.strip() for part in _split_arguments(declared) if part.strip()]
+    wanted = [part.strip() for part in _split_at_the_top(declared) if part.strip()]
     # A parameter written as its type alone - `size_of(T)`, `f(const T &)` -
     # has no name, and read as one its type was the name: nothing was
     # deduced from it. A template's own parameter cannot name a function's,
@@ -7800,9 +8337,12 @@ _ALIAS_TEMPLATE = re.compile(
 #: member of a class template, which C++ asks for once and which this needs
 #: once per copy.
 _TEMPLATE_STATIC = re.compile(
-    r"(?<![.\w>])template\s*<([^<>]*)>\s*([A-Za-z_][\w\s*]*?)\s+"
-    r"([A-Za-z_]\w*)\s*<[^<>]*>\s*::\s*([A-Za-z_]\w*)\s*(=[^;]*)?;"
+    r"(?<![.\w>])template\s*<([^<>]*)>\s*([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*<[^<>]*>\s*::\s*"
+    r"([A-Za-z_]\w*)\s*((?:\[[^\[\];]*\]\s*)*)(=[^;]*)?;"
 )
+
+#: What a static given its storage and no value is given, on its way there.
+_NO_VALUE = "__py2bin_no_value"
 
 
 def _fold_template_statics(text: str) -> str:
@@ -7819,7 +8359,9 @@ def _fold_template_statics(text: str) -> str:
         if found is None:
             return text
         owner, member = found.group(3), found.group(4)
-        value = (text[found.start(5): found.end(5)] if found.group(5) else "= 0")
+        value = (
+            text[found.start(6): found.end(6)] if found.group(6) else f"= {_NO_VALUE}"
+        )
         text = text[: found.start()] + text[found.end():]
         head = next(
             (
@@ -7837,8 +8379,8 @@ def _fold_template_statics(text: str) -> str:
             continue
         inside = text[head.end(): closing - 1]
         written = re.sub(
-            rf"(?<![.\w>])(static\s+[\w\s*]*?\b{re.escape(member)}\s*)(;)",
-            rf"\1{value.strip()};",
+            rf"(?<![.\w>])(static\s+[\w\s*]*?\b{re.escape(member)}\s*(?:\[[^\[\];]*\]\s*)*)(;)",
+            lambda one: f"{one.group(1)}{value.strip()};",
             inside,
             count=1,
         )
@@ -8209,7 +8751,7 @@ def _bool_literals_typed(text: str) -> str:
         if opener < 0:
             continue
         if bare[opener] == "(":
-            word = re.search(r"([A-Za-z_]\w*)\s*$", bare[:opener])
+            word = re.before(r"([A-Za-z_]\w*)\s*$", bare, opener)
             before = bare[:opener].rstrip()
             if word is not None and word.group(1) in _NOT_A_CALL:
                 continue
@@ -8475,7 +9017,7 @@ def _rewrite_auto(text: str) -> str:
         # `const auto *q = ...` where the deduced type is already const: the
         # word is written once in the source and once in the deduction, and
         # C says it twice.
-        if re.search(r"\bconst\s*$", text[:match.start()]):
+        if re.before(r"\bconst\s*$", text, match.start()):
             held = re.sub(r"^\s*const\b\s*", "", held)
         return f"{held} {stars}{name} = {value};"
 
@@ -8812,13 +9354,23 @@ _RANGE_FOR = re.compile(
 _STATIC_MEMBER = re.compile(
     # The initialiser is optional: C++ lets an integral one be written in the
     # class, which is where a limit or a count usually is.
-    r"(?<![\w>])static\s+([A-Za-z_][\w\s*]*?)\s+([A-Za-z_]\w*)\s*"
+    r"(?<![\w>])static\s+([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*"
     r"(=\s*[^;]+)?;"
+)
+#: `static int room[4];` - the same, for an array.
+_STATIC_ARRAY = re.compile(
+    r"(?<![\w>])static\s+([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*"
+    r"((?:\[[^\[\];]*\]\s*)+)(=\s*[^;]+)?;"
+)
+#: And `int T::room[4] = {1, 2};`, where it is given its storage.
+_STATIC_ARRAY_DEFINITION = re.compile(
+    r"(?m)^[ \t]*([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*"
+    r"((?:\[[^\[\];]*\]\s*)+)(=[^;]*)?;"
 )
 
 #: `int C::count = 0;` - where a static member is given its storage.
 _STATIC_DEFINITION = re.compile(
-    r"(?m)^[ \t]*([A-Za-z_][\w\s*]*?)\s+([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*(=[^;]*)?;"
+    r"(?m)^[ \t]*([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*(=[^;]*)?;"
 )
 
 
@@ -9045,10 +9597,20 @@ def _a_row_of_an_array(over: str, text: str, before: int) -> "str | None":
         return None
     given = shaped.group(2).count("[")
     declared = None
+    above = _without_literals(text)[:before]
     for found in re.finditer(
         rf"(?<![.\w>]){re.escape(shaped.group(1))}\s*((?:\[[^\[\]]*\]\s*)+)\s*[=;,)]",
-        _without_literals(text)[:before],
+        above,
     ):
+        # `printf("%d", ws[1][0]);` names an element and declares nothing.
+        lead = above[_statement_start(above, found.start()): found.start()]
+        word = re.search(r"([A-Za-z_]\w*)(?:\s*<.*>)?(?:\s+|\s*[*&]+\s*)$", lead, re.S)
+        if (word is None or word.group(1) in _NOT_A_TYPE) and not (
+            lead.rstrip().endswith(",")
+            and lead.count("(") == lead.count(")")
+            and re.match(r"\s*[A-Za-z_][\w:]*(?:\s*<.*>)?[\s*&]+[A-Za-z_]", lead, re.S)
+        ):
+            continue
         declared = found
     if declared is None:
         return None
@@ -9366,17 +9928,37 @@ def _walked_by_iterator(over: str, text: str, before: int) -> bool:
     # types: this runs before any template is written out, and that reader
     # does not read `map<int, int> m` - the angles stand between the type's
     # name and the variable's.
+    # Read back from the name, over whole angle brackets: matched forwards,
+    # `template <typename K> void show(const map<K, int> &m)` is one long
+    # `template <...>` declaring `m`.
     name = None
-    for declared in re.finditer(
-        rf"(?<![.\w>])([A-Za-z_]\w*)\s*(?:<[^;{{}}]*?>)?\s*([&*]*)\s*"
-        rf"\b{re.escape(over)}\s*[=;,)({{\[:]",
-        bare[:before],
+    for used in re.finditer(
+        rf"(?<![.\w>]){re.escape(over)}\s*[=;,)({{\[:]", bare[:before]
     ):
-        if declared.group(1) in _NOT_A_TYPE or "*" in declared.group(2):
+        back = len(bare[: used.start()].rstrip())
+        ends = back
+        while back and bare[back - 1] in "&* \t\n":
+            back -= 1
+        if "*" in bare[back: ends]:
             continue
-        if not _could_start_a_declaration(bare, declared.start()):
+        if back and bare[back - 1] == ">":
+            depth = 0
+            while back:
+                back -= 1
+                if bare[back] in ";{}":
+                    break
+                depth += (bare[back] == ">") - (bare[back] == "<")
+                if not depth:
+                    break
+            if depth:
+                continue
+            back = len(bare[:back].rstrip())
+        written = re.search(r"(?<![.\w>])[A-Za-z_]\w*$", bare[max(0, back - 200): back])
+        if written is None or written.group() in _NOT_A_TYPE:
             continue
-        name = declared.group(1)
+        if not _could_start_a_declaration(bare, back - len(written.group())):
+            continue
+        name = written.group()
     if name is None:
         return False
     for head in re.finditer(
@@ -9705,7 +10287,7 @@ def _one_argument_around(bare: str, at: int) -> "tuple[int, int] | None":
         # structure's: `f(c ? a : b)` is an argument, `(c ? a : b)` is an
         # expression this cannot bound and `while (c ? a : b)` is asked
         # again every turn.
-        word = re.search(r"([A-Za-z_]\w*)\s*$", bare[:index])
+        word = re.before(r"([A-Za-z_]\w*)\s*$", bare, index)
         if word is None or word.group(1) in _OPENS_A_CONTROL:
             return None
     start = index + 1
@@ -10173,7 +10755,7 @@ def _materialise_initializer_lists(text: str) -> str:
             if not braced:
                 continue
             name = called.group(1)
-            access = re.search(r"(\.|->)\s*$", bare[: called.start()])
+            access = re.before(r"(\.|->)\s*$", bare, called.start())
             owner = ""
             if access is not None:
                 receiver = _receiver_before(bare, access.start())
@@ -10305,7 +10887,7 @@ def _spell_template_conversions(text: str) -> str:
         name = called.group(1)
         if name in names:
             continue  # a construction already
-        access = re.search(r"(\.|->)\s*$", bare[: called.start()])
+        access = re.before(r"(\.|->)\s*$", bare, called.start())
         owner = ""
         if access is not None:
             receiver = _receiver_before(bare, access.start())
@@ -10382,7 +10964,7 @@ def _name_brace_arguments(text: str) -> str:
             if not braced:
                 continue
             name = called.group(1)
-            access = re.search(r"(\.|->)\s*$", bare[: called.start()])
+            access = re.before(r"(\.|->)\s*$", bare, called.start())
             owner = ""
             if access is not None:
                 receiver = _receiver_before(bare, access.start())
@@ -11095,6 +11677,223 @@ def _refuse_statics_nested_in_a_template(text: str, filename: str) -> None:
                 )
 
 
+#: `T::copies` where a definition of it may be: something follows that a
+#: declarator is followed by.
+_A_MEMBER_DEFINED = re.compile(
+    r"[A-Za-z_]\w*\s*(?:<[^<>;{}]*>\s*)?::\s*[A-Za-z_]\w*\s*(?=[=\[{(,])"
+)
+def _type_without_stars(lead: str) -> int:
+    """How much of `lead` is a type, before the `*` or `&` of what it declares.
+
+    0 where it is no type: anything but words, `::` and what is in `<...>`.
+    """
+
+    length = len(re.sub(r"[\s*&]+$", "", lead))
+    bare = _outside_angles(lead[:length])
+    if not re.fullmatch(r"[\w\s:]+", bare) or not bare.split():
+        return 0
+    last = bare.split()[-1]
+    return 0 if last in _NOT_A_TYPE or last.isdigit() else length
+
+
+def _first_name_declared(whole: str) -> int:
+    """Where the first name of the declaration `whole` is, or -1.
+
+    The word in front of the first thing a declarator is followed by, outside
+    the arguments of a template.
+    """
+
+    depth = 0
+    at = len(whole)
+    for index, char in enumerate(whole):
+        if char == "<":
+            depth += 1
+        elif char == ">":
+            depth -= 1
+        elif depth == 0 and char in "=[({,;":
+            at = index
+            break
+    named = re.before(r"(?<!\w)[A-Za-z_]\w*\s*$", whole, at)
+    return named.start() if named is not None else -1
+
+
+def _declarators_apart(
+    text: str, code: str, start: int, named: int, end: int
+) -> "list[str]":
+    """The declaration at `start`..`end`, once for each thing it declares.
+
+    Its first declarator's name is at `named`.
+    """
+
+    length = _type_without_stars(code[start:named])
+    if not length:
+        return []
+    spelled = text[start: start + length]
+    at = start + length
+    written = []
+    for part in _split_at_the_top(code[at:end]):
+        written.append(f"{spelled} {text[at: at + len(part)].strip()};")
+        at += len(part) + 1
+    return written
+
+
+#: A class with a name, and whatever is said in front of it.
+_A_CLASS_WITH_OBJECTS = re.compile(
+    r"(?<![\w<,])((?:(?:static|const|constexpr|inline|volatile|extern|typedef|enum)\s+)*)"
+    r"(?:struct|class|union)\s+([A-Za-z_]\w*)\s*(?:final\s*)?(?::(?!:)[^;{}()=]*)?\{"
+)
+
+
+def _braces_open_at(code: str, at: int) -> "list[int]":
+    """Where each brace still open at `at` was opened, the outermost first."""
+
+    open_ = []
+    for one in re.finditer(r"[{}]", code[:at]):
+        if one.group() == "{":
+            open_.append(one.start())
+        elif open_:
+            open_.pop()
+    return open_
+
+
+def _objects_off_the_class(text: str) -> str:
+    """`struct P { ... } a(1), *b;` as the class and then its objects.
+
+    Every pass that builds an object reads a declaration that starts with the
+    name of its class. Written on the end of the class body there is no such
+    name, and an object with a constructor was left for the C stage, which
+    has no idea what `} go;` could mean once the class is lifted out.
+    """
+
+    code = _without_literals(text)
+    changes: "list[tuple[int, int, str]]" = []
+    for head in _A_CLASS_WITH_OBJECTS.finditer(code):
+        said, name = head.group(1).split(), head.group(2)
+        if "typedef" in said or "enum" in said:
+            continue
+        # A union inside a class, or a class inside a union, is one C lays
+        # out where it stands: nothing in either is built.
+        around = [
+            code[max(code.rfind(end, 0, one) for end in ";{}()") + 1: one]
+            for one in _braces_open_at(code, head.start())
+        ]
+        if any(re.search(r"\bunion\b", one) for one in around) or (
+            re.search(r"\bunion\s", head.group(0))
+            and around
+            and re.search(r"\b(?:struct|class)\b", around[-1])
+        ):
+            continue
+        closes = _matching(code, head.end() - 1)
+        if closes < 0:
+            continue
+        ends = _end_of_statement(code, closes)
+        tail = text[closes: ends].strip()
+        if not tail.endswith(";") or tail == ";":
+            continue
+        tail = tail[:-1].strip()
+        while True:
+            word = re.match(r"(static|const|constexpr|inline|volatile)\b\s*", tail)
+            if word is None:
+                break
+            said.append(word.group(1))
+            tail = tail[word.end():]
+        parts = [one.strip() for one in _split_arguments(tail)]
+        if not all(
+            re.match(r"[*&\s]*(?!__|alignas\b)[A-Za-z_]\w*\s*(?:$|[=({\[])", one)
+            for one in parts
+        ) or any(re.match(rf"[*&\s]*{name}\b", one) for one in parts):
+            continue
+        spelled = " ".join([*said, name])
+        changes.append((head.start(1), head.end(1), ""))
+        changes.append(
+            (closes, ends, "; " + " ".join(f"{spelled} {one};" for one in parts))
+        )
+    for start, end, new in sorted(changes, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _file_scope_one_to_a_line(text: str) -> str:
+    """Each object declared outside a function, in a declaration of its own.
+
+    `string d("dd"), e = "e";` is two objects, and `string b; string c;` on
+    one line is two as well. What builds them before `main` reads a line at a
+    time and a name at a time, so both reached the C as they were written.
+    """
+
+    code = _without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+    for start, end in _file_scope_statements(code):
+        whole = code[start:end]
+        if re.match(
+            r"(?:typedef|extern|using|template|class|struct|union|enum|friend|return"
+            r"|static_assert|namespace|#)\b",
+            whole,
+        ):
+            continue
+        named = _first_name_declared(whole)
+        if named <= 0:
+            continue
+        written = _declarators_apart(text, code, start, start + named, end)
+        if not written:
+            continue
+        alone = not text[text.rfind("\n", 0, start) + 1: start].strip()
+        if len(written) > 1 or not alone:
+            edits.append((start, end + 1, ("" if alone else "\n") + "\n".join(written)))
+    for start, end, new in reversed(edits):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _statics_one_to_a_line(text: str) -> str:
+    """`static int copies, moves;` as two declarations, and their definitions.
+
+    Everything that reads a static member reads one declaration with one
+    name in it, and said of the second - and of the first - that it was
+    nothing it had seen declared.
+    """
+
+    code = _without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+
+    def apart(start: int, named: int, end: int) -> None:
+        written = _declarators_apart(text, code, start, named, end)
+        if len(written) > 1:
+            edits.append((start, end + 1, " ".join(written)))
+
+    for _name, opens, closes, _inherits in _class_definitions(code):
+        flat = _bodies_blanked(code[opens + 1: closes - 1])
+        for found in re.finditer(r"\bstatic\b[^;{}()]*?,", flat):
+            start = opens + 1 + found.start()
+            if _depth_at(code, start) != _depth_at(code, opens) + 1:
+                continue
+            end = _end_of_the_statement(code, start)
+            named = _first_name_declared(code[start:end])
+            if named > 0:
+                apart(start, start + named, end)
+    declared = {name for name, *_rest in _class_definitions(code)}
+    for found in _A_MEMBER_DEFINED.finditer(code):
+        if re.match(r"\w+", found.group(0)).group(0) not in declared:
+            continue
+        start = max(code.rfind(one, 0, found.start()) for one in ";{}") + 1
+        start += len(code[start:]) - len(code[start:].lstrip())
+        if start >= found.start() or code[start] == "#":
+            continue
+        if code[start:found.start()].count("<") != code[start:found.start()].count(">"):
+            # `map<T::key, T::held> m;`, whose comma is inside a type.
+            continue
+        end = _end_of_the_statement(code, found.start())
+        rest = _split_at_the_top(code[found.start():end])[1:]
+        if rest and all(
+            re.match(r"[\s*&]*[A-Za-z_]\w*\s*(?:<[^<>]*>\s*)?::\s*[A-Za-z_]", one)
+            for one in rest
+        ):
+            apart(start, found.start(), end)
+    for start, end, new in sorted(set(edits), reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
 def _rewrite_static_members(text: str, filename: str) -> str:
     """A static member is one object for the class, so it becomes one object.
 
@@ -11138,9 +11937,10 @@ def _rewrite_static_members(text: str, filename: str) -> str:
             if match.group(3):
                 # Given its value here, so this is where it is defined; there
                 # is no `int C::limit = 10;` anywhere else to find.
+                value = match.group(3).strip()
                 given[_c_name(o, match.group(2))] = (
-                    f"{match.group(1).strip()} {_c_name(o, match.group(2))} "
-                    f"{match.group(3).strip()};"
+                    f"{match.group(1).strip()} {_c_name(o, match.group(2))}"
+                    f"{'' if value.endswith(_NO_VALUE) else ' ' + value};"
                 )
             return ""
 
@@ -11151,15 +11951,36 @@ def _rewrite_static_members(text: str, filename: str) -> str:
         # and `made++` inside the constructor was left naming nothing.
         mine = [
             one.group(2)
-            for one in _STATIC_MEMBER.finditer(bare)
+            for pattern in (_STATIC_MEMBER, _STATIC_ARRAY)
+            for one in pattern.finditer(bare)
             if _depth_at(bare, one.start()) == 1
         ]
+
+        def taken_array(match: "re.Match[str]", o=owner) -> str:
+            if _depth_at(bare, match.start()) != 1:
+                return match.group(0)
+            kind, name, room, value = match.groups()
+            owners[(o, name)] = o
+            if value:
+                given[_c_name(o, name)] = (
+                    f"{kind.strip()} {_c_name(o, name)}{room.strip()}"
+                    f"{'' if value.strip().endswith(_NO_VALUE) else ' ' + value.strip()};"
+                )
+            return ""
+
+        # Arrays first: read off `bare` by where they stand, which taking
+        # out the others would move.
+        for one in reversed(list(_STATIC_ARRAY.finditer(bare))):
+            new = taken_array(_STATIC_ARRAY.match(body, one.start()) or one)
+            if not new:
+                body = body[: one.start()] + body[one.end():]
+        bare = _without_literals(body)
         written = _STATIC_MEMBER.sub(taken, body)
         for spelled in mine:
             written = _map_code(
                 written,
                 lambda part, n=spelled, o=owner: re.sub(
-                    rf"(?<![.\w>:]){re.escape(n)}\b(?!\s*(?:::|\())",
+                    rf"(?:\bthis\s*->\s*|(?<![.\w>:])){re.escape(n)}\b(?!\s*(?:::|\())",
                     _c_name(o, n),
                     part,
                 ),
@@ -11177,9 +11998,22 @@ def _rewrite_static_members(text: str, filename: str) -> str:
         spelled, owner, name, value = match.groups()
         if (owner, name) not in owners:
             return match.group(0)
-        return f"{spelled} {_c_name(owner, name)} {value or '= 0'};"
+        # Nothing where it was given nothing: a number is zero there in C
+        # too, and an object is built from no arguments, not from a zero.
+        return f"{spelled} {_c_name(owner, name)}{' ' + value if value else ''};"
 
     text = _STATIC_DEFINITION.sub(defined, text)
+
+    def defined_array(match: "re.Match[str]") -> str:
+        spelled, owner, name, room, value = match.groups()
+        if (owner, name) not in owners:
+            return match.group(0)
+        return (
+            f"{spelled.strip()} {_c_name(owner, name)}{room.strip()}"
+            f"{' ' + value if value else ''};"
+        )
+
+    text = _STATIC_ARRAY_DEFINITION.sub(defined_array, text)
     # Those that were given a value in the class need their storage written.
     if given:
         text = "\n".join(given.values()) + "\n" + text
@@ -11212,20 +12046,128 @@ def _rewrite_static_members(text: str, filename: str) -> str:
     ]
     for (owner, name) in once:
         spelled = _c_name(owner, name)
+        # And in what a `static constexpr` of the class was counted from,
+        # which is an enumerator outside it by now.
+        text = re.sub(
+            rf"(\benum\s+{_CONSTANT_ENUM}\w*\s*\{{)([^{{}}]*)(\}})",
+            lambda one, n=name, s=spelled: one.group(1)
+            + re.sub(rf"(?<![.\w>:]){re.escape(n)}\b(?!\s*::)", s, one.group(2))
+            + one.group(3),
+            text,
+        )
         text = _within_out_of_line_methods(
             text,
             owner,
             lambda part, n=name, s=spelled: _map_code(
                 part,
                 lambda piece, m=n, t=s: re.sub(
-                    rf"(?<![.\w>:]){re.escape(m)}\b(?!\s*::)", t, piece
+                    rf"(?:\bthis\s*->\s*|(?<![.\w>:])){re.escape(m)}\b(?!\s*::)",
+                    t,
+                    piece,
                 ),
             ),
         )
+    return _statics_through_an_object(_inherited_statics(text, owners), owners)
+
+
+def _inherited_statics(text: str, owners: "dict[tuple[str, str], str]") -> str:
+    """A base's static member, called bare in a class built on that base."""
+
+    holders = {owner for owner, _name in owners}
+    bases: "dict[str, list[str]]" = {}
+    for name, _opens, _closes, inherits in _class_definitions(_without_literals(text)):
+        bases[name] = [
+            word
+            for word in re.findall(r"[A-Za-z_]\w*", _outside_angles(inherits))
+            if word not in ("public", "private", "protected", "virtual")
+        ]
+    for kid in [one for one, listed in bases.items() if listed]:
+        waiting = list(bases[kid])
+        reached: "list[str]" = []
+        while waiting:
+            one = waiting.pop(0)
+            if one not in reached:
+                reached.append(one)
+                waiting.extend(bases.get(one, ()))
+        for owner in reached:
+            if owner not in holders:
+                continue
+            code = _without_literals(text)
+            where = next(
+                (one for one in _class_definitions(code) if one[0] == kid), None
+            )
+            if where is None:
+                break
+            _name, opens, closes, _inherits = where
+            flat = _bodies_blanked(code[opens + 1: closes - 1])
+            for (holder, name) in owners:
+                # Its own of that name, if it has one, is the one it means.
+                if holder != owner or re.search(
+                    rf"[\w>*&]\s*(?<!\w){re.escape(name)}\s*[;=,\[({{]", flat
+                ):
+                    continue
+                found = re.compile(
+                    rf"(?:\bthis\s*->\s*|(?<![.\w>:])){re.escape(name)}\b(?!\s*(?:::|\())"
+                )
+                spelled = _c_name(owner, name)
+
+                def said(part: str) -> str:
+                    return _map_code(part, lambda one: found.sub(spelled, one))
+
+                body = said(text[opens:closes])
+                text = text[:opens] + body + text[closes:]
+                closes = opens + len(body)
+                text = _within_out_of_line_methods(text, kid, said)
+                where = next(
+                    one
+                    for one in _class_definitions(_without_literals(text))
+                    if one[0] == kid
+                )
+                _name, opens, closes, _inherits = where
+    return text
+
+
+def _statics_through_an_object(
+    text: str, owners: "dict[tuple[str, str], str]"
+) -> str:
+    """`t.count` and `p->count`, where `count` is the class's and not `t`'s.
+
+    And `Kid::count`, where it is a base of `Kid` that declares it.
+    """
+
+    named = {name for _owner, name in owners}
+    if not named:
+        return text
+    code = _without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+    for found in re.finditer(
+        r"(?<![\w.>:])([A-Za-z_]\w*)\s*(?:\.|->|(::))\s*([A-Za-z_]\w*)\b(?!\s*\()",
+        code,
+    ):
+        receiver, qualified, name = found.groups()
+        if name not in named or receiver == "this":
+            continue
+        spelled = (
+            receiver
+            if qualified
+            else _how_it_is_held(receiver, code, found.start())[2]
+        )
+        held = _base_name(_outside_angles(spelled or "").replace("*", " "))
+        while held is not None and (held, name) not in owners:
+            inherits = re.search(
+                rf"\b(?:class|struct)\s+{re.escape(held)}\s*(?:final\s*)?:\s*"
+                r"(?:(?:public|private|protected|virtual)\s+)*([A-Za-z_]\w*)",
+                code,
+            )
+            held = inherits.group(1) if inherits is not None else None
+        if held is not None:
+            edits.append((found.start(), found.end(), _c_name(held, name)))
+    for start, end, new in reversed(edits):
+        text = text[:start] + new + text[end:]
     return text
 
 #: `int add(int a, int b = 10)` - a parameter with a default.
-_DEFAULTED = re.compile(r"([A-Za-z_]\w*)\s*=\s*([^,)]+)")
+_DEFAULTED = re.compile(r"([A-Za-z_]\w*)\s*=\s*(.+)", re.S)
 
 #: A definition whose parameter list is followed by `const` or `noexcept`.
 #: The general pattern wants a brace straight after the `)`.
@@ -12984,6 +13926,8 @@ def _erased_in_context(
             pass
         elif value in functions and spelled in ("", _FUNCTION_TYPE + value):
             # A function's own name, and no variable of that name in sight.
+            if _given_to_a_pointer(bare, at):
+                continue
             spelled = None
         else:
             continue
@@ -13113,6 +14057,48 @@ def _erased_spelled(result: str, parameters: "list[str]") -> str:
     """A signature as the program wrote it."""
 
     return f"std::function<{result}({', '.join(parameters)})>"
+
+
+def _given_to_a_pointer(bare: str, at: int) -> bool:
+    """Whether the argument at `at` is for a parameter that is `R (*f)(A)`.
+
+    `apply(v, add) + total(add)` hands the same function to both kinds, and
+    what one of them holds is a `std::function` says nothing of the other.
+    """
+
+    position = depth = 0
+    for place in range(at - 1, -1, -1):
+        char = bare[place]
+        if char in ")]}":
+            depth += 1
+        elif char in "([{":
+            if depth:
+                depth -= 1
+                continue
+            called = re.search(r"([A-Za-z_]\w*)\s*$", bare[max(0, place - 200): place])
+            if char != "(" or called is None:
+                return False
+            # Where it is declared or defined: a type in front of the name,
+            # and a list that names the type of what it takes.
+            for head in re.finditer(
+                rf"[\w*&>]\s+[*&]*\s*{called.group(1)}\s*\(", bare
+            ):
+                shut = _closing_paren(bare, head.end() - 1)
+                if shut < 0 or not re.match(r"\s*[{;]", bare[shut + 1: shut + 80]):
+                    continue
+                taken = _split_at_the_top(bare[head.end(): shut])
+                if (
+                    position < len(taken)
+                    and _A_POINTER_TO_A_FUNCTION.match(taken[position].strip())
+                    is not None
+                ):
+                    return True
+            return False
+        elif char == "," and not depth:
+            position += 1
+        elif char == ";" and not depth:
+            return False
+    return False
 
 
 def _erased_by_position(
@@ -13729,7 +14715,7 @@ def _erased_returned(
                 which = places.get((spelled or "").strip())
             if which is None:
                 continue
-            made = f"__py2bin_gave_{abs(hash((match.start(), value))) % 100000}"
+            made = f"__py2bin_gave_{_marked(match.start(), value)}"
             at = match.end() + gave.start()
             text = (
                 text[:at]
@@ -13782,7 +14768,7 @@ def _erased_given(
                     continue
                 made = (
                     f"__py2bin_given_"
-                    f"{abs(hash((begins, index, value))) % 100000}"
+                    f"{_marked(begins, index, value)}"
                 )
                 given[index] = made
                 start = _statement_start(text, begins)
@@ -13832,7 +14818,7 @@ def _in_a_condition(before: str) -> bool:
             depth += 1
         elif char == "(":
             if depth == 0:
-                return re.search(r"\b(?:if|while)\s*$", before[:index]) is not None
+                return re.before(r"\b(?:if|while)\s*$", before, index) is not None
             depth -= 1
         elif char in ";{}":
             return False
@@ -14659,7 +15645,7 @@ def _declared_by_this_statement(before: str) -> "set[str]":
     found = re.search(r"([\w>*&])\s*([A-Za-z_]\w*)\s*=\s*$", _without_literals(before))
     if found is None:
         return set()
-    word = re.search(r"([A-Za-z_]\w*)\s*$", before[: found.start(2)])
+    word = re.before(r"([A-Za-z_]\w*)\s*$", before, found.start(2))
     if word is not None and word.group(1) in ("auto", "return", "else", "case", "throw"):
         return set()
     return {found.group(2)}
@@ -17782,6 +18768,11 @@ _DECLARED_BUILT = re.compile(
     r"^\s*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(([^;]*)\)\s*;\s*$"
 )
 
+#: `T b[4];` - and every element of an array of them.
+_DECLARED_AN_ARRAY = re.compile(
+    r"^\s*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*(?:\[[^\[\];]+\]\s*)+;\s*$"
+)
+
 #: `Big z = x.plus(y);` - an object declared and given what a call answers.
 _DECLARED_FROM_A_CALL = re.compile(
     r"^\s*((?:const\s+)?[A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=\s*([^;]*?)\s*;\s*$",
@@ -18053,7 +19044,7 @@ def _split_statements(
             )
             out.append(f" if ({_THROWN}) {{ {landing.leave()} }} ")
             continue
-        built = _DECLARED_BUILT.match(statement)
+        built = _DECLARED_BUILT.match(statement) or _DECLARED_AN_ARRAY.match(statement)
         if built is not None and built.group(1) in throwing:
             # The declaration stays as it is and the test goes after it. What
             # a leave from here skips is the destructor at the end of the
@@ -18449,7 +19440,7 @@ def _throwing_calls(statement: str, throwing: "set[str]") -> "list[str]":
         begins = match.start()
         # `new R(1)` is lifted whole: the constructor runs on storage `new`
         # takes, and lifted alone `R(1)` left `new __py2bin_call_2` behind.
-        created = re.search(r"\bnew\s*$", code[:begins])
+        created = re.before(r"\bnew\s*$", code, begins)
         if created is not None and not match.group(1):
             begins = created.start()
         found.append(statement[begins: close + 1])
@@ -18500,12 +19491,12 @@ def _receiver_begins(code: str, dot: int) -> int:
                 continue
             if not (before > 0 and (code[before - 1].isalnum() or code[before - 1] == "_")):
                 return at
-            word = re.search(r"[A-Za-z_]\w*$", code[:before])
+            word = re.before(r"[A-Za-z_]\w*$", code, before)
             if word is None or word.group() in _NOT_A_TYPE or word.group() in _NOT_DECLARING:
                 return at
             at = word.start()
         elif last.isalnum() or last == "_":
-            word = re.search(r"[A-Za-z_]\w*$", code[:at])
+            word = re.before(r"[A-Za-z_]\w*$", code, at)
             if word is None or word.group() in _NOT_DECLARING:
                 return at
             at = word.start()
@@ -18553,7 +19544,7 @@ def _with_calls_on_what_a_call_answers(
         if close < 0:
             continue
         begins = _receiver_begins(code, match.start())
-        created = re.search(r"\bnew\s*$", code[:begins])
+        created = re.before(r"\bnew\s*$", code, begins)
         if created is not None:
             continue
         spans.append((begins, close + 1))
@@ -19015,6 +20006,25 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
         if named:
             members.append((head.end(), shut, named))
 
+    above = {head.group(2): _bases_of(head) for head in _CLASS_HEAD.finditer(bare_text)}
+
+    def steps_up(base: str, derived: str) -> float:
+        """How far above `derived` the class `base` is, or 0 if it is not.
+
+        An object or a pointer to one goes where its base is asked for, and
+        to the nearest base of those that are.
+        """
+
+        if base.endswith("_p") and derived.endswith("_p"):
+            base, derived = base[:-2], derived[:-2]
+        level, step = {derived}, 0
+        while level and step < 32:
+            level = {over for one in level for over in above.get(one, ())}
+            step += 1
+            if base in level:
+                return 1 + step / 100
+        return 0
+
     def rename(match: "re.Match[str]", whole: str) -> "str | None":
         name = match.group(1)
         if name not in overloaded:
@@ -19053,7 +20063,7 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
         scored = [
             (
                 sum(
-                    _closeness(code, declared)
+                    steps_up(declared, code) or _closeness(code, declared)
                     for declared, code in zip(
                         _parameter_types(parameters), codes
                     )
@@ -19062,7 +20072,9 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
             )
             for parameters in same
             if all(
-                declared == code or declared in _PROMOTIONS.get(code, ())
+                declared == code
+                or declared in _PROMOTIONS.get(code, ())
+                or steps_up(declared, code)
                 for declared, code in zip(_parameter_types(parameters), codes)
             )
         ]
@@ -19514,6 +20526,39 @@ def _span_of_namespace_body(
     return span
 
 
+def _renamed_past_members(
+    text: str, spelled: str, start: int, end: int
+) -> "str | None":
+    """The name the namespace body at `start` declares, given one of its own.
+
+    None where that cannot be all of it: a `using` outside every function
+    brings the name into view for the rest of the file.
+    """
+
+    bare = _without_literals(text)
+    blocks = _namespace_blocks(bare)
+    path = next(
+        (path for opening, closing, path in blocks if (opening + 1, closing - 1) == (start, end)),
+        (),
+    )
+    if not path:
+        return None
+    for found in re.finditer(
+        rf"\busing\s+(?:[A-Za-z_]\w*\s*::\s*)*{re.escape(path[-1])}\s*::\s*"
+        rf"{re.escape(spelled)}\s*;",
+        bare,
+    ):
+        brace = _enclosing_brace(bare, found.start())
+        if brace < 0 or not _opens_a_block_of_statements(bare, brace, blocks):
+            return None
+    aliases = {
+        found.group(1): tuple(piece for piece in found.group(2).split("::") if piece)
+        for found in _NAMESPACE_ALIAS.finditer(bare)
+    }
+    renamed = _renamed_in_namespace(text, path, spelled, False, aliases)
+    return renamed if renamed != text else None
+
+
 def _same_names_told_apart(text: str) -> str:
     """Two namespaces declaring one name: the later one's is given its own.
 
@@ -19559,11 +20604,19 @@ def _same_names_told_apart(text: str) -> str:
         word = re.escape(spelled)
         # Not a directive's: `#include <string.h>` reaches no member `h`.
         code = re.sub(r"(?m)^[ \t]*#.*$", "", text)
-        if (
-            re.search(rf"(?:\.|->)\s*{word}\b", code)
-            or re.search(rf"\busing\s+namespace\s+(?:\w+\s*::\s*)*{re.escape(last)}\b", text)
+        if re.search(
+            rf"\busing\s+namespace\s+(?:\w+\s*::\s*)*{re.escape(last)}\b", text
         ):
             return text
+        if re.search(rf"(?:\.|->)\s*{word}\b", code):
+            # A member of the name is reached somewhere - `size` is, in any
+            # program with a container - so each use is read for what is in
+            # front of it and for the class it is written in.
+            apart_text = _renamed_past_members(text, spelled, start, end)
+            if apart_text is None:
+                return text
+            text = apart_text
+            continue
         apart = f"{name.replace('::', '__').replace(' ', '')}__{spelled}"
         reached = re.compile(
             rf"(?:\b[A-Za-z_]\w*\s*::\s*)*\b{re.escape(last)}\s*::\s*{word}\b"
@@ -22265,7 +23318,94 @@ def _after_directive(text: str, index: int) -> int:
     return length
 
 
+#: The unit each body is read beside, and the same with its literals blanked.
+#: A body is asked about as itself, then the objects it knows, then the whole
+#: unit, then its parameters - and only the unit is large, and it is the same
+#: one from body to body. So what is read of a text is read of its pieces.
+_UNITS: "list[str]" = []
+
+
+def _note_unit(unit: str) -> None:
+    if len(unit) < 4000 or any(unit is one for one in _UNITS):
+        return
+    if unit in _UNITS or unit.rstrip()[-1:] not in (";", "{", "}"):
+        return
+    del _UNITS[:-6]
+    _UNITS.append(unit)
+    blanked = _without_literals(unit)
+    if blanked not in _UNITS:
+        _UNITS.append(blanked)
+
+
 @functools.lru_cache(maxsize=64)
+def _pieces(text: str) -> "tuple[str, ...]":
+    """`text` cut around the unit in it, where that cuts nothing in two."""
+
+    for unit in reversed(_UNITS):
+        if len(unit) >= len(text):
+            continue
+        at = -1
+        for _try in range(4):
+            at = text.find(unit[:200], at + 1)
+            if at < 0 or text.startswith(unit, at):
+                break
+        else:
+            continue
+        if at < 0:
+            continue
+        before, after = text[:at], text[at + len(unit):]
+        # On lines of its own, between whole statements: a literal, a
+        # directive or the type in front of a name reaches over neither end.
+        if before and (
+            before[-1] != "\n"
+            or before[-2:-1] == "\\"
+            or before.rstrip()[-1:] not in ("", ";", "{", "}")
+        ):
+            continue
+        if after and (after[0] != "\n" or unit[-1] == "\\"):
+            continue
+        return tuple(piece for piece in (before, unit, after) if piece)
+    return (text,)
+
+
+@functools.lru_cache(maxsize=64)
+def _definitions(text: str) -> "tuple[tuple[str, str, str, int], ...]":
+    """Each function defined in `text`: (returns, name, parameters, depth).
+
+    The depth is how many braces are open where it is written, which is none
+    for a function of the file.
+    """
+
+    pieces = _pieces(text)
+    if len(pieces) == 1:
+        return tuple(
+            (*match.groups(), _depth_at(text, match.end() - 1))
+            for match in _DEFINITION.finditer(text)
+        )
+    out: "list[tuple[str, str, str, int]]" = []
+    open_already = 0
+    for piece in pieces:
+        inside = _definitions(piece)
+        if open_already:
+            inside = tuple((*one[:3], one[3] + open_already) for one in inside)
+        out.extend(inside)
+        depth = _brace_depths(piece)[1]
+        open_already += depth[-1] if depth else 0
+    return tuple(out)
+
+
+@functools.lru_cache(maxsize=64)
+def _marked(*what: object) -> int:
+    """A number for the name of a temporary, read off where it is made.
+
+    The same one every time the same program is translated. `hash` of a
+    string is not: it is salted afresh in each process, and two builds of
+    one source came out as two different texts.
+    """
+
+    return zlib.crc32(repr(what).encode())
+
+
 def _without_literals(text: str) -> str:
     """The text with every literal blanked, for scanning rather than editing.
 
@@ -22278,6 +23418,9 @@ def _without_literals(text: str) -> str:
     asking read the whole text again.
     """
 
+    pieces = _pieces(text)
+    if len(pieces) > 1:
+        return "".join(map(_without_literals, pieces))
     return "".join(
         part
         if kind == "code"
@@ -22300,57 +23443,34 @@ def _split_literals(text: str) -> "list[tuple[str, str]]":
     """
 
     pieces: list[tuple[str, str]] = []
-    chunk: list[str] = []
-    index = 0
-    length = len(text)
-    while index < length:
-        char = text[index]
-        if char == "#" and _opens_a_line(text, index):
-            pieces.append(("code", "".join(chunk)))
-            chunk = []
-            pieces.append(("literal", text[index:_after_directive(text, index)]))
-            index = _after_directive(text, index)
+    began = index = 0
+    while True:
+        # From one character that could matter to the next: this is asked of
+        # the whole unit, over and over, and nearly all of it is neither.
+        found = _LITERAL_OPENS.search(text, index)
+        if found is None:
+            break
+        at = found.start()
+        if text[at] == "#":
+            index = at + 1
+            if _opens_a_line(text, at):
+                pieces.append(("code", text[began:at]))
+                began = index = _after_directive(text, at)
+                pieces.append(("literal", text[at:index]))
             continue
-        if char in "\"'":
-            # The prefix goes with the literal. `L"hi"` blanked to `L     `
-            # leaves an `L` standing where the text is read, and an `L` reads
-            # as a name: `wstring b = L"hi";` was taken for a copy of a
-            # variable called L, and `s += L"b"` for a call on one. Every
-            # wide literal in a program that talks to Windows is this.
-            code = "".join(chunk)
-            prefix = ""
-            for spelled in ("u8", "L", "u", "U"):
-                if not code.endswith(spelled):
-                    continue
-                before = code[: -len(spelled)]
-                if before and (before[-1].isalnum() or before[-1] == "_"):
-                    continue
-                prefix = spelled
-                break
-            pieces.append(("code", code[: len(code) - len(prefix)]))
-            chunk = []
-            quote = char
-            literal = [prefix, char]
-            index += 1
-            while index < length:
-                # A literal ends on its own line: see `_past_literal`.
-                if text[index] == "\n":
-                    break
-                if text[index] == "\\" and index + 1 < length:
-                    literal.append(text[index:index + 2])
-                    index += 2
-                    continue
-                literal.append(text[index])
-                if text[index] == quote:
-                    index += 1
-                    break
-                index += 1
-            pieces.append(("literal", "".join(literal)))
-            continue
-        chunk.append(char)
-        index += 1
-    pieces.append(("code", "".join(chunk)))
+        # The prefix goes with the literal. `L"hi"` blanked to `L     `
+        # leaves an `L` standing where the text is read, and an `L` reads
+        # as a name: `wstring b = L"hi";` was taken for a copy of a
+        # variable called L, and `s += L"b"` for a call on one. Every
+        # wide literal in a program that talks to Windows is this.
+        opens = _opens_with_its_prefix(text, began, at)
+        pieces.append(("code", text[began:opens]))
+        # A literal ends on its own line: see `_past_literal`.
+        began = index = _LITERAL_REST[text[at]].match(text, at + 1).end()
+        pieces.append(("literal", text[opens:index]))
+    pieces.append(("code", text[began:]))
     return pieces
+
 
 def _shadowing(body: str, parameters: str) -> "set[str]":
     """Names in this body that hide a member of the same name.
@@ -22399,7 +23519,6 @@ def _could_start_a_declaration(text: str, at: int) -> bool:
     C++.
     """
 
-    before = text[:at]
     # A block this pass lifted out stands in the text as a mark between two
     # NULs, and a statement after a block is where a declaration goes as
     # surely as one after a `}`. Read as an ordinary word, the mark was a
@@ -22408,8 +23527,12 @@ def _could_start_a_declaration(text: str, at: int) -> bool:
     # and the type of `message` was then whatever some other function's
     # `message` happened to be. No program's text holds a NUL, so it can
     # only ever be one of these marks.
-    cut = max((before.rfind(char) for char in ";{}(,)\x00"), default=-1)
-    return all(word in _LEADS_A_TYPE for word in before[cut + 1:].split())
+    # Each looked for only past the one before it: a unit holds no NUL, and
+    # looking for one read all of it for every name anything asked about.
+    cut = -1
+    for char in ";,(){}\x00":
+        cut = max(cut, text.rfind(char, cut + 1, at))
+    return all(word in _LEADS_A_TYPE for word in text[cut + 1: at].split())
 
 
 def _this_qualified(
@@ -22482,8 +23605,9 @@ def _is_polymorphic(name: str, classes: "dict[str, Class]") -> bool:
 
     seen = name
     while seen and seen in classes:
-        if any(m.virtual for m in classes[seen].methods):
-            return True
+        for one in classes[seen].methods:
+            if one.virtual:
+                return True
         seen = classes[seen].base
     return False
 
@@ -23467,6 +24591,8 @@ def _emit_one(
     # declared anywhere in the file.
     scope = f"{unit}\n{method.parameters};" if method.parameters else unit
     body = _bare_method_calls(body, found, classes, scope)
+    if method.name == "" and _DELEGATE_INIT in body:
+        body = _delegated_arguments_converted(body, found, classes, scope)
     known = {"this": found.name}
     # And every object the file declares outside a function. A method may name
     # one as readily as a free function may, and only the free functions knew
@@ -23572,7 +24698,15 @@ def _emit_one(
                     rf"\g<1>{referred})",
                     body,
                 )
-    if method.name == "":
+    if (
+        method.name == ""
+        and _DELEGATE_INIT in body
+        and not _shared_bases(found.name, classes)
+    ):
+        # `P() : P(1, 2) {}` - the other constructor builds every part of
+        # the object, and this one builds none of them itself.
+        body = _delegating_initialiser(body, found, classes, unit)
+    elif method.name == "":
         body = _delegating_initialiser(body, found, classes, unit)
         body, prepared = _initialiser_preparations(body)
         body, base_arguments = _base_initialiser(body, found)
@@ -24169,6 +25303,53 @@ def _member_initialisers(body: str) -> "tuple[str, dict[str, str]]":
     return "".join(out), given
 
 
+def _delegated_arguments_converted(
+    body: str, found: Class, classes: "dict[str, Class]", scope: str
+) -> str:
+    """`P() : P("none", 4)`, where P takes a string: `P(string("none"), 4)`.
+
+    And what the other constructor's declaration says about the arguments
+    left out, filled in here so that they are built as any other is.
+    """
+
+    match = re.search(rf"{_DELEGATE_INIT}\s*\(", _without_literals(body))
+    if match is None:
+        return body
+    close = _closing_paren(body, match.end() - 1)
+    if close < 0:
+        return body
+    given = [
+        one.strip()
+        for one in _split_arguments(body[match.end(): close])
+        if one.strip()
+    ]
+    meant = _chosen_overload(
+        _overload_set(found.name, "", classes), given, scope, -1
+    )
+    if meant is None:
+        return body
+    if _arity(meant.parameters) > len(given):
+        given += (_defaults_of(found, meant) or [])[len(given):]
+    written = []
+    for declared, value in zip(_split_arguments(meant.parameters), given):
+        held = _class_named(
+            re.sub(
+                r"\b(?:const|volatile|struct)\b", " ", declared.rsplit(None, 1)[0]
+            ).replace("&", " ").strip()
+        )
+        if "*" not in declared and held in classes:
+            spelled = _argument_type(value, scope, -1, ())
+            if (
+                spelled is not None
+                and _class_named(_no_const(spelled, " ").replace("&", " ").strip())
+                != held
+                and _constructs_from(held, spelled, classes)
+            ):
+                value = f"{held}({value})"
+        written.append(value)
+    return f"{body[: match.end()]}{', '.join(written)}{body[close:]}"
+
+
 def _delegating_initialiser(
     body: str, found: Class, classes: "dict[str, Class]", scope: str
 ) -> str:
@@ -24608,10 +25789,11 @@ def _constructor_taking_one(
 def _constructor_taking(
     held: str, count: int, classes: "dict[str, Class]"
 ) -> bool:
-    """Whether that class declares a constructor of that many parameters."""
+    """Whether that class declares a constructor taking that many arguments."""
 
     return any(
-        item.name == "" and _arity(item.parameters) == count
+        item.name == ""
+        and _arity(item.parameters) - item.optional <= count <= _arity(item.parameters)
         for item in classes.get(held, Class("")).methods
     )
 
@@ -24727,6 +25909,16 @@ def _open_with_subobjects(
         owner = _find_method(held, "", classes)
         if owner is None:
             return []
+        meant = _chosen_overload(
+            _overload_set(owner, "", classes), given, reading, -1
+        )
+        whole = (
+            [*given, *(_defaults_of(classes[owner], meant) or [])[len(given):]]
+            if meant is not None and _arity(meant.parameters) > len(given)
+            else None
+        )
+        if whole is not None:
+            given, arguments = whole, ", ".join(whole)
         spelled = _c_name(
             owner, "", _call_suffix(owner, "", classes, given, reading)
         )
@@ -24880,7 +26072,7 @@ def _open_with_subobjects(
             continue
         if any(m.name == "" and m.parameters for m in classes[held].methods) and not any(
             m.name == "" and not m.parameters for m in classes[held].methods
-        ):
+        ) and _with_what_was_left_out(held, [], classes) is None:
             raise CppTranslationError(
                 "<c++>", 0,
                 f"{found.name} holds a {held}, whose only constructor takes "
@@ -25511,6 +26703,33 @@ def _chosen_overload(
     """
 
     candidates = [m for m in set_of if _arity(m.parameters) == len(given)]
+    shortened = [
+        m
+        for m in set_of
+        if _arity(m.parameters) > len(given) >= _arity(m.parameters) - m.optional
+        and not any(
+            _parameter_types(one.parameters)
+            == _parameter_types(m.parameters)[: len(given)]
+            for one in candidates
+        )
+    ]
+    if shortened:
+        # One whose last parameters may be left out is, for this call, one
+        # that does not have them.
+        kept = [
+            _a_copy_with(
+                m,
+                parameters=", ".join(_split_arguments(m.parameters)[: len(given)]),
+                optional=0,
+            )
+            for m in shortened
+        ]
+        picked = _chosen_overload(
+            [*candidates, *kept], given, text, before, nearer
+        )
+        return next(
+            (m for one, m in zip(kept, shortened) if one is picked), picked
+        )
     if len(candidates) <= 1:
         return candidates[0] if candidates else None
     wanted = [
@@ -25811,8 +27030,10 @@ def _find_method(name: str, method: str, classes: "dict[str, Class]") -> str | N
 
     for seen in [name, *_every_base(name, classes)]:
         found = classes.get(seen)
-        if found is not None and any(m.name == method for m in found.methods):
-            return seen
+        if found is not None:
+            for one in found.methods:
+                if one.name == method:
+                    return seen
     return None
 
 
@@ -25948,7 +27169,7 @@ _VALUE_INIT_THROUGH_A_REFERENCE = re.compile(
 #: builds an array from a brace list leaves behind, and every element of that
 #: one has been constructed already.
 _OBJECT_ARRAY = re.compile(
-    r"(?<!struct )\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]\s*;"
+    r"(?<!struct )\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*((?:\[[^\[\];]+\]\s*)+);"
 )
 
 #: `path webRoot = executablePath / L"web";` - a declaration whose initialiser
@@ -26044,20 +27265,18 @@ def _parameters_wanting_a_base(
         if remembered is not None:
             return remembered
     found: "dict[str, list[tuple[int, str]]]" = {}
-    for match in _DEFINITION.finditer(scope):
+    for _returns, defined, parameters, depth in _definitions(scope):
         # Nothing here wants a base unless something here is a pointer, and
         # splitting a parameter list is the dearest step in the scan.
-        if "*" not in match.group(3) or match.group(2) in _NOT_A_TYPE:
-            continue
-        if _depth_at(scope, match.end() - 1) != 0:
+        if depth != 0 or "*" not in parameters or defined in _NOT_A_TYPE:
             continue
         wanted_at = [
             (index, _class_named(part))
-            for index, part in enumerate(_split_arguments(match.group(3)))
+            for index, part in enumerate(_split_arguments(parameters))
             if "*" in part and _class_named(part) in classes
         ]
         if wanted_at:
-            found[match.group(2)] = wanted_at
+            found[defined] = wanted_at
     if remember:
         # Only the unit is worth keeping: it is the same text for every body
         # in a pass, where a body's own scan is asked once and never again.
@@ -26132,6 +27351,8 @@ def _upcast_pointers(
     # And the same for a method, whose parameters the class table has.
     signatures = _call_signatures(classes)
     for name, (owner, method) in signatures.items():
+        if name not in body:
+            continue
         wanted_at = [
             (index, _class_named(part))
             for index, part in enumerate(_split_arguments(method.parameters))
@@ -26334,7 +27555,7 @@ def _upcast_assignments(
 #: `Sub__new(...)` standing on its own, as an argument rather than as the
 #: right of an assignment: `v.push_back(new Sub())` never names the thing it
 #: made, so nothing in the scope says what its type is.
-_AN_ALLOCATION = re.compile(r"^([A-Za-z_]\w*)__new(?:__\d+|_array|_copy)?\s*\(")
+_AN_ALLOCATION = re.compile(r"^([A-Za-z_]\w*)__new(?:__\d\w*|_array|_copy)?\s*\(")
 
 
 def _allocated_class(value: str) -> str:
@@ -26347,14 +27568,14 @@ def _allocated_class(value: str) -> str:
 #: `struct Base *p = Sub__new(` - an allocation stored as a pointer to a base.
 _DECLARED_FROM_NEW = re.compile(
     r"\bstruct\s+([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)\s*=\s*"
-    r"([A-Za-z_]\w*)__new(?:__\d+|_array|_copy)?\s*\("
+    r"([A-Za-z_]\w*)__new(?:__\d\w*|_array|_copy)?\s*\("
 )
 #: The same, assigning to a pointer declared earlier - or to an element of an
 #: array of them, which is how a program keeps a mixture of things that share
 #: a base: `all[0] = new Sub();`.
 _ASSIGNED_FROM_NEW = re.compile(
     r"\b([A-Za-z_]\w*)\s*(\[[^\]]*\])?\s*=\s*"
-    r"([A-Za-z_]\w*)__new(?:__\d+|_array|_copy)?\s*\("
+    r"([A-Za-z_]\w*)__new(?:__\d\w*|_array|_copy)?\s*\("
 )
 
 
@@ -26873,6 +28094,9 @@ def _qualified_static_names(
         for method in classes[name].methods:
             if not method.shared or not method.name:
                 continue
+            together = _overload_set(name, method.name, classes)
+            if len(together) > 1 and method is together[0]:
+                text = _overloaded_static_calls(text, name, together, classes)
             spelled = _c_name(name, method.name, _suffix_of(name, method, classes))
             text = _map_code(
                 text,
@@ -26880,6 +28104,34 @@ def _qualified_static_names(
                     rf"\b{re.escape(o)}\s*::\s*{re.escape(m)}\b", s, part
                 ),
             )
+    return text
+
+
+def _overloaded_static_calls(
+    text: str, owner: str, together: "list[Method]", classes: "dict[str, Class]"
+) -> str:
+    """`M::twice("a")`, where more than one `twice` is static: the one meant."""
+
+    code = _without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+    for found in re.finditer(
+        rf"\b{re.escape(owner)}\s*::\s*{re.escape(together[0].name)}\s*\(", code
+    ):
+        close = _closing_paren(code, found.end() - 1)
+        if close < 0:
+            continue
+        given = [
+            one.strip()
+            for one in _split_arguments(text[found.end(): close])
+            if one.strip()
+        ]
+        meant = _chosen_overload(together, given, text, found.start())
+        if meant is None or not meant.shared:
+            continue
+        spelled = _c_name(owner, meant.name, _suffix_of(owner, meant, classes))
+        edits.append((found.start(), found.end() - 1, spelled))
+    for start, end, new in reversed(edits):
+        text = text[:start] + new + text[end:]
     return text
 
 
@@ -26980,11 +28232,11 @@ def _free_value_initialisers(
     )
 
     returning = {
-        match.group(2): match.group(1).split()[-1]
-        for match in _DEFINITION.finditer(scope)
-        if match.group(1).split()
-        and "*" not in match.group(1)
-        and match.group(1).split()[-1] in classes
+        defined: spelled.split()[-1]
+        for spelled, defined, _parameters, _depth in _definitions(scope)
+        if spelled.split()
+        and "*" not in spelled
+        and spelled.split()[-1] in classes
     }
     returning.update(_static_value_returns(classes))
     if not returning:
@@ -27055,7 +28307,7 @@ def _in_a_loop_condition(body: str, at: int) -> bool:
             if depth:
                 depth -= 1
             elif char == "(":
-                word = re.search(r"([A-Za-z_]\w*)\s*$", bare[:index])
+                word = re.before(r"([A-Za-z_]\w*)\s*$", bare, index)
                 spelled = word.group(1) if word is not None else ""
                 if spelled == "while":
                     return True
@@ -27093,8 +28345,8 @@ def _hoist_value_returns(
     # is the same shape as a chained method: the result is not an expression
     # anything can be passed, because the caller provides the space.
     returning: "dict[str, tuple[str, bool]]" = {}
-    for definition in _DEFINITION.finditer(f"{body}\n{scope}"):
-        spelled = definition.group(1).strip()
+    for spelled, defined, _parameters, _depth in _definitions(f"{body}\n{scope}"):
+        spelled = spelled.strip()
         if "*" in spelled or not spelled.split():
             continue
         # A reference return is the same problem wearing the other hat: the
@@ -27112,7 +28364,7 @@ def _hoist_value_returns(
         # something anything can be called on.
         held = spelled.replace("&", " ").split()[-1]
         if held in classes:
-            returning[definition.group(2)] = (held, by_reference)
+            returning[defined] = (held, by_reference)
     returning.update(
         (name, (held, False))
         for name, held in _static_value_returns(classes).items()
@@ -28212,7 +29464,7 @@ def _makes_an_object(
             # Not part of a longer operator: `++`, `+=`, `->`, `<<`, `<=`.
             if ahead in ("=", symbol[-1], ">") or behind in (symbol[0], "-", "<", ">", "!", "="):
                 continue
-            left = re.search(r"([A-Za-z_][\w.]*(?:->[\w.]+)*)\s*$", bare[: found.start()])
+            left = re.before(r"([A-Za-z_][\w.]*(?:->[\w.]+)*)\s*$", bare, found.start())
             right = re.match(r"\s*([A-Za-z_][\w.]*(?:->[\w.]+)*)", bare[found.end():])
             for side in (left, right):
                 if side is None:
@@ -28266,7 +29518,7 @@ def _name_the_object_itself(text: str) -> str:
         head_open = _opening_paren(bare, head_close)
         if head_open < 0:
             continue
-        named = re.search(r"(operator\s*[^\s(]+|[A-Za-z_]\w*)\s*$", bare[:head_open])
+        named = re.before(r"(operator\s*[^\s(]+|[A-Za-z_]\w*)\s*$", bare, head_open)
         if named is None or named.group(1) in (
             "if", "for", "while", "switch", "catch", "return", "sizeof"
         ):
@@ -28357,7 +29609,7 @@ def _loops_whose_heads_make_objects(text: str) -> str:
             began = (
                 _opening_brace(bare, len(before) - 1) if before.endswith("}") else -1
             )
-            done = re.search(r"(?<![.\w>])do\s*$", bare[:began]) if began >= 0 else None
+            done = re.before(r"(?<![.\w>])do\s*$", bare, began) if began >= 0 else None
             if done is not None:
                 # `do { B } while (C);`
                 body = text[began: len(before)]
@@ -29099,6 +30351,16 @@ def _a_conditionals_type(
     plain = [re.sub(r"\bconst\b", " ", spelled_one).replace(" ", "") for spelled_one in resolved]
     if plain[0] == plain[1] and "*" in plain[0]:
         return one if "const" in one else other
+    # `a ? new Kid : new Base`: the pointer to the base, which a pointer to
+    # what derives from it becomes.
+    codes = [_type_code(one_plain) for one_plain in plain]
+    for index in (0, 1):
+        if "*" in plain[index] and _a_base_of(codes[index], codes[1 - index]):
+            return (
+                f"const {resolved[index]}"
+                if "const" in resolved[1 - index] and "const" not in resolved[index]
+                else resolved[index]
+            )
     for index in (0, 1):
         if resolved[index] in _CLASS_NAMES and resolved[1 - index] in (
             "char *", "const char *"
@@ -30274,6 +31536,67 @@ def _lvalue_class(
     return held or None
 
 
+def _class_a_call_refers_to(
+    left: str, text: str, classes: "dict[str, Class]"
+) -> "str | None":
+    """The class `row.at(2)` answers a reference to, if it answers one."""
+
+    if not left.endswith(")"):
+        return None
+    bare = re.match(r"([A-Za-z_]\w*)\s*\(", left)
+    if bare is not None:
+        # A method of the class this is written in, called on itself: by the
+        # name it has in C already.
+        if _closing_paren(left, bare.end() - 1) != len(left) - 1:
+            return None
+        entry = _call_signatures(classes).get(bare.group(1))
+        return None if entry is None else _class_referred_to(entry[1], classes)
+    called = next(
+        (
+            one
+            for one in re.finditer(
+                r"(?:\.|->)\s*([A-Za-z_]\w*)\s*\(", _without_literals(left)
+            )
+            if _closing_paren(left, one.end() - 1) == len(left) - 1
+        ),
+        None,
+    )
+    if called is None:
+        return None
+    receiver = left[: called.start()].strip()
+    owner = re.sub(
+        r"\b(?:const|volatile|struct)\b",
+        " ",
+        (
+            _class_a_call_refers_to(receiver, text, classes)
+            if receiver.endswith(")")
+            else _deduced_type(receiver, text)
+        )
+        or "",
+    ).replace("*", " ").replace("&", " ").strip()
+    if owner not in classes:
+        return None
+    # Every overload of the name has to agree, since which is meant is not
+    # asked here.
+    answers = {
+        _class_referred_to(one, classes)
+        for one in _overload_set(owner, called.group(1), classes)
+    }
+    return answers.pop() if len(answers) == 1 else None
+
+
+def _class_referred_to(
+    method: "Method", classes: "dict[str, Class]"
+) -> "str | None":
+    """The class that method answers a reference to an object of."""
+
+    answer = re.sub(r"\b(?:const|volatile|struct)\b", " ", method.returns).strip()
+    if "&" not in answer or "*" in answer:
+        return None
+    held = answer.replace("&", " ").strip()
+    return held if held in classes else None
+
+
 #: `int (C::*m)(int) const` - a pointer to a member function.
 _MEMBER_POINTER = re.compile(
     r"(?<![.\w>])([A-Za-z_][\w\s*]*?)\s*\(\s*([A-Za-z_]\w*)\s*::\s*\*\s*"
@@ -30413,6 +31736,23 @@ def _nearest_type(expression: str, scopes: "tuple[str, ...]") -> "str | None":
     return None
 
 
+def _with_the_nearer(
+    expression: str, scopes: "tuple[str, ...]", text: str
+) -> str:
+    """`text`, told last what the name `expression` starts with is here.
+
+    `adj[0]` where the body's `adj` is a vector and the file's is an array of
+    them: which the body means is in the body, and what `[]` answers on it is
+    only in the file.
+    """
+
+    root = re.match(r"\s*\(*\s*([A-Za-z_]\w*)\s*(?:\[|\.|->)", expression)
+    if root is None:
+        return text
+    nearer = _nearest_type(root.group(1), scopes)
+    return text if nearer is None else f"{text}\n{nearer} {root.group(1)};"
+
+
 def _convert_assignments(
     body: str,
     classes: "dict[str, Class]",
@@ -30445,7 +31785,12 @@ def _convert_assignments(
         # in a shipped header are two names, and the wrong one was answered.
         held = (
             _nearest_type(left, (body, *outer))
-            or _deduced_type(left, text)
+            # What a call answers a reference to: `row.at(2) = "s";`. Ahead
+            # of the reader of text, to which the reference is a pointer.
+            or _class_a_call_refers_to(
+                left, "\n".join((body, *outer, text)), classes
+            )
+            or _deduced_type(left, _with_the_nearer(left, (body, *outer), text))
             or _lvalue_class(left, text, classes)
             # A member of an element: `items[0].name = "apple";`.
             or _element_member_class(left, f"{body}\n{text}", classes)
@@ -30955,6 +32300,27 @@ def _above_the_block(body: str, number: int) -> str:
 def _rewrite_body(*arguments, **named) -> str:
     """`_rewrite_scope`, with the body's own pointers known while it runs."""
 
+    if _FILE_DECLARES and len(arguments) < 7 and "unit" in named:
+        taken = set(re.findall(r"\w+", named.get("parameters", "")))
+        seen = [
+            _FILE_DECLARES[name]
+            for name in sorted(set(re.findall(r"\w+", arguments[0])) & _FILE_DECLARES.keys())
+            if name not in taken
+        ]
+        if seen:
+            named["unit"] = "\n".join([named["unit"], *seen])
+    if _FILE_ARRAYS and len(arguments) < 6 and "inherited_arrays" not in named:
+        body, classes = arguments[0], arguments[1]
+        taken = named.get("parameters", "")
+        named["inherited_arrays"] = _without_the_shadowed(
+            body,
+            {
+                name: held
+                for name, held in _FILE_ARRAYS.items()
+                if name in body and not re.search(rf"\b{name}\b", taken)
+            },
+            classes,
+        )
     _BODY_POINTERS.append(None)
     _SCOPES_AROUND.append(
         (
@@ -31058,6 +32424,7 @@ def _rewrite_scope(
     is reached as `&this->motor`, and deriving that from the name alone would
     have dropped the `this->` that qualifying already put there.
     """
+    _note_unit(stable or unit)
 
     known = _without_the_shadowed(body, dict(known), classes)
     pointers = set(pointers)
@@ -31173,6 +32540,8 @@ def _rewrite_scope(
             call = f"{_c_name(owner, '', suffix)}(&{variable}{passed});"
             if once:
                 guard = f"{variable}{_BUILT_SUFFIX}"
+                if _find_method(type_name, "~", classes):
+                    call += " " + _noted_for_the_end(type_name, variable, classes)
                 constructed += (
                     f" static int {guard} = 0;"
                     f" if (!{guard}) {{ {guard} = 1; {call} }}"
@@ -31181,7 +32550,7 @@ def _rewrite_scope(
                 constructed += f" {call}"
         # A static outlives the scope it is written in, so the scope must not
         # take it apart on the way out: C++ destroys one when the program
-        # ends, which is where everything is released anyway.
+        # ends, which is what was noted where it was built.
         if not once and _find_method(type_name, "~", classes):
             destroyed.append(variable)
         return constructed
@@ -31189,11 +32558,12 @@ def _rewrite_scope(
     arrays: dict[str, str] = dict(inherited_arrays or {})
 
     def declare_array(match: "re.Match[str]") -> str:
-        type_name, variable, count = match.groups()
+        type_name, variable, room = match.groups()
         if type_name not in classes:
             return match.group(0)
-        arrays[variable] = type_name
-        kept = f"{type_name} {variable}[{count}];"
+        if room.count("[") == 1:
+            arrays[variable] = type_name
+        kept = f"{type_name} {variable}{room.strip()};"
         owner = _find_method(type_name, "", classes)
         if owner is None:
             return kept
@@ -31201,12 +32571,37 @@ def _rewrite_scope(
         # loop is written out. The index is named so it cannot collide with
         # anything the program declared.
         index = f"__py2bin_i_{variable}"
-        kept += (
-            f" {{ int {index}; for ({index} = 0; {index} < {count}; {index}++)"
-            f" {_c_name(owner, '', _call_suffix(owner, '', classes, []))}"
-            f"(&{variable}[{index}]); }}"
+        count = f"sizeof({variable}) / sizeof(struct {type_name})"
+        first = f"((struct {type_name} *){variable})"
+        built = f"&{first}[{index}]"
+        if owner != type_name:
+            built += f".{_subobject_path(type_name, owner, classes) or '__base'}"
+        stopped = ""
+        if re.match(rf"\s*if \({_THROWN}\)", match.string[match.end():]):
+            # The element that threw was never built and neither is one after
+            # it; the ones before it are taken apart, last first.
+            undone = _destructor_call(type_name, f"{first}[{index}]", classes)
+            stopped = (
+                f" if ({_THROWN}) {{ while ({index} > 0) {{ {index}--; {undone} }}"
+                f" {index} = {count}; }}"
+            )
+        # One written `static` is built the first time round and taken apart
+        # when the program ends.
+        once = _AFTER_STATIC.search(match.string[: match.start()]) is not None
+        noted = (
+            " " + _noted_for_the_end(type_name, f"{first}[{index}]", classes)
+            if once and _find_method(type_name, "~", classes)
+            else ""
         )
-        return kept
+        loop = (
+            f"{{ unsigned long {index}; for ({index} = 0; {index} < {count}; {index}++)"
+            f" {{ {_c_name(owner, '', _call_suffix(owner, '', classes, []))}"
+            f"({built});{stopped}{noted} }} }}"
+        )
+        if once:
+            guard = f"{variable}{_BUILT_SUFFIX}"
+            return f"{kept} static int {guard} = 0; if (!{guard}) {{ {guard} = 1; {loop} }}"
+        return f"{kept} {loop}"
 
     # A nested block is its own scope. Handled first, and on its own, because
     # C++ destroys what a block declared at the end of *that* block - and a
@@ -31255,7 +32650,7 @@ def _rewrite_scope(
             f"struct {held} {'*' if name in pointers else ''}{name}"
             f"{'[1]' * dimensions.get(name, 0)};"
             for name, held in known.items()
-            if held in classes and re.fullmatch(r"[A-Za-z_]\w*", name)
+            if held in classes and name.isidentifier()
         )
         return f"{body}\n{declared}" if not unit else f"{body}\n{declared}\n{unit}"
 
@@ -31427,9 +32822,9 @@ def _rewrite_scope(
     hidden = {
         name for name in _declared_objects(body, classes) if name not in here
     }
-    elements = {
-        name: held for name, held in arrays.items() if name not in hidden
-    }
+    for name in hidden:
+        arrays.pop(name, None)
+    elements = dict(arrays)
     for name in elements:
         for text in (body, *outer, unit):
             read = _deduced_type_read(name, text) if text else None
@@ -31999,6 +33394,8 @@ def _rewrite_scope(
         reach = "->" if indirect else r"\."
         address = variable if variable in pointers else f"&{variable}"
         for method in _reachable_methods(held, classes):
+            if method not in body:
+                continue  # no call to it, and most have none
             provider = _find_method(held, method, classes)
             if provider is None:
                 continue
@@ -32131,6 +33528,8 @@ def _rewrite_scope(
     for variable in sorted(pointer_arrays, key=len, reverse=True):
         holds = pointer_arrays[variable]
         for method in _reachable_methods(holds, classes):
+            if method not in body:
+                continue  # no call to it, and most have none
             owner = _find_method(holds, method, classes)
             if owner is None:
                 continue
@@ -32152,6 +33551,8 @@ def _rewrite_scope(
         # is a call on an element, and `grid[i]` is a row.
         reaching = _subscripts(dimensions.get(variable, 1))
         for method in _reachable_methods(holds, classes):
+            if method not in body:
+                continue  # no call to it, and most have none
             owner = _find_method(holds, method, classes)
             if owner is None:
                 continue
@@ -32260,6 +33661,8 @@ def _rewrite_scope(
             variable, variable if variable in pointers else f"&{variable}"
         )
         for method in _reachable_methods(holds, classes):
+            if method not in body:
+                continue  # no call to it, and most have none
             owner = _find_method(holds, method, classes)
             if owner is None:
                 continue
@@ -32327,6 +33730,8 @@ def _rewrite_scope(
         f"{scope()}\n{stable}",
         parameters,
     )
+    # And what an object built from one argument was not told.
+    body = _fill_member_defaults(body, classes)
 
     # After the dereference pass, not before it: each call in a chain hands
     # back the stream as an address and the next call takes it as its
@@ -32349,6 +33754,15 @@ def _rewrite_scope(
     # A stand-in for an object of an enclosing scope is that object, and is
     # taken apart where it is.
     destroyed[:] = [name for name in destroyed if not name.startswith(_INTO_PREFIX)]
+    # What each is where it ends. An array is taken apart an element at a
+    # time and is no object of its own, so it is not among the known ones.
+    ending = {**known, **_arrays_to_end(body, classes)}
+    destroyed.extend(
+        name
+        for name, held in ending.items()
+        if held.endswith(_AN_ARRAY_OF) and name not in destroyed
+    )
+    destroyed.sort(key=lambda name: _declared_at(body, name))
     expiring = _statement_temporaries(body, destroyed, blocks)
     rewritten_blocks = [
         _rewrite_body(
@@ -32389,7 +33803,7 @@ def _rewrite_scope(
                     # And which handlers are written at this level, so that a
                     # jump to one of them knows where to stop unwinding: past
                     # the body that holds the label it has not left.
-                    (name, known[name], _handlers_written(body), leaves)
+                    (name, ending[name], _handlers_written(body), leaves)
                     for name in destroyed
                     if _built_before(body, name, number)
                     and not _expired_before(body, name, number, expiring)
@@ -32432,7 +33846,7 @@ def _rewrite_scope(
     body = _close_with_destructors(
         body,
         destroyed,
-        known,
+        ending,
         classes,
         enclosing,
         returns,
@@ -32511,7 +33925,7 @@ def _body_a_jump_leaves(body: str, number: int) -> str:
     opening = _opening_paren(before, len(before) - 1)
     if opening < 0:
         return ""
-    owner = re.search(r"(?<![.\w>])(for|while|switch)\s*$", before[:opening])
+    owner = re.before(r"(?<![.\w>])(for|while|switch)\s*$", before, opening)
     if owner is None:
         return ""
     return _A_SWITCH if owner.group(1) == "switch" else _A_LOOP
@@ -35187,7 +36601,7 @@ def _rewrite_dereferenced_calls(
         first = _opening_paren(bare, found.start())
         if first < 0:
             continue
-        head = re.search(r"(?<![.\w>])([A-Za-z_]\w*)\s*$", bare[:first])
+        head = re.before(r"(?<![.\w>])([A-Za-z_]\w*)\s*$", bare, first)
         if head is not None:
             begins = head.start(1)
         elif bare[first + 1:].lstrip().startswith("*"):
@@ -35298,6 +36712,199 @@ def _returns_reference(method: "Method") -> bool:
     return "&" in method.returns
 
 
+def _every_parameter_named(parameters: str) -> str:
+    """`(const string &t, int)` with a name for the one that has none.
+
+    What builds an object with `new` hands a constructor's parameters on, and
+    hands them on by name.
+    """
+
+    written = []
+    for index, part in enumerate(_split_at_the_top(parameters)):
+        bare = _DEFAULTED.sub(r"\1", part).strip()
+        words = [
+            word
+            for word in re.findall(
+                r"[A-Za-z_]\w*", re.sub(r"[A-Za-z_]\w*\s*::\s*", "", bare)
+            )
+            if word not in ("const", "volatile", "struct", "class", "enum")
+        ]
+        if (
+            words
+            and "(" not in bare
+            and "[" not in bare
+            and "=" not in part
+            and bare != "void"
+            and (len(words) == 1 or bare[-1] in "*&>" or words[-1] in _TYPE_WORDS)
+        ):
+            part = f"{part.rstrip()} __py2bin_unnamed_{index}"
+        written.append(part)
+    return ", ".join(one.strip() for one in written)
+
+
+def _unnamed_parameters_named(text: str) -> str:
+    """The same for each function defined outside a class.
+
+    `const char *of(const string &) { ... }`: what turns a reference into the
+    pointer it is handed as reads the name after the `&`.
+    """
+
+    code = _without_literals(text)
+    changes: "list[tuple[int, int, str]]" = []
+    at = 0
+    while True:
+        # Over each body once met, so that an `if (ready) {` is not a head.
+        head = re.compile(r"\{").search(code, at)
+        if head is None:
+            break
+        begins = at
+        try:
+            at = _matching(code, head.start())
+        except ValueError:
+            break
+        shut = len(code[: head.start()].rstrip()) - 1
+        # `S::S(Handler f) : held(f) {`: the list is what stands in front of
+        # the members and not the last of what they are built from.
+        members = re.search(r"\)\s*(?:noexcept\s*)?:(?!:)", code[begins: head.start()])
+        if members is not None:
+            shut = begins + members.start()
+        if shut < 0 or code[shut] != ")":
+            continue
+        opened = _paren_opening(code, shut)
+        if opened <= 0:
+            continue
+        # `DECLARE_INTERFACE(IThing) {` is a macro that opens a class: what
+        # is defined has a type in front of its name, or a class.
+        ahead = re.split(r"[;{}]", code[begins:opened])[-1]
+        if re.fullmatch(r"\s*[A-Za-z_]\w*\s*", ahead):
+            continue
+        written = _every_parameter_named(text[opened + 1: shut])
+        if "__py2bin_unnamed_" in written:
+            changes.append((opened + 1, shut, written))
+    # And a function only declared, where what ends in `&` or `>` can be
+    # nothing but a type: `C x(1);` is an object, and `C x(const V &);` and
+    # `int f(map<int, int>);` are not.
+    for start, end in _file_scope_statements(code):
+        shut = end - 1
+        if code[shut] != ")":
+            continue
+        opened = _paren_opening(code, shut)
+        parts = _split_at_the_top(text[opened + 1: shut]) if opened > start else []
+        if any(part.rstrip().endswith(("&", ">")) for part in parts):
+            written = ", ".join(
+                f"{part.strip()} __py2bin_unnamed_{index}"
+                if part.rstrip().endswith(("&", ">"))
+                else part.strip()
+                for index, part in enumerate(parts)
+            )
+            changes.append((opened + 1, shut, written))
+    for start, end, new in sorted(changes, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _write_the_shorter_forms(found: "Class", classes: "dict[str, Class]") -> None:
+    """The members C++ has when some arguments are left out, as members.
+
+    A constructor that can be left with nothing to say builds the class from
+    nothing, and is asked for in every place that does: a member, an element
+    of an array, what a container makes room for. And a default that is an
+    object - `Pt p = Pt(1, 2)`, `string s = "none"` - is built for the call
+    and ended after it, which is what a member that passes it on does.
+    """
+
+    shipped = _classes_shipped()
+    written = []
+    for method in found.methods:
+        parts = [one.strip() for one in _split_arguments(method.parameters)]
+        if not method.optional or not method.body:
+            continue
+        values = found.defaults[(method.name, method.parameters)]
+        held = []
+        for part in parts:
+            spelled = part.rsplit(None, 1)[0] if " " in part else part
+            named = _class_named(spelled.replace("&", " "))
+            held.append(named if named in classes and "*" not in part else "")
+        names = [re.findall(r"[A-Za-z_]\w*", part)[-1] for part in parts]
+        for count in range(len(parts) - method.optional, len(parts)):
+            if not any(held[count:]) and not (method.name == "" and count == 0):
+                continue
+            if any(
+                one
+                and "&" not in part
+                and one not in shipped
+                and _copy_constructor(one, classes) is not None
+                for one, part in zip(held[:count], parts)
+            ):
+                # Handed on, it would be copied once more, and says so.
+                continue
+            kept = ", ".join(parts[:count])
+            if any(
+                one.name == method.name
+                and _parameter_types(one.parameters) == _parameter_types(kept)
+                for one in [*found.methods, *written]
+            ):
+                continue
+            given = ", ".join([*names[:count], *values[count:]])
+            if method.name == "":
+                body = f"{{ {_DELEGATE_INIT}({given}); }}"
+            else:
+                call = f"{found.name}::" if method.shared else "this->"
+                answers = "" if method.returns.strip() == "void" else "return "
+                body = f"{{ {answers}{call}{method.name}({given}); }}"
+            written.append(
+                _a_copy_with(
+                    method,
+                    parameters=kept,
+                    optional=0,
+                    body=body,
+                    virtual=False,
+                    pure=False,
+                )
+            )
+    found.methods.extend(written)
+
+
+def _defaults_of(held: "Class", method: "Method") -> "list[str] | None":
+    """What that member's parameters are when they are left out."""
+
+    own = held.defaults.get((method.name, method.parameters))
+    if own is not None:
+        return own
+    # By the name alone only where one member has it. Counted last: this is
+    # asked of every member at every call, and nearly none has a default.
+    by_name = held.defaults.get(method.name)
+    if by_name is None or sum(one.name == method.name for one in held.methods) > 1:
+        return None
+    return by_name
+
+
+def _with_what_was_left_out(
+    held: str, given: "list[str]", classes: "dict[str, Class]"
+) -> "list[str] | None":
+    """The arguments of a constructor of `held`, its defaults filled in.
+
+    None where no constructor takes them, or more than one would.
+    """
+
+    found = classes.get(held)
+    if found is None:
+        return None
+    if any(
+        one.name == "" and _arity(one.parameters) == len(given)
+        for one in found.methods
+    ):
+        return given
+    answers: "list[list[str]]" = []
+    for method in found.methods:
+        if method.name != "" or _arity(method.parameters) <= len(given):
+            continue
+        rest = (_defaults_of(found, method) or [])[len(given):]
+        if len(given) + len(rest) == _arity(method.parameters) and all(rest):
+            answers.append([*given, *rest])
+    return answers[0] if len(answers) == 1 else None
+
+
 def _fill_member_defaults(body: str, classes: "dict[str, Class]") -> str:
     """Give each call the arguments the declaration said it could leave out.
 
@@ -35307,15 +36914,26 @@ def _fill_member_defaults(body: str, classes: "dict[str, Class]") -> str:
     """
 
     filled: "dict[str, list[str]]" = {}
+    #: Called on no object, so everything they are handed is a parameter.
+    alone: "set[str]" = set()
     for owner, held in classes.items():
         for method in held.methods:
-            values = held.defaults.get(method.name)
+            values = _defaults_of(held, method)
             if not values:
                 continue
             spelled = _c_name(owner, method.name, _suffix_of(owner, method, classes))
             filled[spelled] = values
+            if method.shared:
+                alone.add(spelled)
             if method.name == "":
-                filled[_c_name(owner, "new", None)] = values
+                named = (
+                    _suffix_of(owner, method, classes)
+                    if _has_several_constructors(owner, classes)
+                    else None
+                )
+                filled[_c_name(owner, "place", named)] = values
+                filled[_c_name(owner, "new", named)] = values
+                alone.add(_c_name(owner, "new", named))
     if not filled:
         return body
     for name, values in filled.items():
@@ -35331,7 +36949,7 @@ def _fill_member_defaults(body: str, classes: "dict[str, Class]") -> str:
             given = _call_arguments(body, call.end() - 1)
             # The receiver is the first argument of a member call and is not
             # one of the declared parameters.
-            receiver = given[:1] if not name.endswith("__new") else []
+            receiver = given[:1] if name not in alone else []
             rest = given[len(receiver):]
             if len(rest) >= len(values) or not values[len(rest):]:
                 continue
@@ -35504,13 +37122,9 @@ def _convert_class_arguments(
     # what a program calls. Read from the file rather than tracked, the same
     # way every other pass here reads a signature it did not write.
     reading = scope or body
-    for definition in _DEFINITION.finditer(reading):
-        if _depth_at(reading, definition.end() - 1) != 0:
-            continue
-        signatures.setdefault(
-            definition.group(2),
-            ("", Method("", "void", definition.group(3).strip(), "", 0)),
-        )
+    for _returns, defined, written, depth in _definitions(reading):
+        if depth == 0 and defined not in signatures:
+            signatures[defined] = ("", Method("", "void", written.strip(), "", 0))
     if not signatures:
         return body
     # What the function this body belongs to was handed, by name. A
@@ -35751,7 +37365,11 @@ def _constructs_from(
 
     code = _type_code(spelled)
     for method in classes.get(holds, Class("")).methods:
-        if method.name != "" or _arity(method.parameters) != 1:
+        if method.name != "" or not (
+            _arity(method.parameters) - method.optional
+            <= 1
+            <= _arity(method.parameters)
+        ):
             continue
         declared = _parameter_types(method.parameters)
         if not declared:
@@ -35766,10 +37384,10 @@ def _free_returns_object(
 ) -> bool:
     """Whether that free function answers an object, so takes the space first."""
 
-    for definition in _DEFINITION.finditer(text):
-        if definition.group(2) != name:
+    for spelled, defined, _parameters, _depth in _definitions(text):
+        if defined != name:
             continue
-        spelled = definition.group(1).strip()
+        spelled = spelled.strip()
         if "*" in spelled or "&" in spelled or not spelled.split():
             continue
         if spelled.split()[-1] in classes:
@@ -36368,7 +37986,7 @@ def _calls_on_pointer_expressions(
         steps = re.findall(r"(\.|->)\s*([A-Za-z_]\w*)", path)
         first_access = steps[0][0] if steps else access
         inside = body[opening + 1: closing].strip()
-        head = re.search(r"(?<![.\w>])([A-Za-z_]\w*)\s*$", bare[:opening])
+        head = re.before(r"(?<![.\w>])([A-Za-z_]\w*)\s*$", bare, opening)
         called = head is not None and head.group(1) not in _NOT_CALLED
         if first_access == ".":
             if called:
@@ -36945,6 +38563,31 @@ def _base_depth(derived: str, owner: str, classes: "dict[str, Class]") -> int:
     return depth
 
 
+#: What an array of objects is said to hold where it is taken apart.
+_AN_ARRAY_OF = "[]"
+
+_AN_ARRAY_DECLARED = re.compile(
+    r"(?<![\w.>:])((?:(?:static|extern|const|struct)\s+)*)([A-Za-z_]\w*)\s+"
+    r"([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)+)(?=[;=])"
+)
+
+
+def _arrays_to_end(body: str, classes: "dict[str, Class]") -> "dict[str, str]":
+    """The arrays of objects this scope declares and has to take apart."""
+
+    found: "dict[str, str]" = {}
+    for one in _AN_ARRAY_DECLARED.finditer(_without_literals(body)):
+        how, held, name = one.group(1).split(), one.group(2), one.group(3)
+        if (
+            held in classes
+            and not {"static", "extern"} & set(how)
+            and not name.startswith("__py2bin_")
+            and _find_method(held, "~", classes) is not None
+        ):
+            found[name] = held + _AN_ARRAY_OF
+    return found
+
+
 def _destructor_call(
     holds: str, expression: str, classes: "dict[str, Class]"
 ) -> str:
@@ -36955,6 +38598,17 @@ def _destructor_call(
     address is the same but the type is not, and C says so.
     """
 
+    if holds.endswith(_AN_ARRAY_OF):
+        # The last element first, which is the order C++ takes them in.
+        held = holds[: -len(_AN_ARRAY_OF)]
+        each = _destructor_call(
+            held, f"((struct {held} *){expression})[__py2bin_left]", classes
+        )
+        return (
+            f"{{ unsigned long __py2bin_left = sizeof({expression}) / "
+            f"sizeof(struct {held}); while (__py2bin_left > 0) {{ "
+            f"__py2bin_left = __py2bin_left - 1; {each} }} }}"
+        )
     owner = _find_method(holds, "~", classes)
     if owner is None:
         return ""
@@ -38652,6 +40306,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # arms are emptied: those are told apart by what a directive says. See
     # `_protect_literals`.
     text = _protect_literals(text)
+    text = _objects_off_the_class(text)
     # Before anything reads a function's head for what it answers with.
     text = _answers_written_after(text)
     text = _bodies_that_are_a_try(text)
@@ -38665,6 +40320,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # statement after a label is in front of the label.
     text = _brace_case_sections(text)
     text = _brace_labelled_statements(text)
+    text = _statics_one_to_a_line(text)
     # Before the classes are read: a friend is not a member, and reading one
     # as a member gave `friend` for a return type.
     text = _lift_friends(text)
@@ -38690,6 +40346,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # head with no `<` in it and a parameter as its last word, and a default
     # is neither. With the qualifiers gone, so `std::deque<T>` in one is the
     # `deque<T>` every use is completed with.
+    text = _file_scope_one_to_a_line(text)
+    text = _unnamed_parameters_named(text)
     text = _const_twins_told_apart(text, filename)
     # `Item *const p`: that the pointer itself is never moved says nothing
     # this needs, and the readers of a declaration expect the name after
@@ -38697,7 +40355,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     text = _map_code(
         text,
         lambda part: re.sub(
-            r"\*\s*const\b(?=\s*[A-Za-z_]\w*\s*[;=,)\[(])", "*", part
+            r"\*\s*const\b(?=\s*(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*\s*[;=,)\[(])",
+            "*",
+            part,
         ),
     )
     text = _pointers_to_functions_answering_objects(text)
@@ -39193,9 +40853,13 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         # References and `new` are C++ without being classes, and a file can
         # use them and declare none. Returning the source untouched here left
         # `void swap(int &a, int &b)` for the C compiler to choke on.
+        started = _construct_before_main(text, {}, {})
+        worked_out = started != text
+        text = started
         allocates = _wants_heap(text)
         loose = (
             allocates
+            or worked_out
             or _REFERENCE.search(text) is not None
             or patterned
             or throws
@@ -39578,9 +41242,6 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # came from is still known: an override Windows may call that takes an
     # object by value is refused here, by name.
     _refuse_platform_objects_by_value(classes, filename)
-    tables = _emit_vtables(order, classes)
-    if tables:
-        declarations += "\n" + tables
     # A default argument on a member. The free-function pass above cannot see
     # these - it reads definitions at the top level, and a member's is inside
     # a class - and its call pattern excludes `c.bump()` and `Box b(4);`
@@ -39588,6 +41249,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # short list, and the arity check refused a call C++ accepts.
     for name in order:
         for method in classes[name].methods:
+            if method.name == "" or method.body:
+                method.parameters = _every_parameter_named(method.parameters)
             values = [
                 (_DEFAULTED.search(part).group(2).strip()
                  if _DEFAULTED.search(part) else "")
@@ -39602,6 +41265,12 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
                 if part.strip()
             )
             classes[name].defaults[method.name] = values
+            # And by its parameters, which is what tells one overload's from
+            # another's.
+            classes[name].defaults[(method.name, method.parameters)] = values
+            while method.optional < len(values) and values[-1 - method.optional]:
+                method.optional += 1
+        _write_the_shorter_forms(classes[name], classes)
 
     # A destructor C++ writes and nobody else does. `struct Box { Res r; };`
     # has one whose whole job is to take `r` apart, and py2bin emitted none at
@@ -39663,6 +41332,13 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             )
             grew = True
 
+    # The tables, now that every destructor C++ writes is written: a class
+    # that got one only here had its base's in the slot, and `delete` through
+    # a pointer took apart the base and nothing the class itself held.
+    tables = _emit_vtables(order, classes)
+    if tables:
+        declarations += "\n" + tables
+
     remainder = _qualified_static_names(remainder, classes, order)
 
     # `R r = make(4);` - a free function returning a class hands it back the
@@ -39670,6 +41346,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     remainder, _filled = _free_value_initialisers(remainder, classes, remainder)
 
     made = _file_scope_objects(remainder, classes)
+    global _FILE_ARRAYS, _FILE_DECLARES
+    _FILE_ARRAYS = _file_scope_arrays(remainder, classes)
+    _FILE_DECLARES = _file_scope_declares(remainder, made)
     remainder = _construct_before_main(remainder, made, classes)
     # What every body may need to look up: the file, plus the shapes of the
     # methods the emitter is about to write. A method's C name is declared
@@ -39762,7 +41441,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # the caller's room with the placement form, in a program that may never
     # have written `new` at all.
     if _wants_heap(text) or re.search(
-        r"__place\w*\s*\(", f"{definitions}\n{rewritten}"
+        r"__place\w*\s*\(|\b__py2bin_atexit_with\s*\(", f"{definitions}\n{rewritten}"
     ):
         # Only a file that allocates gets the allocator. `new` compiles to
         # malloc, which lives in <stdlib.h>; including it here rather than
@@ -39824,7 +41503,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
                 pointer_positions.setdefault(spelled, []).append(index + 1)
                 pointer_held[(spelled, index + 1)] = held
     whole = _bind_pointer_references(whole, pointer_positions, pointer_held, True)
-    whole = _fold_constant_definitions(whole)
+    whole = _constants_before_their_uses(_fold_constant_definitions(whole))
     whole = _ask_a_class_whether_it_is_true(whole, classes)
     through, through_types = _pointer_call_signatures(whole, classes)
     if through:
@@ -39878,7 +41557,7 @@ def _ends_with_a_place(before: str) -> bool:
         elif before[index] == "(":
             depth -= 1
             if depth == 0:
-                return bool(re.search(r"\bnew\s*$", before[:index]))
+                return bool(re.before(r"\bnew\s*$", before, index))
         index -= 1
     return False
 
@@ -39945,6 +41624,24 @@ def _rewrite_placement_new(
             re.sub(r"^new\s+([A-Za-z_]\w*)\b.*$", r"(\1 *)0", one.strip(), flags=re.S)
             for one in _split_arguments(given)
         ] if given else []
+        reading = f"{text}\n{scope}" if scope else text
+        if (
+            len(asked) == 1
+            and _copy_constructor(named, classes) is None
+            and _has_an_address(given)
+            and _no_const(
+                _deduced_type(given, reading, found.start()) or "", ""
+            ).replace("struct ", "").replace("&", "").strip() == named
+        ):
+            # An object of the class itself, where the author wrote no copy
+            # constructor: the copy C++ writes, as `_copied_in` says.
+            out.append(text[at: found.start()])
+            out.append(
+                f"(__py2bin_copy_into((struct {named} *)({room}), &{given}), "
+                f"(struct {named} *)({room}))"
+            )
+            at = closing + 1
+            continue
         suffix = _call_suffix(
             named,
             "",
@@ -41027,18 +42724,15 @@ def _function_signatures(text: str, classes: "dict[str, Class]" = {}) -> "dict[s
     # newline, so scanned raw it began on the last word of a `#define G`
     # above a definition and read `define G\nstring` as the return type.
     # Anything done from that start touches the directive.
-    for match in _DEFINITION.finditer(_without_literals(text)):
-        if _depth_at(text, match.end() - 1) != 0:
-            continue
-        name = match.group(2)
-        if name in _NOT_A_TYPE:
+    for _returns, name, parameters, depth in _definitions(_without_literals(text)):
+        if depth != 0 or name in _NOT_A_TYPE:
             continue
         by_value = {
-            variable for _held, variable in _by_value_objects(match.group(3), classes)
+            variable for _held, variable in _by_value_objects(parameters, classes)
         }
         at = [
             index
-            for index, part in enumerate(_split_arguments(match.group(3)))
+            for index, part in enumerate(_split_arguments(parameters))
             if _REFERENCE.search(part)
             or any(re.search(rf"\b{re.escape(v)}\b", part) for v in by_value)
         ]
@@ -41079,6 +42773,66 @@ _FUNCTION_TYPEDEF = re.compile(
 _CONSTANT_DEFINITION = re.compile(
     r"(?m)^[ \t]*(?:static\s+)?const\s+(?:unsigned\s+)?"
     r"(?:int|long|short|char)\s+([A-Za-z_]\w*)\s*=\s*([^;]+);"
+)
+
+
+def _constants_before_their_uses(whole: str) -> str:
+    """`const int size = 10;` above everything that counts with it.
+
+    The classes are written out first, whatever order the program had them
+    in - and `int room[size];` in one of them wants the constant declared
+    already. One whose value is a plain number depends on nothing, so it can
+    go in front of them all.
+    """
+
+    code = _without_literals(whole)
+    #: Where a directive leaves a condition open: a constant in one arm of
+    #: an `#if` stays in it.
+    turns = [
+        (one.start(), 1 if one.group(1).startswith("if") else -1)
+        for one in re.finditer(r"(?m)^[ \t]*#[ \t]*(if\w*|endif)\b", code)
+    ]
+
+    def conditional(at: int) -> bool:
+        return sum(turn for where, turn in turns if where < at) > 0
+
+    first = next(
+        (
+            start
+            for start, _end in _file_scope_statements(code)
+            if not conditional(start)
+        ),
+        -1,
+    )
+    opens = re.search(
+        r"(?m)^(?:typedef\s+)?(?:struct|enum|union|static|class)\b", code
+    )
+    if opens is not None and not conditional(opens.start()):
+        first = opens.start() if first < 0 else min(first, opens.start())
+    if first < 0:
+        return whole
+    moved: "list[str]" = []
+    out = whole
+    for found in reversed(list(_A_SETTLED_CONSTANT.finditer(code))):
+        if (
+            found.start() <= first
+            or _depth_at(code, found.start()) != 0
+            or conditional(found.start())
+            or not re.search(rf"\b{found.group(1)}\b", code[first: found.start()])
+        ):
+            continue
+        moved.append(whole[found.start(): found.end()].strip())
+        out = out[: found.start()] + out[found.end():]
+    if not moved:
+        return whole
+    return f"{out[:first]}{chr(10).join(reversed(moved))}\n{out[first:]}"
+
+
+#: `static const unsigned long size = 10;`, the value a number written out.
+_A_SETTLED_CONSTANT = re.compile(
+    r"(?m)^[ \t]*(?:static[ \t]+)?const[ \t]+"
+    r"(?:(?:unsigned|signed|char|short|int|long|size_t)[ \t]+)+"
+    r"([A-Za-z_]\w*)[ \t]*=[ \t]*[-+]?(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*[ \t]*;"
 )
 
 
@@ -41366,7 +43120,7 @@ def _bind_pointer_references(
                         )
                         changed = True
                         break
-                    made = f"{_BOUND_PREFIX}p{abs(hash((found.start(), index, argument))) % 100000}"
+                    made = f"{_BOUND_PREFIX}p{_marked(found.start(), index, argument)}"
                     parts[index] = f"{_POINTER_BOUND}&{made}"
                     begins = _statement_start(text, found.start())
                     text = (
@@ -41544,7 +43298,7 @@ def _bind_reference_literals(
                                 continue
                         if _BOUND_PREFIX in argument:
                             continue  # bound already, inside a loop's head
-                        made = f"__py2bin_bound_{abs(hash((found.start(), index))) % 100000}"
+                        made = f"__py2bin_bound_{_marked(found.start(), index)}"
                         # Offsets move as temporaries go in, so two in one body
                         # could be handed one name; C would refuse the second.
                         while re.search(rf"(?<![\w$]){made}(?![\w$])", text):
@@ -41616,18 +43370,30 @@ def _address_reference_arguments(
     # and the free functions it calls are defined elsewhere, so read only
     # here their shapes were unknown and every call to one was left alone.
     reading = f"{text}\n{scope}" if scope else text
-    for match in _DEFINITION.finditer(reading):
-        if _depth_at(reading, match.end() - 1) != 0:
-            continue
-        spelled_parts = _split_arguments(match.group(3))
-        arity[match.group(2)] = len(
+    # Only what this text calls is asked about below.
+    called = set(_WORD.findall(text))
+    signatures = {
+        name: positions
+        for name, positions in signatures.items()
+        if name in called or not name.isidentifier()
+    }
+    if not signatures:
+        return text
+    defined_here = [
+        (defined, parameters)
+        for _returns, defined, parameters, depth in _definitions(reading)
+        if depth == 0
+    ]
+    for defined, parameters in defined_here:
+        spelled_parts = _split_arguments(parameters)
+        arity[defined] = len(
             [one for one in spelled_parts if one.strip()]
         )
         for index, part in enumerate(spelled_parts):
             spelled = part.replace("*", " ").replace("&", " ").split()
             for word in spelled:
                 if word in classes:
-                    wanted_types[(match.group(2), index)] = word
+                    wanted_types[(defined, index)] = word
                     break
             else:
                 # A reference to something that is not a class - `const int
@@ -41635,7 +43401,7 @@ def _address_reference_arguments(
                 # binding to that; there is nowhere here for the address of
                 # a `7` to come from otherwise.
                 if "&" in part and "*" not in part and len(spelled) >= 2:
-                    bound_types[(match.group(2), index)] = " ".join(
+                    bound_types[(defined, index)] = " ".join(
                         one for one in spelled[:-1] if one != "const"
                     )
     for spelled, written in _static_member_parameters(classes).items():
@@ -41655,13 +43421,11 @@ def _address_reference_arguments(
     # T())` - which the pass below leaves alone, having only a name's address
     # to take.
     pointer_held: "dict[tuple[str, int], str]" = {}
-    for match in _DEFINITION.finditer(reading):
-        if _depth_at(reading, match.end() - 1) != 0:
-            continue
-        for index, part in enumerate(_split_arguments(match.group(3))):
+    for defined, parameters in defined_here:
+        for index, part in enumerate(_split_arguments(parameters)):
             held = _pointer_held_by_reference(part)
             if held is not None:
-                pointer_held[(match.group(2), index)] = held
+                pointer_held[(defined, index)] = held
     text = _bind_pointer_references(text, signatures, pointer_held, False)
     for name, positions in signatures.items():
         pattern = re.compile(rf"(?<![.\w>]){re.escape(name)}\s*\(")
@@ -41844,7 +43608,7 @@ def _loop_head_around(text: str, at: int) -> "tuple[str, int] | None":
             if depth > 0:
                 depth -= 1
             else:
-                word = re.search(r"([A-Za-z_]\w*)\s*$", bare[:index])
+                word = re.before(r"([A-Za-z_]\w*)\s*$", bare, index)
                 if word is not None and word.group(1) in ("while", "for"):
                     keyword = word.group(1)
                     begins = word.start(1)
@@ -41854,7 +43618,7 @@ def _loop_head_around(text: str, at: int) -> "tuple[str, int] | None":
                         before = bare[:begins].rstrip()
                         if before.endswith("}"):
                             opening = _opening_brace(bare, len(before) - 1)
-                            done = re.search(r"\bdo\s*$", bare[:opening]) if opening >= 0 else None
+                            done = re.before(r"\bdo\s*$", bare, opening) if opening >= 0 else None
                             if done is not None:
                                 begins = done.start()
                     return keyword, begins
@@ -41967,6 +43731,26 @@ def _rewrite_prototypes(text: str, classes: "dict[str, Class]") -> str:
 
     return _sub_code(_PROTOTYPE, text, lambda m, whole: one(m))
 
+def _opens_the_parameters(head: str) -> int:
+    """Where a function's parameter list opens, or -1 where there is none.
+
+    The bracket the last `)` closes, and not the last `(`: in `int b(M m,
+    int (*f)(int, int))` that one opens what `f` takes, and read as the
+    list, `m` was no parameter of `b` at all.
+    """
+
+    bare = _without_literals(head) if '"' in head or "'" in head else head
+    depth = 0
+    for at in range(bare.rfind(")"), -1, -1):
+        if bare[at] == ")":
+            depth += 1
+        elif bare[at] == "(":
+            depth -= 1
+            if not depth:
+                return at
+    return head.rfind("(")
+
+
 def _returns_a_pointer(head: str, held: str, is_class: bool = True) -> str:
     """`const T &f(` becomes `struct T *f(` - a reference is a pointer here.
 
@@ -41978,7 +43762,7 @@ def _returns_a_pointer(head: str, held: str, is_class: bool = True) -> str:
     about the pointer that stands in for it.
     """
 
-    opened = head.rfind("(")
+    opened = _opens_the_parameters(head)
     result, rest = head[:opened], head[opened:]
     # The `&` is written against the name as often as against the type -
     # `const string &pick` splits into `const`, `string`, `&pick` - so it
@@ -42096,7 +43880,7 @@ def _rewrite_functions(
                 cut = max(cut, offset + len(part))
             offset += len(part)
         lead, head = head[:cut], head[cut:]
-        opened = head.rfind("(")
+        opened = _opens_the_parameters(head)
         references = (
             _reference_parameters(head[opened + 1:], classes) if opened >= 0 else {}
         )
@@ -42116,7 +43900,7 @@ def _rewrite_functions(
         # this backend does not return a struct.
         # `R make(int x)` - the words before the parentheses are the return
         # type and then the name, so the type is everything but the last.
-        spelled_result = head[:head.rfind("(")].strip() if opened >= 0 else ""
+        spelled_result = head[:_opens_the_parameters(head)].strip() if opened >= 0 else ""
         words = spelled_result.split()
         returned = words[-2] if len(words) >= 2 else ""
         # `const string &longest(...)` answers a reference, which is a
@@ -42137,7 +43921,7 @@ def _rewrite_functions(
             ).split()
             returned = bare[-1] if bare else returned
             head = _returns_a_pointer(head, returned, returned in shapes)
-            spelled_result = head[:head.rfind("(")].strip()
+            spelled_result = head[:_opens_the_parameters(head)].strip()
         returns_object = (
             not by_reference
             and "*" not in spelled_result
@@ -42157,7 +43941,7 @@ def _rewrite_functions(
             # something: written in front of a `void` that is still there,
             # the head became `(struct Point *__ret, void)` - a parameter of
             # type void, which is what the compiler reported.
-            tail = head[head.rfind("(") + 1:]
+            tail = head[_opens_the_parameters(head) + 1:]
             nothing = inside.strip() in ("", "void")
             if nothing:
                 tail = tail[tail.find(")"):]
@@ -42193,7 +43977,7 @@ def _rewrite_functions(
             inner = _return_through_pointer(
                 inner,
                 returned,
-                f"{head[head.rfind('(') + 1: head.rfind(')')]};\n{unit}"
+                f"{head[_opens_the_parameters(head) + 1: head.rfind(')')]};\n{unit}"
                 if opened >= 0
                 else unit,
             )
@@ -42209,12 +43993,12 @@ def _rewrite_functions(
                     )
         rewritten = _rewrite_body(
             inner, classes, known, pointers,
-            unit=f"{unit}\n{head[head.rfind('(') + 1: head.rfind(')')]};"
+            unit=f"{unit}\n{head[_opens_the_parameters(head) + 1: head.rfind(')')]};"
             if opened >= 0 else unit,
             stable=unit,
             pointer_arrays=indexed,
             parameters=(
-                head[head.rfind("(") + 1: head.rfind(")")] if opened >= 0 else ""
+                head[_opens_the_parameters(head) + 1: head.rfind(")")] if opened >= 0 else ""
             ),
             # `S *pick` splits into the type `S *` and the name `pick`;
             # splitting on whitespace put the star with the name and lost it.
@@ -42277,13 +44061,13 @@ def _parameters_of(
     alone and the compiler reported a struct with no such member.
     """
 
-    opening = head.rfind("(")
+    opening = _opens_the_parameters(head)
     if opening < 0:
         return {}, set(), set()
     known: dict[str, str] = {}
     pointers: set[str] = set()
     arrays: set[str] = set()
-    for part in head[opening + 1:].split(","):
+    for part in _split_at_the_top(head[opening + 1:]):
         # `const string arr[]` is a pointer: C++ makes an array parameter
         # one, and so does C. Read as a name ending in a bracket, it was no
         # name at all, and `arr[i].size()` was left for the C stage.
@@ -42317,7 +44101,7 @@ def _parameters_of(
 #: length. Kept against the text itself, so a scan of the same text answers
 #: from one walk; a handful of texts is all any pass has open at once.
 _DEPTHS_SEEN: "dict[str, tuple[list[int], list[int]]]" = {}
-_DEPTHS_KEPT = 8
+_DEPTHS_KEPT = 24
 
 _A_BRACE = re.compile(r"[{}]")
 
@@ -42331,6 +44115,17 @@ def _brace_depths(text: str) -> "tuple[list[int], list[int]]":
     at: "list[int]" = []
     depth: "list[int]" = []
     level = 0
+    pieces = _pieces(text)
+    if len(pieces) > 1:
+        start = 0
+        for piece in pieces:
+            places, levels = _brace_depths(piece)
+            at.extend([one + start for one in places])
+            depth.extend([one + level for one in levels] if level else levels)
+            level = depth[-1] if depth else 0
+            start += len(piece)
+        _DEPTHS_SEEN[text] = (at, depth)
+        return at, depth
     # Against a copy with the literals blanked, which is the same length, so
     # the positions still index the real text. A brace inside a string is
     # text: `payload << "}"` counted as a scope closing, and from there every
@@ -42370,9 +44165,15 @@ def _rewrite_declarations(text: str, classes: "dict[str, Class]") -> str:
 #: The array form is written as an alternative *after* the arguments so the
 #: two groups in front of it keep their numbers: `Cell t[3](1)` is not C++,
 #: so nothing has both.
+#: `static G table[2][3]`, up to what it is given.
+_FILE_SCOPE_ARRAY = re.compile(
+    r"((?:(?:static|const|volatile|inline)\s+)*)(?:struct\s+)?"
+    r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*((?:\[[^\[\];]*\]\s*)+)(?=$|[={])"
+)
+
 _FILE_SCOPE_OBJECT = re.compile(
     r"(?m)^[ \t]*(?:(?:static|const|volatile|inline)[ \t]+)*"
-    r"([A-Za-z_]\w*)[ \t]+([A-Za-z_]\w*)[ \t]*"
+    r"([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*"
     # `G g(7);`, `G table[3];` - or `G g = 7;`, which C++ reads as the same
     # construction spelled with an `=`. Unread, a file-scope `std::string
     # name = "x";` was not an object this file builds at all: it reached the
@@ -42417,24 +44218,53 @@ def _file_scope_objects(
     return found
 
 
-def _file_scope_arrays(
-    text: str, classes: "dict[str, Class]"
-) -> "dict[str, tuple[str, str]]":
-    """Arrays of objects declared outside any function, with the class and count.
+def _file_scope_arrays(text: str, classes: "dict[str, Class]") -> "dict[str, str]":
+    """Arrays of objects declared outside any function, and what each holds."""
 
-    C++ default-constructs every element of one before `main`, the same as it
-    builds a lone object. Read only as a lone object, `Cell table[3];` was
-    left as three cells of zeroes: the members were whatever the loader put
-    there and the constructor's own bookkeeping - a count, a registration -
-    never happened. Nothing said so; the program ran and answered wrongly.
-    """
+    code = _without_literals(text)
+    found: "dict[str, str]" = {}
+    for start, end in _file_scope_statements(code):
+        rows = _FILE_SCOPE_ARRAY.match(code[start:end])
+        if rows is not None and rows.group(2) in classes:
+            found[rows.group(3)] = rows.group(2)
+    return found
 
-    found: "dict[str, tuple[str, str]]" = {}
-    for match in _FILE_SCOPE_OBJECT.finditer(text):
-        if _depth_at(text, match.start()) != 0 or match.group(4) is None:
+
+#: Those of the file being translated: in view of every body in it, as the
+#: objects declared there are.
+_FILE_ARRAYS: "dict[str, str]" = {}
+
+#: And everything declared there, each as a declaration with no value. A name
+#: a body does not declare is one of these, whatever a function further down
+#: the file calls its own.
+_FILE_DECLARES: "dict[str, str]" = {}
+
+
+def _file_scope_declares(
+    text: str, made: "dict[str, tuple[str, str]]"
+) -> "dict[str, str]":
+    """The declaration of each object and value outside every function."""
+
+    code = _without_literals(text)
+    found: "dict[str, str]" = {}
+    for start, end in _file_scope_statements(code):
+        whole = code[start:end]
+        if re.match(
+            r"(?:typedef|using|template|class|struct\s+\w+\s*\{|union|enum|friend"
+            r"|static_assert|namespace)\b",
+            whole,
+        ):
             continue
-        if match.group(1) in classes:
-            found[match.group(2)] = (match.group(1), match.group(4).strip())
+        at = _first_name_declared(whole)
+        if at <= 0:
+            continue
+        named = re.match(r"([A-Za-z_]\w*)\s*((?:\[[^\[\]]*\]\s*)*)", whole[at:])
+        after = whole[at + named.end():].lstrip()[:1]
+        if (after == "(" and named.group(1) not in made) or after not in ("", "=", "(", "{"):
+            continue
+        kind = re.sub(r"\b(?:static|extern|inline)\b", " ", whole[:at]).strip()
+        if _type_without_stars(kind):
+            found[named.group(1)] = f"{kind} {named.group(1)}{named.group(2).strip()};"
     return found
 
 
@@ -42461,83 +44291,330 @@ def _looks_like_parameters(arguments: str, classes: "dict[str, Class]") -> bool:
     return True
 
 
-def _construct_before_main(text: str, made: "dict[str, str]", classes) -> str:
-    """Run each file-scope object's constructor at the top of `main`.
+#: The function that starts a program, by each name one goes by. Windows
+#: starts a desktop program at the second pair, and the `main` that calls it
+#: is not written until the C is.
+_ENTRY = re.compile(r"\b(?:w?main|w?WinMain)\s*\([^()]*\)\s*\{")
 
-    C++ builds them before `main` runs and C has no place to put that, so the
-    first thing `main` does is what C++ had already done. A program that
-    reaches one of them from another static initialiser would see the
-    difference; there is no such thing here, because C has no static
-    initialiser that can call anything.
+#: What answers a file-scope object's value, in front of the object's name.
+_MAKES = "__py2bin_makes_"
+
+#: What runs before it.
+_BEFORE_MAIN = "__py2bin_before_main"
+
+#: Written like a call and settled while compiling.
+_SETTLED_WHILE_COMPILING = frozenset(
+    ("sizeof", "alignof", "_Alignof", "offsetof", "__builtin_offsetof", "defined")
+)
+
+
+def _next_letter(code: str, at: int) -> str:
+    """The first thing past any space from `at` on, or nothing."""
+
+    found = re.compile(r"\S").search(code, at)
+    return found.group() if found is not None else ""
+
+
+def _file_scope_statements(code: str) :
+    """Each declaration outside every function, up to its `;`.
+
+    `code` is without its literals. A definition's body is passed over, and
+    so are the directives; the braces of a value are part of the value.
     """
 
-    def declaration_alone(match: "re.Match[str]", whole: str) -> "str | None":
-        """The object on its own, where its value moves to a constructor call.
-
-        `G withArgs(7);` is a declaration with a constructor call in it, and C
-        reads that as a function taking a 7. The arguments move to the call
-        below and the declaration is left as the object it declares. `= value`
-        comes off the same way.
-
-        Only where there is a constructor to move it to. A plain struct has
-        none - it is an aggregate, and `static G g = {11, 2};` builds it by
-        writing the members out, which is C already. Taken off anyway, the
-        value went to a call that was never written and the program read two
-        zeroes where it had spelled two numbers: no diagnostic, no build
-        failure, just the wrong answer.
-        """
-
-        variable = match.group(2)
-        if variable not in made:
-            return None
-        if _find_method(made[variable][0], "", classes) is None:
-            return None
-        if match.group(5) is not None:
-            if match.group(5).lstrip().startswith("{"):
-                # Still a list by now, so an aggregate: a class with a
-                # constructor had its list made that constructor's arguments
-                # before this. `const Q q = {1, {5, 6}};` on a struct with a
-                # method was handed to a constructor nobody wrote, as an
-                # argument C cannot spell.
-                return None
-            return f"{whole[match.start(): match.end(2)]};"
-        if not match.group(3):
-            return None
-        return f"{whole[match.start(): match.start(3) - 1].rstrip()};"
-
-    text = _sub_code(_FILE_SCOPE_OBJECT, text, declaration_alone)
-    calls = []
-    for variable, (held, arguments) in made.items():
-        owner = _find_method(held, "", classes)
-        if owner is None or arguments.lstrip().startswith("{"):
+    code = re.sub(
+        r"(?m)^[ \t]*#(?:[^\n\\]|\\[\s\S])*",
+        lambda one: re.sub(r"[^\n]", " ", one.group(0)),
+        code,
+    )
+    start = 0
+    at = 0
+    while True:
+        found = _ENDS_OR_OPENS.search(code, at)
+        if found is None:
+            return
+        at = found.end()
+        if found.group() == ";":
+            start += len(code[start:at]) - len(code[start:at].lstrip())
+            if start < found.start():
+                yield start, found.start()
+            start = at
             continue
-        given = (
-            [one.strip() for one in _split_arguments(arguments)]
-            if arguments
-            else []
-        )
-        passed = f", {arguments}" if arguments else ""
-        calls.append(
-            f"{_c_name(owner, '', _call_suffix(owner, '', classes, given, text))}"
-            f"(&{variable}{passed});"
-        )
-    for variable, (held, count) in _file_scope_arrays(text, classes).items():
-        owner = _find_method(held, "", classes)
-        if owner is None or not count:
+        try:
+            at = _matching(code, found.start())
+        except ValueError:
+            return
+        lead = code[start: found.start()]
+        if not re.search(r"=(?!=)", lead) and not (
+            # `T other{8};`: no body, whose `}` no `;` or `,` would follow,
+            # and no class, which says so in front.
+            _next_letter(code, at) in (";", ",")
+            and re.search(r"[\w>*&,]\s*[A-Za-z_]\w*\s*(?:\[[^\[\]]*\]\s*)*$", lead)
+            and not re.search(
+                r"(?<!\w)(?:class|struct|union|enum|namespace|extern|template)(?!\w)", lead
+            )
+        ):
+            start = at
+
+
+_ENDS_OR_OPENS = re.compile("[;{]")
+
+
+def _worked_out_when_run(value: str, code: str, changing: "set[str]") -> bool:
+    """Whether C would refuse this as the value of a file-scope object.
+
+    C wants one it can settle while compiling. C++ takes any expression, and
+    works out the rest before `main`: a call, a `new`, what another object
+    holds.
+    """
+
+    if re.search(r"\bnew\b", value):
+        return True
+    for call in re.finditer(r"([A-Za-z_]\w*)\s*\(", value):
+        name = call.group(1)
+        if name in _SETTLED_WHILE_COMPILING or name in _LEADS_A_TYPE:
             continue
-        walked = f"__py2bin_i_{variable}"
-        calls.append(
-            f"{{ int {walked}; for ({walked} = 0; {walked} < {count}; "
-            f"{walked}++) "
-            f"{_c_name(owner, '', _call_suffix(owner, '', classes, [], text))}"
-            f"(&{variable}[{walked}]); }}"
+        if re.search(rf"(?m)^[ \t]*#[ \t]*define[ \t]+{re.escape(name)}\b", code):
+            continue
+        return True
+    for word in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)(?!\s*\()", value):
+        if word.group(1) not in changing:
+            continue
+        before = value[: word.start()].rstrip()
+        if not before.endswith("&") or before.endswith("&&"):
+            return True
+    return False
+
+
+def _construct_before_main(text: str, made: "dict[str, str]", classes) -> str:
+    """Do before `main` what C++ does there, in the order it is written.
+
+    Every object declared outside a function is built, every value C cannot
+    settle while compiling is worked out, and each object that has to be
+    taken apart is noted, so that leaving the program does it - the last
+    built first.
+    """
+
+    code = _without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+    steps: "list[str]" = []
+    #: Objects and values already declared that may hold something by now
+    #: that no compiler could say.
+    changing: "set[str]" = set()
+    makers: "list[str]" = []
+    #: Objects a call written beside them builds: see `_FILLED_MARK`.
+    filled = {
+        one.group(1)
+        for one in re.finditer(rf"\b{_FILLED_MARK}\s*\(\s*([A-Za-z_]\w*)\s*\)", code)
+        if _depth_at(code, one.start()) == 0
+    }
+
+    def ended(held: str, address: str, count: str = "") -> str:
+        owner = _find_method(held, "~", classes)
+        if owner is None:
+            return ""
+        noted = _noted_for_the_end(held, address, classes)
+        if not count:
+            return f" {noted}"
+        return (
+            f" {{ int __py2bin_e; for (__py2bin_e = 0; __py2bin_e < {count}; "
+            f"__py2bin_e++) {_noted_for_the_end(held, f'{address}[__py2bin_e]', classes)} }}"
         )
-    if not calls:
+
+    for start, end in _file_scope_statements(code):
+        whole = code[start:end]
+        if re.match(r"(?:typedef|extern|using|template)\b", whole):
+            continue
+        rows = _FILE_SCOPE_ARRAY.match(whole)
+        if rows is not None and rows.group(2) in classes:
+            held, variable = rows.group(2), rows.group(3)
+            owner = _find_method(held, "", classes)
+            listed = whole[rows.end():].strip()
+            if owner is not None or not listed:
+                changing.add(variable)
+                first = f"((struct {held} *){variable})"
+                count = f"(int)(sizeof({variable}) / sizeof(struct {held}))"
+                if listed:
+                    # Each element built where it stands, as it is in a
+                    # function: not a temporary, and its bytes copied in.
+                    laid = _rewrite_object_array_values(
+                        f"{held} {variable}{rows.group(4).strip()} = "
+                        f"{text[start + rows.end(): end].strip().lstrip('=').strip()};",
+                        classes,
+                        {},
+                    )
+                    if not laid.startswith("struct "):
+                        continue
+                    declared, _, building = laid.partition(";")
+                    edits.append((start + rows.end(1), end, declared))
+                    steps.append(building)
+                elif owner is not None:
+                    walked = f"__py2bin_i_{variable}"
+                    part = (
+                        ""
+                        if owner == held
+                        else f".{_subobject_path(held, owner, classes) or '__base'}"
+                    )
+                    steps.append(
+                        f"{{ int {walked}; for ({walked} = 0; {walked} < {count}; "
+                        f"{walked}++) "
+                        f"{_c_name(owner, '', _call_suffix(owner, '', classes, [], text))}"
+                        f"(&{first}[{walked}]{part}); }}"
+                    )
+                steps.append(ended(held, first, count))
+                continue
+        match = _FILE_SCOPE_OBJECT.match(text[start: end + 1])
+        if match is not None and match.group(1) in classes:
+            held, variable = match.group(1), match.group(2)
+            owner = _find_method(held, "", classes)
+            if match.group(4) is not None:
+                changing.add(variable)
+                continue
+            if variable not in made:
+                continue
+            arguments = made[variable][1]
+            changing.add(variable)
+            if variable in filled:
+                continue
+            listed = arguments.lstrip().startswith("{")
+            # Where there is a constructor, what is written after the name
+            # moves to a call of it, and the object is left declared alone.
+            # A plain struct has none: its list is C already, and only a
+            # value C cannot settle has to be stored when the program runs.
+            if owner is None or listed:
+                if match.group(5) is not None and not listed:
+                    edits.append((start + match.end(2), end, ""))
+                    steps.append(f"{variable} = {arguments};")
+                steps.append(ended(held, variable))
+                continue
+            if match.group(5) is not None or match.group(3) is not None:
+                edits.append((start + match.end(2), end, ""))
+            given = (
+                [one.strip() for one in _split_arguments(arguments)]
+                if arguments
+                else []
+            )
+            if all(_A_PLAIN_VALUE.fullmatch(one) for one in given):
+                passed = f", {arguments}" if arguments else ""
+                steps.append(
+                    f"{_c_name(owner, '', _call_suffix(owner, '', classes, given, text))}"
+                    f"(&{variable}{passed});"
+                )
+            else:
+                # Which constructor is a question about what it is given, and
+                # whether there is a copy at all is one about what answers
+                # it. A function that returns the object settles both, in
+                # the room it is handed.
+                makes = f"{_MAKES}{variable}"
+                value = (
+                    arguments
+                    if match.group(5) is not None
+                    else f"{held}({arguments})"
+                )
+                makers.append(f"{held} {makes}() {{ return {value}; }}\n")
+                steps.append(f"{makes}(&{variable});")
+            steps.append(ended(held, variable))
+            continue
+        # What a pass above wrote for a list given to a container: calls on
+        # the object, left beside its declaration.
+        if re.match(r"[A-Za-z_]\w*\s*(?:\.|->)\s*[A-Za-z_]\w*\s*\(", whole) or (
+            re.match(r"[A-Za-z_]\w*\s*\(\s*&", whole)
+        ):
+            edits.append((start, end + 1, ""))
+            built = re.match(r"[A-Za-z_]\w*\s*\(\s*&\s*([A-Za-z_]\w*)", whole)
+            if built is not None and built.group(1) in filled:
+                variable = built.group(1)
+                steps.append(f"{text[start:end].strip()};")
+                steps.append(ended(made[variable][0], variable))
+                continue
+            steps.append(f"{text[start:end].strip()};")
+            continue
+        if re.match(rf"{_FILLED_MARK}\b", whole):
+            edits.append((start, end + 1, ""))
+            continue
+        named = _first_name_declared(whole)
+        declared = re.match(
+            r"([A-Za-z_]\w*)\s*(\[[^\[\]]*\])?\s*=(?!=)", whole[max(named, 0):]
+        )
+        if named <= 0 or declared is None:
+            continue
+        kind = whole[:named].strip()
+        if not _type_without_stars(kind):
+            continue
+        variable, brackets = declared.groups()
+        written = start + named + declared.end()
+        value = code[written:end].strip()
+        words = kind.split()
+        if not _worked_out_when_run(value, code, changing):
+            changing.add(variable)
+            continue
+        # What only constants go into is one: `const int k = 5; int m = k * 2;`.
+        folded = (
+            _folded_integer(text[written:end].strip(), text)
+            if brackets is None and "*" not in kind and set(words) <= _WHOLE_NUMBER_WORDS
+            else None
+        )
+        if folded is not None:
+            edits.append((written, end, f" {folded}"))
+            changing.add(variable)
+            continue
+        changing.add(variable)
+        kept = text[written:end].strip()
+        # Written to once, by the program and not by the program's author.
+        plain = re.sub(
+            r"\bconst\b", " ", kind if "*" not in kind else ""
+        ) or re.sub(r"\*\s*const\b", "*", kind)
+        plain = " ".join(plain.split())
+        if brackets is None:
+            edits.append((start, end, f"{plain} {variable}"))
+            steps.append(f"{variable} = {kept};")
+            continue
+        if not (value.startswith("{") and value.endswith("}")):
+            continue
+        items = [one.strip() for one in _split_arguments(kept[1:-1]) if one.strip()]
+        if any(one.startswith("{") for one in items):
+            continue
+        size = brackets[1:-1].strip() or str(len(items))
+        edits.append((start, end, f"{plain} {variable}[{size}]"))
+        steps.extend(f"{variable}[{at}] = {one};" for at, one in enumerate(items))
+    for start, end, new in reversed(edits):
+        text = text[:start] + new + text[end:]
+    steps = [one.strip() for one in steps if one.strip()]
+    if not steps:
         return text
-    entry = re.search(r"\bmain\s*\([^)]*\)\s*\{", text)
+    entry = _ENTRY.search(_without_literals(text))
     if entry is None:
         return text
-    return text[:entry.end()] + " " + " ".join(calls) + text[entry.end():]
+    line = text.rfind("\n", 0, entry.start()) + 1
+    return (
+        f"{text[:line]}{''.join(makers)}static void {_BEFORE_MAIN}(void) {{ {' '.join(steps)} }}\n"
+        f"{text[line: entry.end()]} {_BEFORE_MAIN}();{text[entry.end():]}"
+    )
+
+
+#: What a declaration of a whole number is made of.
+_WHOLE_NUMBER_WORDS = frozenset(
+    ("static", "const", "inline", "unsigned", "signed", "char", "short", "int", "long",
+     "size_t")
+)
+
+#: An argument whose type is written on it.
+_A_PLAIN_VALUE = re.compile(
+    r"[-+]?\d[\w.]*|(?:L|u8|u|U)?\"(?:[^\"\\]|\\.)*\"|(?:L|u|U)?'(?:[^'\\]|\\.)*'"
+)
+
+
+def _noted_for_the_end(held: str, place: str, classes) -> str:
+    """Have leaving the program take the object at `place` apart."""
+
+    owner = _find_method(held, "~", classes)
+    path = "" if owner == held else _subobject_path(held, owner, classes) or "__base"
+    reached = f"&{place}.{path}" if path else f"&{place}"
+    return (
+        f"__py2bin_atexit_with((void (*)(void *)){_c_name(owner, '~')}, "
+        f"(void *)({reached}));"
+    )
+
 
 def _with_typedefs(text: str, typedefs: str) -> str:
     """Put the typedefs after the last preprocessor line at the top."""

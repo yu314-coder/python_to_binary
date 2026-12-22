@@ -3908,26 +3908,6 @@ static int __py2bin_heap_owns(void *__block) {
     return 1;
 }
 
-/* What `atexit` has been handed, in the order it was. `exit`, and a return
-   from `main`, call them last first - the compiler writes that call where a
-   program that uses `atexit` leaves. Thirty-two is what C guarantees. */
-static void (*__py2bin_at_exit[32])(void);
-static int __py2bin_at_exit_count;
-
-int atexit(void (*__function)(void)) {
-    if (__py2bin_at_exit_count >= 32) return 1;
-    __py2bin_at_exit[__py2bin_at_exit_count] = __function;
-    __py2bin_at_exit_count = __py2bin_at_exit_count + 1;
-    return 0;
-}
-
-void __py2bin_run_at_exit(void) {
-    while (__py2bin_at_exit_count > 0) {
-        __py2bin_at_exit_count = __py2bin_at_exit_count - 1;
-        __py2bin_at_exit[__py2bin_at_exit_count]();
-    }
-}
-
 void free(void *__block) {
     size_t *__head;
     size_t __class;
@@ -3968,6 +3948,61 @@ void *realloc(void *__block, size_t __size) {
     for (__i = (size_t)0; __i < __have; __i++) __new[__i] = __old[__i];
     free(__block);
     return (void *)__new;
+}
+
+/* What `atexit` has been handed, in the order it was: a function, or one
+   and the object it is to be given, which is how a C++ object that lasts as
+   long as the program is taken apart. `exit`, and a return from `main`,
+   call them last first - the compiler writes that call where a program that
+   uses either leaves. */
+struct __py2bin_leaving { void (*__plain)(void); void (*__given)(void *); void *__of; };
+static struct __py2bin_leaving *__py2bin_at_exit;
+static int __py2bin_at_exit_count;
+static int __py2bin_at_exit_room;
+
+static struct __py2bin_leaving *__py2bin_at_exit_next(void) {
+    struct __py2bin_leaving *__more;
+    if (__py2bin_at_exit_count == __py2bin_at_exit_room) {
+        __more = (struct __py2bin_leaving *)realloc(__py2bin_at_exit,
+            (size_t)(__py2bin_at_exit_room + 32) * sizeof(struct __py2bin_leaving));
+        if (!__more) return NULL;
+        __py2bin_at_exit = __more;
+        __py2bin_at_exit_room = __py2bin_at_exit_room + 32;
+    }
+    __py2bin_at_exit_count = __py2bin_at_exit_count + 1;
+    __more = __py2bin_at_exit + (__py2bin_at_exit_count - 1);
+    __more->__plain = 0;
+    __more->__given = 0;
+    __more->__of = 0;
+    return __more;
+}
+
+int atexit(void (*__function)(void)) {
+    struct __py2bin_leaving *__kept = __py2bin_at_exit_next();
+    if (!__kept) return 1;
+    __kept->__plain = __function;
+    return 0;
+}
+
+int __py2bin_atexit_with(void (*__function)(void *), void *__of) {
+    struct __py2bin_leaving *__kept = __py2bin_at_exit_next();
+    if (!__kept) return 1;
+    __kept->__given = __function;
+    __kept->__of = __of;
+    return 0;
+}
+
+void __py2bin_run_at_exit(void) {
+    struct __py2bin_leaving __one;
+    while (__py2bin_at_exit_count > 0) {
+        __py2bin_at_exit_count = __py2bin_at_exit_count - 1;
+        __one = __py2bin_at_exit[__py2bin_at_exit_count];
+        if (__one.__given) {
+            __one.__given(__one.__of);
+        } else {
+            __one.__plain();
+        }
+    }
 }
 
 int abs(int __value) { return __value < 0 ? -__value : __value; }

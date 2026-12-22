@@ -83,6 +83,7 @@ objects on the targets that have no call ABI or static block yet.
 from __future__ import annotations
 
 import dataclasses
+import re
 import struct
 
 from .native.frontend import _CABI_RESULT_WIDTH
@@ -2078,6 +2079,11 @@ class Parser:
         self.shadowing: list[set[str]] = [set()]
         self.enum_tags: dict[str, CType] = {}
         self.enumerators: dict[str, int] = {}
+        #: The `const` whole numbers in scope whose value is known, a layer to
+        #: a block like `shadowing` - and None for a name that is something
+        #: else there. C++ takes one wherever it wants a constant, and
+        #: compilers of C do as well.
+        self.settled: "list[dict[str, int | None]]" = [{}]
         self.globals: dict[str, GlobalObject] = {}
         self.declared_elsewhere: dict[str, CType] = {}
         # Set by declarator() to the token its name came from, so a caller that
@@ -2209,7 +2215,7 @@ class Parser:
                 self.error(f"duplicate enumerator {name!r}", name_token)
             if self.accept("="):
                 value_token = self.token
-                next_value = ConstantEvaluator(self.filename, self.enumerators).value(
+                next_value = ConstantEvaluator(self.filename, self.constants_here()).value(
                     self.assignment_expression()
                 )
                 # A flag enum's "all bits" entry is written 0xffffffff, which
@@ -2226,6 +2232,8 @@ class Parser:
                 if next_value >= (1 << 31):
                     next_value -= 1 << 32
             self.enumerators[name] = next_value
+            if any(name in layer for layer in self.settled):
+                self.settled[-1][name] = next_value
             next_value += 1
             if not self.accept(","):
                 self.take("}")
@@ -2471,7 +2479,7 @@ class Parser:
     def bitfield_width(self, ctype: CType, name: str, token: Token) -> int:
         """The `: 3` on a member: how many bits of its storage unit it takes."""
 
-        spelled = ConstantEvaluator(self.filename, self.enumerators).value(
+        spelled = ConstantEvaluator(self.filename, self.constants_here()).value(
             self.assignment_expression()
         )
         held = size_of(ctype)
@@ -2993,7 +3001,7 @@ class Parser:
         token = self.token
         written = self.assignment_expression()
         try:
-            value = ConstantEvaluator(self.filename, self.enumerators).value(written)
+            value = ConstantEvaluator(self.filename, self.constants_here()).value(written)
         except CCompileError:
             if self.constant_bounds or not (
                 len(self.shadowing) > 1 or self.parameters_being_read
@@ -3233,6 +3241,7 @@ class Parser:
         # A block of its own, so a name declared inside it goes back to
         # meaning its type on the way out.
         self.shadowing.append(set())
+        self.settled.append({})
         try:
             while not self.accept("}"):
                 if self.token.kind == "eof":
@@ -3240,6 +3249,7 @@ class Parser:
                 body.append(self.statement())
         finally:
             self.shadowing.pop()
+            self.settled.pop()
         return Compound(token, body)
 
     def statement(self) -> Node:
@@ -3315,6 +3325,17 @@ class Parser:
             if keyword == "case":
                 self.take()
                 value = self.conditional_expression()
+                try:
+                    # Here, where it is known what a name in it means.
+                    value = IntLiteral(
+                        value.token,
+                        ConstantEvaluator(
+                            self.filename, self.constants_here()
+                        ).value(value),
+                        LLONG,
+                    )
+                except CCompileError:
+                    pass  # said where the label is written out
                 self.take(":")
                 return Labeled(token, "case", value, self.labeled_body())
             if keyword == "default":
@@ -3359,7 +3380,9 @@ class Parser:
                 continue
             stored = stored or self.token.value == "static"
             self.index += 1
+        begins = self.index
         base = self.type_specifier()
+        fixed = self.says_const(begins)
         entries: list[tuple[CType, str, object]] = []
         while True:
             ctype, name = self.declarator(base)
@@ -3367,6 +3390,7 @@ class Parser:
             if self.accept("="):
                 initializer = self.initializer()
             entries.append((ctype, name, initializer))
+            self.settle(name, ctype, initializer if fixed else None)
             # After the declarator and its initializer, which is where C says
             # the name arrives: `path path = path;` reads the *outer* `path`
             # on the right, and only a declaration already finished takes the
@@ -3407,7 +3431,7 @@ class Parser:
             if self.accept("."):
                 path.append(self.identifier().value)
             elif self.accept("["):
-                index = ConstantEvaluator(self.filename, self.enumerators).value(
+                index = ConstantEvaluator(self.filename, self.constants_here()).value(
                     self.conditional_expression()
                 )
                 if index < 0:
@@ -3426,6 +3450,7 @@ class Parser:
         # The `for` is a scope of its own in C, so a name its first clause
         # declares goes back to meaning its type after the loop.
         self.shadowing.append(set())
+        self.settled.append({})
         try:
             if self.accept(";"):
                 initializer = None
@@ -3441,6 +3466,7 @@ class Parser:
             return For(token, initializer, test, step, self.statement())
         finally:
             self.shadowing.pop()
+            self.settled.pop()
 
     # --- translation unit ---
 
@@ -3780,6 +3806,7 @@ class Parser:
                 continue
             self.take()
         base = self.type_specifier()
+        fixed = self.says_const(started)
         if self.at_function_declarator():
             declared = self.pointer_suffix(base)
             name_token = self.identifier()
@@ -3791,7 +3818,39 @@ class Parser:
                 self.convention_named(started, self.index - 1),
             )
             return
-        self.object_declaration(base)
+        self.object_declaration(base, fixed)
+
+    def says_const(self, begins: int) -> bool:
+        """Whether the specifiers read since `begins` had a `const`."""
+
+        read = {token.value for token in self.tokens[begins: self.index]}
+        return "const" in read and "volatile" not in read
+
+    def settle(self, name: str, ctype: CType, initializer: object) -> None:
+        """Note what an object just declared holds, where that is known.
+
+        `initializer` is None for one that may change, or was given nothing.
+        """
+
+        value: "int | None" = None
+        if initializer is not None and isinstance(ctype, IntegerType) and isinstance(
+            initializer, Node
+        ):
+            try:
+                value = _wrap(
+                    ConstantEvaluator(self.filename, self.constants_here()).value(
+                        initializer
+                    ),
+                    ctype.size,
+                    ctype.signed,
+                )
+            except CCompileError:
+                value = None
+        if value is not None or len(self.settled) > 1:
+            self.settled[-1][name] = value
+
+    def constants_here(self) -> "_ConstantsInScope":
+        return _ConstantsInScope(self.settled, self.enumerators)
 
     def at_function_declarator(self) -> bool:
         """Whether what follows is ``*``... ``name`` ``(`` -- a function, not an
@@ -3827,7 +3886,7 @@ class Parser:
             return None
         return index
 
-    def object_declaration(self, base: CType) -> None:
+    def object_declaration(self, base: CType, fixed: bool = False) -> None:
         """``TYPE name[= init], *other, third[3];`` at file scope."""
 
         while True:
@@ -3844,6 +3903,7 @@ class Parser:
             self.declare_global(
                 GlobalObject(name, ctype, initializer, name_token)
             )
+            self.settle(name, ctype, initializer if fixed else None)
             if self.accept(";"):
                 return
             self.take(",")
@@ -4055,10 +4115,12 @@ class Parser:
         # A parameter takes its name from its type too, and for the whole
         # body: `void write(struct path path)` is as ordinary as the local.
         self.shadowing.append({spelled for _held, spelled in parameters})
+        self.settled.append({spelled: None for _held, spelled in parameters})
         try:
             body = self.compound_statement()
         finally:
             self.shadowing.pop()
+            self.settled.pop()
         self.functions[name] = Function(
             name, result, parameters, body, name_token, variadic, convention
         )
@@ -4361,6 +4423,60 @@ def _matches_abi(ctype: CType, kind: str, *, result: bool = False) -> bool:
 # --- compile-time constant evaluation ----------------------------------------
 
 
+class _ConstantsInScope:
+    """What a name stands for in a constant expression, nearest scope first."""
+
+    def __init__(
+        self, layers: "list[dict[str, int | None]]", enumerators: "dict[str, int]"
+    ) -> None:
+        self.layers = layers
+        self.enumerators = enumerators
+
+    def __contains__(self, name: str) -> bool:
+        for layer in reversed(self.layers):
+            if name in layer:
+                return layer[name] is not None
+        return name in self.enumerators
+
+    def __getitem__(self, name: str) -> int:
+        for layer in reversed(self.layers):
+            if name in layer:
+                return layer[name]
+        return self.enumerators[name]
+
+
+#: What the C++ translation calls the part of a class that is its base, and
+#: the pointer to one that is shared.
+_A_BASE_PART = re.compile(r"__base\d*|__vbase_\w+")
+
+
+def _way_through_a_base(
+    owner: StructType, name: str
+) -> "list[tuple[str, bool]] | None":
+    """The bases to go through to reach a member C++ inherits.
+
+    Each as the member that holds it and whether that is a pointer. The
+    nearest one that has the name, which is the one C++ means: `rows[1].v`
+    where `v` belongs to what `rows` is an array of the kids of.
+    """
+
+    waiting: "list[tuple[StructType, list[tuple[str, bool]]]]" = [(owner, [])]
+    while waiting:
+        held, way = waiting.pop(0)
+        for part in held.members or ():
+            if not _A_BASE_PART.fullmatch(part.name or ""):
+                continue
+            pointed = isinstance(part.ctype, PointerType)
+            base = part.ctype.target if pointed else part.ctype
+            if not isinstance(base, StructType):
+                continue
+            longer = [*way, (part.name, pointed)]
+            if base.member(name) is not None:
+                return longer
+            waiting.append((base, longer))
+    return None
+
+
 class ConstantEvaluator:
     """Evaluates the constant expressions C needs before code generation.
 
@@ -4369,7 +4485,9 @@ class ConstantEvaluator:
     interpreter over the syntax tree rather than a pass over the IR.
     """
 
-    def __init__(self, filename: str, names: "dict[str, int] | None" = None):
+    def __init__(
+        self, filename: str, names: "dict[str, int] | _ConstantsInScope | None" = None
+    ):
         self.filename = filename
         #: The enumeration constants in scope. C makes each one an integer
         #: constant expression, so it may stand in an array length, a `case`
@@ -5438,6 +5556,16 @@ class Lowerer:
                 )
             member = owner.member(node.name)
             if member is None:
+                way = _way_through_a_base(owner, node.name)
+                if way is not None:
+                    reached = node.base
+                    through = node.through_pointer
+                    for step, pointed in way:
+                        reached = MemberAccess(node.token, reached, step, through)
+                        through = pointed
+                    return self.lvalue(
+                        MemberAccess(node.token, reached, node.name, through)
+                    )
                 self.error(
                     f"{owner} has no member named {node.name!r}", node.token
                 )
@@ -6781,7 +6909,9 @@ class Lowerer:
                     if not dataclasses.is_dataclass(node) or id(node) in seen:
                         continue
                     seen.add(id(node))
-                    if isinstance(node, Call) and node.name == "atexit":
+                    if isinstance(node, Call) and node.name in (
+                        "atexit", "__py2bin_atexit_with"
+                    ):
                         found = True
                     for field in dataclasses.fields(node):
                         if field.name != "token":

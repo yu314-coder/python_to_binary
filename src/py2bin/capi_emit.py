@@ -42,6 +42,7 @@ from .capi_cells import (
     expand as expand_cells,
     expand_comprehension_cells,
 )
+from .capi_classes import CELL as _CLASS_CELL, expand as expand_classes
 from .capi_fold import fold as fold_constants
 from .capi_except_star import (
     ExceptStarError,
@@ -231,12 +232,35 @@ class _Renamed(ast.NodeTransformer):
             return node
         return ast.alias(name=node.name, asname=replacement)
 
-    def visit_FunctionDef(self, node):
+    def _scope(self, node):
+        # Its body is its own; what is worked out as it is made is not.
+        for field in ("decorator_list", "bases"):
+            if hasattr(node, field):
+                setattr(node, field, [self.visit(one) for one in getattr(node, field)])
+        for keyword in getattr(node, "keywords", ()):
+            keyword.value = self.visit(keyword.value)
+        arguments = getattr(node, "args", None)
+        if arguments is not None:
+            arguments.defaults = [self.visit(one) for one in arguments.defaults]
+            arguments.kw_defaults = [
+                one and self.visit(one) for one in arguments.kw_defaults
+            ]
         return node
 
-    visit_AsyncFunctionDef = visit_FunctionDef
-    visit_Lambda = visit_FunctionDef
-    visit_ClassDef = visit_FunctionDef
+    visit_FunctionDef = _scope
+    visit_AsyncFunctionDef = _scope
+    visit_Lambda = _scope
+    visit_ClassDef = _scope
+
+    def _comprehension(self, node):
+        # A scope too, but for what its first `for` goes over.
+        node.generators[0].iter = self.visit(node.generators[0].iter)
+        return node
+
+    visit_ListComp = _comprehension
+    visit_SetComp = _comprehension
+    visit_DictComp = _comprehension
+    visit_GeneratorExp = _comprehension
 
 
 def _dotted_plain_import(statement: ast.stmt) -> str | None:
@@ -470,6 +494,8 @@ _NEVER = 1 << 30
 #: Stands in for the release of everything an `owned_slot` still holds, at
 #: each way out of a call. Replaced by `render` once the body is complete.
 _ESAVE_MARK = "/*_py2bin_esave*/"
+#: The same for the names a body binds below an exit written inside a loop.
+_LATER_MARK = "/*_py2bin_later*/"
 
 
 _MODULE_DUNDERS = (
@@ -1513,12 +1539,49 @@ static void _py2bin_function_described(
     _PY2BIN_FN(function, 18) = (PyObject *)(void *)line;
 }
 
+static int _py2bin_function_reflagged(PyObject *self, PyObject *value) {
+    PyObject *now = _py2bin_function_code(self);
+    PyObject *flags = now ? PyObject_GetAttrString(now, "co_flags") : 0;
+    PyObject *change = flags ? PyObject_GetAttrString(value, "replace") : 0;
+    PyObject *given = change ? PyDict_New() : 0;
+    PyObject *none = given ? PyTuple_New(0) : 0;
+    PyObject *back = 0;
+    PyObject *same = 0;
+    int answered = 0;
+    if (none) {
+        Py_IncRef(flags);
+        if (_py2bin_function_kept(
+                given, PyUnicode_FromString("co_flags"), flags) == 0) {
+            back = PyObject_Call(change, none, given);
+        }
+    }
+    if (back) same = PyObject_RichCompare(back, now, 2);
+    if (same && PyObject_IsTrue(same) == 1) {
+        Py_IncRef(value);
+        _PY2BIN_FN(self, 13) = value;
+        Py_DecRef(now);
+        answered = 1;
+    }
+    if (same) Py_DecRef(same);
+    if (back) Py_DecRef(back);
+    if (none) Py_DecRef(none);
+    if (given) Py_DecRef(given);
+    if (change) Py_DecRef(change);
+    if (flags) Py_DecRef(flags);
+    if (now) Py_DecRef(now);
+    return answered;
+}
+
 /* Anything may be written on a function but the two things that say what
    it is. Python swaps a function's body by assigning `__code__`; this one's
    body is machine code, and taking the assignment would leave a function
    that says it runs one thing and runs another. */
 static int _py2bin_function_setattr(PyObject *self, PyObject *name, PyObject *value) {
     if (PyUnicode_CompareWithASCIIString(name, "__code__") == 0) {
+        /* All but the flags the same is the same function said to be of
+           another kind, which is how `types.coroutine` marks one. */
+        if (value && _py2bin_function_reflagged(self, value)) return 0;
+        if (PyErr_Occurred()) PyErr_Clear();
         _py2bin_function_no(PyUnicode_FromString(
             "the '__code__' of a function py2bin compiled cannot be "
             "replaced: its body is machine code, not the code object"));
@@ -2026,6 +2089,8 @@ class _Function:
         #: Where in `body` the release-on-the-way-out cleanup belongs. Every
         #: exit writes one; `render` fills them in once the slots are known.
         self.esave_marks: list[int] = []
+        #: The same for the program's names: (where, how many had a slot).
+        self.later_marks: list[tuple[int, int]] = []
         #: Slots holding a reference to what *was* being handled while a
         #: clause runs. Each is put back and released where the clause ends -
         #: but a clause can also raise, return or break out of itself, and
@@ -2122,6 +2187,9 @@ class CApiEmitter:
         #: A method body sees none of it, so this is only set around the
         #: pieces that run as the class is built.
         self.class_scope: list[tuple[str, set[str]]] = []
+        #: What a class body's statement binds, while it runs: the name it is
+        #: held under, to the one the program wrote.
+        self.class_slots: dict[str, str] = {}
         #: The class scope a comprehension's first iterable is evaluated in,
         #: which is the one around it rather than the comprehension's own.
         self.first_iterable_scope: list[tuple[str, set[str]]] = []
@@ -2303,6 +2371,12 @@ class CApiEmitter:
         #: raw NULL, which printed as `<NULL>` and would crash anywhere less
         #: forgiving than `print`.
         self.certain_at: dict[str, int] = {}
+        #: What the scope being written unbinds, and which scope that is; and
+        #: the module's names that anything in the module unbinds.
+        self.fading_of: object = None
+        self.fading_names: tuple[set[str], set[str]] = (set(), set())
+        self.fading_globals: set[str] = set()
+        self.module_body: object = None
         #: ``(python name, method-table index)`` for each module-level `def`,
         #: which also gets a Python callable so the name can be *used* and
         #: not only called - as a sort key, or with `*args` spread into it.
@@ -3949,9 +4023,51 @@ class CApiEmitter:
         if owned:
             self.emit(f"Py_DecRef({value});", indent)
 
+    def unless_the_class_has_it(
+        self, fetched: str, node: ast.Name, written: str, indent: int
+    ) -> None:
+        """Look further where a class body's namespace had no such name."""
+
+        missing = self.builtin("KeyError", indent)
+        self.emit(
+            f"if (!{fetched} && PyErr_ExceptionMatches({missing})) {{", indent
+        )
+        self.emit("PyErr_Clear();", indent + 1)
+        outside = self.outside_the_class(node, written, indent + 1)
+        self.emit(f"{fetched} = {outside};", indent + 1)
+        self.emit("}", indent)
+        self.emit(f"Py_DecRef({missing});", indent)
+
+    def outside_the_class(self, node: ast.Name, written: str, indent: int) -> str:
+        """The module's name, or the builtin, that a class body's own hides.
+
+        Not an enclosing function's: a name a class body binds anywhere is
+        looked for in the class and then in the module, and nowhere between.
+        """
+
+        assert self.current is not None
+        if written not in self.globals and not self.globals_in_dict:
+            return self.program_name(written, indent)
+        held, self.class_scope = self.class_scope, []
+        added = written not in self.current.module_names
+        self.current.module_names.add(written)
+        try:
+            return self.name(
+                ast.copy_location(ast.Name(id=written, ctx=ast.Load()), node), indent
+            )
+        finally:
+            self.class_scope = held
+            if added:
+                self.current.module_names.discard(written)
+
     def name(self, node: ast.Name, indent: int) -> str:
         assert self.current is not None
+        if getattr(node, "_py2bin_builtin", False):
+            return self.builtin(node.id, indent)
         if self.class_scope and node.id in self.class_scope[-1][1]:
+            # Bound on some path, that is: one a branch bound, or one a `del`
+            # took away again, may not be there when it is read, and then the
+            # name is looked for where the class stands.
             # A name the class body has already bound. `@property` puts `v`
             # in the namespace, and the `@v.setter` under it reads that same
             # `v` - from the class body, where nothing else can see it. It was
@@ -3963,6 +4079,38 @@ class CApiEmitter:
                 f"{self.interned(node.id)});",
                 indent,
             )
+            if node.id.startswith("_py2bin_"):
+                return self.checked(fetched, indent)
+            self.unless_the_class_has_it(fetched, node, node.id, indent)
+            return self.checked(fetched, indent)
+        if (
+            self.class_scope
+            and node.id in self.class_slots
+            and node.id not in self.current.certain
+            and not self.is_unboxed(node.id)
+            and not self.is_double(node.id)
+        ):
+            # What this statement of the class body has bound, if it has yet;
+            # what the class held before it, if it did; the module's.
+            namespace, known = self.class_scope[-1]
+            written = self.class_slots[node.id]
+            slot = self.declare(node.id)
+            fetched = self.temporary()
+            self.emit(f"if ({slot}) {{", indent)
+            self.emit(f"Py_IncRef({slot});", indent + 1)
+            self.emit(f"{fetched} = {slot};", indent + 1)
+            self.emit("} else {", indent)
+            if written in known:
+                self.emit(
+                    f"{fetched} = PyObject_GetItem({namespace}, "
+                    f"{self.interned(written)});",
+                    indent + 1,
+                )
+                self.unless_the_class_has_it(fetched, node, written, indent + 1)
+            else:
+                outside = self.outside_the_class(node, written, indent + 1)
+                self.emit(f"{fetched} = {outside};", indent + 1)
+            self.emit("}", indent)
             return self.checked(fetched, indent)
         held = self.reference(node.id)
         if held is None and node.id == _UNSET_CELL_NAME:
@@ -3996,8 +4144,12 @@ class CApiEmitter:
                 indent,
             )
             return target
-        if self.globals_in_dict and (
-            held is None or held == f"g_{self.prefix}{node.id}"
+        if (
+            self.globals_in_dict
+            and (held is None or held == f"g_{self.prefix}{node.id}")
+            # What the compiler wrote is in its slot and nowhere else, so
+            # that `globals()` answers with the program's own names.
+            and not (held is not None and node.id.startswith("_py2bin_"))
         ):
             # Read from the module's dictionary rather than from the C slot,
             # so that `globals()['x'] = 1` and `del globals()['x']` are seen -
@@ -4558,7 +4710,13 @@ class CApiEmitter:
         target = self.indexed(container, node.slice, indent, known_sequence=False)
         self.release(container, owned, indent)
         self.checked(target, indent)
-        free = (self.reference(node.value.id) or "").startswith("c_")
+        # A name, or the attribute a generator keeps the cell under: that is
+        # its own local too, unless it was reached through a frame.
+        free = (
+            (self.reference(node.value.id) or "").startswith("c_")
+            if isinstance(node.value, ast.Name)
+            else getattr(node.value.value, "id", "self") != "self"
+        )
         message = (
             f"cannot access free variable {named!r} where it is not "
             "associated with a value in enclosing scope"
@@ -5025,8 +5183,8 @@ class CApiEmitter:
             sequence = self.expression(clause.iter, indent)
         iterator = self.temporary()
         self.emit(f"{iterator} = PyObject_GetIter({sequence});", indent)
-        self.checked(iterator, indent)
         self.emit(f"Py_DecRef({sequence});", indent)
+        self.checked(iterator, indent)
         item = self.temporary()
         # A comprehension has a scope of its own, so its target is a slot of
         # its own: `zs = [x * 2 for x in xs]` must leave the enclosing `x`
@@ -5458,6 +5616,11 @@ class CApiEmitter:
         return self.checked(target, indent)
 
     def call(self, node: ast.Call, indent: int) -> str:
+        if getattr(node.func, "_py2bin_builtin", False):
+            # One the rewriting of a generator asks for, which is the builtin
+            # whatever the program has called by that name.
+            asked = self.builtin(node.func.id, indent)
+            return self.invoke(asked, node.args, indent, node.keywords, True)
         if (
             isinstance(node.func, ast.Name)
             and node.func.id == "super"
@@ -5578,9 +5741,9 @@ class CApiEmitter:
             # ordinary expression. Now that a closure is a value like any
             # other, this is how one held in a list gets called.
             callable_value = self.expression(node.func, indent)
-            target = self.invoke(callable_value, node.args, indent, node.keywords)
-            self.emit(f"Py_DecRef({callable_value});", indent)
-            return target
+            return self.invoke(
+                callable_value, node.args, indent, node.keywords, True
+            )
         # `len(x)` and `str(x)` have entry points of their own, and going
         # straight to them skips building the callable and dispatching through
         # it. Only when the program has not bound the name itself, though: a
@@ -5691,9 +5854,9 @@ class CApiEmitter:
                 # Not one of ours, so ask the interpreter for it.
                 callable_value = self.program_name(node.func.id, indent)
                 callable_owned = True
-            target = self.invoke(callable_value, node.args, indent, node.keywords)
-            self.release(callable_value, callable_owned, indent)
-            return target
+            return self.invoke(
+                callable_value, node.args, indent, node.keywords, callable_owned
+            )
         expected, defaulted = self.known_functions[node.func.id]
         if placed is None:
             if not expected - defaulted <= len(node.args) <= expected:
@@ -5707,11 +5870,9 @@ class CApiEmitter:
                     ),
                     indent,
                 )
-                target = self.invoke(
-                    callable_value, node.args, indent, node.keywords
+                return self.invoke(
+                    callable_value, node.args, indent, node.keywords, True
                 )
-                self.release(callable_value, True, indent)
-                return target
             arguments = [self.expression(item, indent) for item in node.args]
             # A parameter the call leaves out is passed as NULL and the callee
             # puts its default in - evaluated there rather than here, so the
@@ -5785,7 +5946,8 @@ class CApiEmitter:
         return placed
 
     def invoke_spread(
-        self, callable_value: str, args: list, keywords: list, indent: int
+        self, callable_value: str, args: list, keywords: list, indent: int,
+        spent: bool = False,
     ) -> str:
         """`f(a, *rest, k=1, **more)` - the argument count is not known here.
 
@@ -5835,6 +5997,7 @@ class CApiEmitter:
         )
         self.emit(f"Py_DecRef({holder});", indent)
         self.emit(f"Py_DecRef({mapping});", indent)
+        self.release(callable_value, spent, indent)
         return self.checked(target, indent)
 
     def call_method(
@@ -5859,7 +6022,8 @@ class CApiEmitter:
         self.emit(f"Py_DecRef({outcome});", indent)
 
     def invoke_with_keywords(
-        self, callable_value: str, args: list, keywords: list, indent: int
+        self, callable_value: str, args: list, keywords: list, indent: int,
+        spent: bool = False,
     ) -> str:
         """`f(a, key=b)` - one array, with the names in a tuple beside it.
 
@@ -5897,6 +6061,7 @@ class CApiEmitter:
         )
         for value, owned in held:
             self.release(value, owned, indent)
+        self.release(callable_value, spent, indent)
         return self.checked(target, indent)
 
     def method_call(self, node: ast.Call, indent: int) -> str:
@@ -5931,9 +6096,7 @@ class CApiEmitter:
                 return self.builtin("None", indent)
             return self.method_vectorcall(node, indent)
         callable_value = self.attribute(node.func, indent)
-        target = self.invoke(callable_value, node.args, indent, node.keywords)
-        self.emit(f"Py_DecRef({callable_value});", indent)
-        return self.checked(target, indent)
+        return self.invoke(callable_value, node.args, indent, node.keywords, True)
 
     def builtin_untouched(self, name: str) -> bool:
         """True when this name can only mean the builtin, here and now.
@@ -6061,9 +6224,18 @@ class CApiEmitter:
         return self.checked(target, indent)
 
     def invoke(
-        self, callable_value: str, args: list, indent: int, keywords: list = ()
+        self,
+        callable_value: str,
+        args: list,
+        indent: int,
+        keywords: list = (),
+        spent: bool = False,
     ) -> str:
         """Call something with any number of arguments.
+
+        `spent` says the reference to what is called is this call's to let go
+        of, which it does before asking whether the call raised: let go of by
+        the caller, a closure that raised was kept for ever.
 
         Nought and one positional arguments have their own entry points; beyond
         that, and whenever there are keywords, the arguments go into a tuple and
@@ -6076,12 +6248,17 @@ class CApiEmitter:
         if any(isinstance(item, ast.Starred) for item in args) or any(
             keyword.arg is None for keyword in keywords
         ):
-            return self.invoke_spread(callable_value, args, keywords, indent)
+            return self.invoke_spread(
+                callable_value, args, keywords, indent, spent
+            )
         if keywords:
-            return self.invoke_with_keywords(callable_value, args, keywords, indent)
+            return self.invoke_with_keywords(
+                callable_value, args, keywords, indent, spent
+            )
         target = self.temporary()
         if not args:
             self.emit(f"{target} = PyObject_CallNoArgs({callable_value});", indent)
+            self.release(callable_value, spent, indent)
             return self.checked(target, indent)
         if len(args) == 1:
             # Borrowed, like the two-or-more path below and for the same
@@ -6095,6 +6272,7 @@ class CApiEmitter:
                 f"{target} = PyObject_CallOneArg({callable_value}, {argument});", indent
             )
             self.release(argument, owned, indent)
+            self.release(callable_value, spent, indent)
             return self.checked(target, indent)
         held = [self.operand(item, indent) for item in args]
         values = [value for value, _ in held]
@@ -6114,6 +6292,7 @@ class CApiEmitter:
         )
         for value, owned in held:
             self.release(value, owned, indent)
+        self.release(callable_value, spent, indent)
         return self.checked(target, indent)
 
     def argument_array(self, arity: int) -> str:
@@ -6149,10 +6328,17 @@ class CApiEmitter:
             if self.depth == 1:
                 # Directly in the body, so it ran: anything it bound is
                 # settled from here on and a later read needs no test.
-                self.current.certain.update(self.settles(node))
+                self.current.certain.update(
+                    self.settles(node).difference(*self.fading())
+                )
         finally:
             self.depth -= 1
-            if self.depth == 0:
+            if self.depth == 0 or (
+                # One block of a generator is a body of its own in the same
+                # way: nothing one of its statements worked out is there for
+                # the next.
+                not self.finallys and getattr(node, "_py2bin_alone", False)
+            ):
                 # Back at the top of a body: everything this statement needed
                 # is finished with, so the slots go back. Anything a construct
                 # holds across the statements *inside* it - a `try` keeping the
@@ -6172,12 +6358,33 @@ class CApiEmitter:
         """
 
         assert self.current is not None
-        fresh = {name for name in names if name not in self.current.certain}
+        deleted, _caught = self.fading()
+        fresh = {
+            name
+            for name in names
+            if name not in self.current.certain and name not in deleted
+        }
         self.current.certain.update(fresh)
         try:
             yield
         finally:
             self.current.certain.difference_update(fresh)
+
+    def fading(self) -> "tuple[set[str], set[str]]":
+        """Names this scope unbinds: by `del`, and by a clause ending.
+
+        Having been bound says nothing about these. `x = 1` above a loop that
+        reads `x` and then deletes it leaves the second turn nothing to read,
+        and the line that deletes it is below the one that has to know.
+        """
+
+        if self.fading_of is not self.scope:
+            self.fading_of = self.scope
+            self.fading_names = _unbound_in(self.scope)
+            if self.scope is self.module_body:
+                for one in self.fading_names:
+                    one.update(self.fading_globals)
+        return self.fading_names
 
     @staticmethod
     def settles(node: ast.stmt) -> set[str]:
@@ -6212,7 +6419,9 @@ class CApiEmitter:
         return bound
 
     def write_statement(self, node: ast.stmt, indent: int) -> None:
-        if isinstance(node, ast.Assign):
+        if hasattr(node, "_py2bin_member"):
+            self.class_member(node, indent)
+        elif isinstance(node, ast.Assign):
             self.assignment(node, indent)
         elif isinstance(node, ast.Expr):
             self.expression_statement(node, indent)
@@ -6383,13 +6592,7 @@ class CApiEmitter:
         """
 
         self.needs_spread = True
-        maker = self.temporary()
-        self.emit(
-            f"{maker} = PyObject_GetItem({self.globals_name}, "
-            f"{self.interned('_py2bin_spread')});",
-            indent,
-        )
-        self.checked(maker, indent)
+        maker = self.name(ast.Name(id="_py2bin_spread", ctx=ast.Load()), indent)
         held = self.temporary()
         self.emit(f"{held} = PyTuple_New(1LL);", indent)
         self.checked(held, indent)
@@ -6586,6 +6789,9 @@ class CApiEmitter:
         imports `__main__`.
         """
 
+        if name.startswith("_py2bin_"):
+            # The compiler's own, which the module does not say it has.
+            return
         if self.globals_in_dict and slot.startswith("g_"):
             # The module's dictionary is what a global is read from in this
             # mode, so every binding has to reach it - this is the one place
@@ -6634,6 +6840,33 @@ class CApiEmitter:
         self.emit(self.failure(), indent + 1)
         self.emit("}", indent)
 
+    def remove_from_class(self, target: ast.Name, indent: int) -> None:
+        """`del name` in a class body: out of the namespace being filled.
+
+        And out of the slot the statement around it may have put it in, which
+        is not moved to the namespace until that statement is done.
+        """
+
+        namespace, name = target._py2bin_of_class
+        slot = self.declare(target.id)
+        found = self.temporary_flag()
+        self.emit(f"{found} = 0;", indent)
+        self.emit(
+            f"if ({slot}) {{ Py_DecRef({slot}); {slot} = 0; {found} = 1; }}", indent
+        )
+        self.emit(
+            f"if (PyObject_DelItem({namespace}, {self.interned(name)}) == 0) "
+            f"{{ {found} = 1; }} else {{ PyErr_Clear(); }}",
+            indent,
+        )
+        self.needs_unbound = True
+        self.emit(
+            f"if (!{found}) {{ _py2bin_unbound(0, PyUnicode_FromString("
+            f"{_c_string(f'name {name!r} is not defined')}), "
+            f"PyUnicode_FromString({_c_string(name)})); {self.failure()} }}",
+            indent,
+        )
+
     def remove(self, node: ast.Delete, indent: int) -> None:
         """`del xs[k]` - the only del shape with an object-protocol answer.
 
@@ -6642,6 +6875,9 @@ class CApiEmitter:
         """
 
         for target in node.targets:
+            if hasattr(target, "_py2bin_of_class"):
+                self.remove_from_class(target, indent)
+                continue
             if isinstance(target, ast.Name):
                 # Emptying the slot *is* how being unbound is recorded, now
                 # that a read tests for it: the next one raises NameError or
@@ -6836,6 +7072,13 @@ class CApiEmitter:
             fits = self.pattern_test(case.pattern, subject, indent + 1)
             self.emit(f"if ({fits}) {{", indent + 1)
             inner = indent + 2
+            # Let go of the subject before the body runs, as Python does -
+            # what the pattern caught of it is held by its own name - and
+            # before the last guard, after which nothing is tried.
+            released = f"Py_DecRef({subject}); {subject} = 0;"
+            if case is node.cases[-1]:
+                self.emit(released, inner)
+                released = ""
             if case.guard is not None:
                 # The guard runs only once the pattern has bound its names,
                 # because a guard is allowed to mention them.
@@ -6843,6 +7086,8 @@ class CApiEmitter:
                 self.emit(f"if ({verdict}) {{", inner)
                 inner += 1
             self.emit(f"{done} = 1;", inner)
+            if released:
+                self.emit(released, inner)
             for statement in case.body:
                 self.statement(statement, inner)
             if case.guard is not None:
@@ -6850,6 +7095,19 @@ class CApiEmitter:
             self.emit("}", indent + 1)
             self.emit("}", indent)
         self.emit(f"Py_DecRef({subject});", indent)
+
+    @staticmethod
+    def captured(pattern, name: str) -> ast.expr:
+        """Where a pattern puts what it caught: a name, a cell, a generator's."""
+
+        kept = getattr(pattern, "_py2bin_kept_on", None)
+        if kept is None:
+            return ast.Name(id=name, ctx=ast.Store())
+        if isinstance(kept, ast.AST):
+            return kept
+        return ast.Attribute(
+            value=ast.Name(id=kept[0], ctx=ast.Load()), attr=kept[1], ctx=ast.Store()
+        )
 
     def pattern_test(self, pattern, subject: str, indent: int) -> str:
         """Emit a test of `subject` against `pattern`; answer a C int flag.
@@ -6891,7 +7149,7 @@ class CApiEmitter:
                 self.emit(f"if ({fits}) {{", indent)
                 self.emit(f"Py_IncRef({subject});", indent + 1)
                 self.bind_target(
-                    ast.Name(id=pattern.name, ctx=ast.Store()), subject, indent + 1
+                    self.captured(pattern, pattern.name), subject, indent + 1
                 )
                 self.emit("}", indent)
             return fits
@@ -6916,12 +7174,11 @@ class CApiEmitter:
         )
 
     def sequence_pattern(self, pattern, subject: str, fits: str, indent: int) -> str:
-        """`case [a, b]` - a list or a tuple of the right length, taken apart.
+        """`case [a, b]` - a sequence of the right length, taken apart.
 
-        Only a list or a tuple. Python matches any sequence except `str` and
-        `bytes`, which is a wider test than this makes, so a pattern that would
-        have matched some other sequence type does not fit here rather than
-        fitting wrongly.
+        Which types are sequences to a pattern is a flag on the type: `list`,
+        `tuple`, `range`, `deque` and whatever `collections.abc.Sequence` was
+        told of have it, and `str` and `bytes` do not.
         """
 
         stars = [
@@ -6931,19 +7188,7 @@ class CApiEmitter:
         ]
         if len(stars) > 1:
             raise self.fail(pattern, "two starred names in one pattern")
-        kinds = self.temporary()
-        # A slot at a time, not PyTuple_Pack: that one is variadic, and Apple's
-        # arm64 ABI puts variadic arguments on the stack where this backend
-        # passes registers. Called with a fixed prototype it reads two
-        # addresses that were never written, which is a segfault rather than a
-        # wrong answer. PyTuple_SetItem steals, so neither builtin is released.
-        self.emit(f"{kinds} = PyTuple_New(2LL);", indent)
-        self.checked(kinds, indent)
-        as_list = self.builtin("list", indent)
-        as_tuple = self.builtin("tuple", indent)
-        self.emit(f"PyTuple_SetItem({kinds}, 0LL, {as_list});", indent)
-        self.emit(f"PyTuple_SetItem({kinds}, 1LL, {as_tuple});", indent)
-        self.instance_test(subject, kinds, fits, indent)
+        self.type_flag(subject, True, 5, fits, indent)
         length = self.temporary_flag()
         self.emit(f"if ({fits}) {{", indent)
         self.emit(f"{length} = (int)PyObject_Size({subject});", indent + 1)
@@ -6977,24 +7222,25 @@ class CApiEmitter:
                 for value in (start, stop, none):
                     self.emit(f"Py_DecRef({value});", indent + 1)
                 self.checked(cut, indent + 1)
+                # Out of a list of it: not every sequence can be sliced.
+                listed = self.builtin("list", indent + 1)
                 rest = self.temporary()
-                self.emit(f"{rest} = PyObject_GetItem({subject}, {cut});", indent + 1)
-                self.emit(f"Py_DecRef({cut});", indent + 1)
+                self.emit(
+                    f"{rest} = PyObject_CallOneArg({listed}, {subject});", indent + 1
+                )
+                self.emit(f"Py_DecRef({listed});", indent + 1)
                 self.checked(rest, indent + 1)
+                made = self.temporary()
+                self.emit(f"{made} = PyObject_GetItem({rest}, {cut});", indent + 1)
+                self.emit(f"Py_DecRef({cut});", indent + 1)
+                self.emit(f"Py_DecRef({rest});", indent + 1)
+                self.checked(made, indent + 1)
                 if part.name is not None:
-                    listed = self.builtin("list", indent + 1)
-                    made = self.temporary()
-                    self.emit(
-                        f"{made} = PyObject_CallOneArg({listed}, {rest});", indent + 1
-                    )
-                    self.emit(f"Py_DecRef({listed});", indent + 1)
-                    self.emit(f"Py_DecRef({rest});", indent + 1)
-                    self.checked(made, indent + 1)
                     self.bind_target(
-                        ast.Name(id=part.name, ctx=ast.Store()), made, indent + 1
+                        self.captured(part, part.name), made, indent + 1
                     )
                 else:
-                    self.emit(f"Py_DecRef({rest});", indent + 1)
+                    self.emit(f"Py_DecRef({made});", indent + 1)
                 self.emit("}", indent)
                 continue
             # Positions after the star are counted from the end.
@@ -7017,6 +7263,28 @@ class CApiEmitter:
             self.emit(f"{fits} = {inner};", indent + 1)
             self.emit("}", indent)
         return fits
+
+    def type_flag(
+        self, value: str, of_its_type: bool, bit: int, fits: str, indent: int
+    ) -> None:
+        """Set `fits` from one bit of a type's `__flags__`."""
+
+        kind = value
+        if of_its_type:
+            asked = self.builtin("type", indent)
+            kind = self.temporary()
+            self.emit(f"{kind} = PyObject_CallOneArg({asked}, {value});", indent)
+            self.emit(f"Py_DecRef({asked});", indent)
+            self.checked(kind, indent)
+        flags = self.temporary()
+        self.emit(f'{flags} = PyObject_GetAttrString({kind}, "__flags__");', indent)
+        if of_its_type:
+            self.emit(f"Py_DecRef({kind});", indent)
+        self.checked(flags, indent)
+        self.emit(
+            f"{fits} = (int)((PyLong_AsLongLong({flags}) >> {bit}) & 1LL);", indent
+        )
+        self.emit(f"Py_DecRef({flags});", indent)
 
     def instance_test(self, subject: str, kinds: str, fits: str, indent: int) -> None:
         """Set `fits` from `isinstance(subject, kinds)`, consuming `kinds`."""
@@ -7042,12 +7310,11 @@ class CApiEmitter:
         keys as long as `a` is one of them. `**rest` collects what the pattern
         did not name.
 
-        `dict` rather than `collections.abc.Mapping`, so a custom mapping does
-        not fit here where Python would let it. That is narrower than the
-        language and not wider, which is the direction a compiler may err in.
+        What is a mapping is a flag on the type, as it is for a sequence:
+        `dict` has it, and so does whatever says it is a `Mapping`.
         """
 
-        self.instance_test(subject, self.builtin("dict", indent), fits, indent)
+        self.type_flag(subject, True, 6, fits, indent)
         seen: list[str] = []
         for key_node, value_pattern in zip(pattern.keys, pattern.patterns):
             self.emit(f"if ({fits}) {{", indent)
@@ -7083,7 +7350,7 @@ class CApiEmitter:
             for key in seen:
                 self.emit(f"PyObject_DelItem({rest}, {key});", indent + 1)
             self.bind_target(
-                ast.Name(id=pattern.rest, ctx=ast.Store()), rest, indent + 1
+                self.captured(pattern, pattern.rest), rest, indent + 1
             )
             self.emit("}", indent)
         for key in seen:
@@ -7098,25 +7365,64 @@ class CApiEmitter:
         uses and the reason a class can be matched positionally at all.
         """
 
-        self.instance_test(subject, self.expression(pattern.cls, indent), fits, indent)
+        kind = self.expression(pattern.cls, indent)
+        self.emit(f"Py_IncRef({kind});", indent)
+        self.instance_test(subject, kind, fits, indent)
         if pattern.patterns:
+            given = len(pattern.patterns)
+            spelled = ast.unparse(pattern.cls).rpartition(".")[2]
+
+            def too_many(at: int, accepts: str) -> None:
+                self.statement(
+                    ast.fix_missing_locations(
+                        ast.copy_location(
+                            ast.parse(
+                                f"raise TypeError({spelled + '() accepts ' + accepts + f' positional sub-patterns ({given} given)'!r})"
+                            ).body[0],
+                            pattern,
+                        )
+                    ),
+                    at,
+                )
+
             # `__match_args__` is a tuple of attribute names; position i of the
-            # pattern matches the attribute it names at position i.
+            # pattern matches the attribute it names at position i. The types
+            # that have none and are matched whole - `case int(n)` - carry a
+            # flag that says so.
+            whole = self.temporary_flag()
+            self.emit(f"{whole} = 0;", indent)
             self.emit(f"if ({fits}) {{", indent)
             names = self.temporary()
             self.emit(
-                f'{names} = PyObject_GetAttrString({subject}, "__match_args__");',
+                f'{names} = PyObject_GetAttrString({kind}, "__match_args__");',
                 indent + 1,
             )
-            self.emit(f"if (!{names}) {{ PyErr_Clear(); {fits} = 0; }}", indent + 1)
-            self.emit(f"if ({fits}) {{", indent + 1)
+            self.emit(f"if (!{names}) {{", indent + 1)
+            self.emit("PyErr_Clear();", indent + 2)
+            self.type_flag(kind, False, 22, whole, indent + 2)
+            if given == 1:
+                self.emit(f"if (!{whole}) {{", indent + 2)
+                too_many(indent + 3, "0")
+                self.emit("}", indent + 2)
+                inner = self.pattern_test(pattern.patterns[0], subject, indent + 2)
+                self.emit(f"{fits} = {inner};", indent + 2)
+            else:
+                self.emit(f"if ({whole}) {{", indent + 2)
+                too_many(indent + 3, "1")
+                self.emit("} else {", indent + 2)
+                too_many(indent + 3, "0")
+                self.emit("}", indent + 2)
+            self.emit("}", indent + 1)
+            self.emit(f"if ({fits} && !{whole}) {{", indent + 1)
             self.emit(
-                f"{fits} = (PyObject_Size({names}) >= {len(pattern.patterns)});",
+                f"if (PyObject_Size({names}) < {given}) {{",
                 indent + 2,
             )
+            too_many(indent + 3, "fewer")
+            self.emit("}", indent + 2)
             self.emit("}", indent + 1)
             for position, sub in enumerate(pattern.patterns):
-                self.emit(f"if ({fits}) {{", indent + 1)
+                self.emit(f"if ({fits} && !{whole}) {{", indent + 1)
                 index = self.temporary()
                 self.emit(
                     f"{index} = PyLong_FromLongLong({position}LL);", indent + 2
@@ -7150,6 +7456,7 @@ class CApiEmitter:
                 self.emit("}", indent + 1)
             self.emit(f"Py_DecRef({names});", indent + 1)
             self.emit("}", indent)
+        self.emit(f"Py_DecRef({kind});", indent)
         for keyword, sub in zip(pattern.kwd_attrs, pattern.kwd_patterns):
             self.emit(f"if ({fits}) {{", indent)
             got = self.temporary()
@@ -8043,8 +8350,7 @@ class CApiEmitter:
             # hands the whole call to the interpreter's own print, which knows
             # all of them and is the definition of what they mean.
             printer = self.builtin("print", indent)
-            answer = self.invoke(printer, node.args, indent, node.keywords)
-            self.emit(f"Py_DecRef({printer});", indent)
+            answer = self.invoke(printer, node.args, indent, node.keywords, True)
             self.emit(f"Py_DecRef({answer});", indent)
             return
         # Every argument first, then the writing. print is a call, and a call
@@ -8165,8 +8471,8 @@ class CApiEmitter:
         sequence = self.expression(node.iter, indent)
         iterator = self.temporary()
         self.emit(f"{iterator} = PyObject_GetIter({sequence});", indent)
-        self.checked(iterator, indent)
         self.emit(f"Py_DecRef({sequence});", indent)
+        self.checked(iterator, indent)
         item = self.temporary()
         # Through `bind_target`, not `declare`: a name held in the unboxed
         # representation is three C variables, and `declare` answers with the
@@ -8456,6 +8762,13 @@ class CApiEmitter:
             if not name.startswith("v_"):
                 continue
             self.emit(f"if ({name}) Py_DecRef({name});", indent)
+        if self.loop_flags:
+            # On a later turn, names first bound further down are held too,
+            # and none of them has a slot yet: filled in by `render`.
+            self.current.later_marks.append(
+                (len(self.current.body), len(self.current.locals))
+            )
+            self.emit(_LATER_MARK, indent)
 
     # --- closures --------------------------------------------------------
 
@@ -8561,6 +8874,9 @@ class CApiEmitter:
             # what is in hand when a closure there is made is the only one
             # there will be for it.
             and not name.startswith("_py2bin_cell_comp")
+            # Nor is the cell of a class: it is made new in front of the
+            # class each time, and filled once.
+            and not name.startswith(_CLASS_CELL)
         )
         moving: set[str] = set()
         for name, bound_at in self.bindings_in(self.scope):
@@ -8750,7 +9066,14 @@ class CApiEmitter:
         arguments = node.args
         bound, read = self.scope_names(node)
         captures = tuple(
-            sorted(name for name in read - bound if self.bound_around(name))
+            sorted(
+                name
+                for name in read - bound
+                if self.bound_around(name)
+                # A class made on each turn of a loop has a cell for each, and
+                # its methods keep the one that was in hand.
+                or (name.startswith(_CLASS_CELL) and self.reference(name))
+            )
         )
         self.refuse_late_binding(node, captures)
         for scope in self.shadowed:
@@ -8865,7 +9188,16 @@ class CApiEmitter:
         )
         self.emit(f"Py_DecRef({held});", indent)
         self.checked(target, indent)
-        described = self.described(node, shown)
+        # A generator's body is a method of the object that runs it, and what
+        # it says of itself is what the function says.
+        told = getattr(node, "_py2bin_describes", None)
+        described = (
+            self.described(node, shown)
+            if told is None
+            else self.described_at(told[0], told[1])
+        )
+        if told is not None:
+            shown, qualified = told[1], told[2]
         if described is not None:
             self.emit(
                 f"_py2bin_function_described({target}, "
@@ -9033,7 +9365,6 @@ class CApiEmitter:
                 indent + 1,
             )
             self.emit("}", indent)
-        binder = None
         # What the body has bound so far. A decorator and an attribute's value
         # run as the class is built and can see it; a method body cannot, and
         # is written with this off.
@@ -9069,64 +9400,9 @@ class CApiEmitter:
                     self.class_scope.pop()
                 continue
             if isinstance(statement, ast.FunctionDef):
-                binder = True
-                first = (
-                    statement.args.posonlyargs or statement.args.args
+                value = self.method_value(
+                    node, statement, namespace, known, indent
                 )
-                self.methods_of.append(
-                    (node.name, first[0].arg if first else "")
-                )
-                try:
-                    body = self.make_closure(statement, statement.name, indent)
-                finally:
-                    self.methods_of.pop()
-                plain = body
-                body = self.hold_attributes(
-                    statement, statement.decorator_list, body, indent
-                )
-                # A holder is a descriptor with a `__get__` of its own, so
-                # wrapping it in an instance method as well would bind twice.
-                binds_itself = body != plain
-                if statement.decorator_list:
-                    self.class_scope.append((namespace, known))
-                    # The decorator is handed the plain callable, not the
-                    # bound wrapper. `staticmethod`, `classmethod` and
-                    # `property` are descriptors that do their own binding,
-                    # and an ordinary wrapping decorator returns a Python
-                    # function - which binds by itself and passes the instance
-                    # as the first argument, which is where a compiled method
-                    # reads it from anyway.
-                    try:
-                        value = self.apply_decorators(
-                            statement.decorator_list, body, indent
-                        )
-                    finally:
-                        self.class_scope.pop()
-                elif statement.name in _IMPLICITLY_WRAPPED:
-                    # Python wraps three of these itself, whether or not the
-                    # class says so: `__new__` is a staticmethod and
-                    # `__init_subclass__` and `__class_getitem__` are
-                    # classmethods. Bound as ordinary methods they were handed
-                    # an instance that does not exist yet, and
-                    # `__init_subclass__` reported `cls` missing.
-                    wrapper = self.builtin(
-                        _IMPLICITLY_WRAPPED[statement.name], indent
-                    )
-                    value = self.temporary()
-                    self.emit(
-                        f"{value} = PyObject_CallOneArg({wrapper}, {body});",
-                        indent,
-                    )
-                    self.emit(f"Py_DecRef({wrapper});", indent)
-                    self.emit(f"Py_DecRef({body});", indent)
-                    self.checked(value, indent)
-                elif binds_itself:
-                    value = body
-                else:
-                    value = self.temporary()
-                    self.emit(f"{value} = PyInstanceMethod_New({body});", indent)
-                    self.emit(f"Py_DecRef({body});", indent)
-                    self.checked(value, indent)
                 key = statement.name
             elif isinstance(statement, ast.Assign) and len(
                 statement.targets
@@ -9184,7 +9460,7 @@ class CApiEmitter:
                 # as ordinary statements and whatever it binds is moved into
                 # the namespace afterwards.
                 self.class_body_statement(
-                    statement, namespace, known, indent, declared
+                    node, statement, namespace, known, indent, declared
                 )
                 continue
             known.add(key)
@@ -9198,7 +9474,6 @@ class CApiEmitter:
                 indent,
             )
             self.emit(f"Py_DecRef({value});", indent)
-        del binder  # `instancemethod` needs nothing fetched and so nothing freed
         # All three were built before the body ran and are released together
         # below, so each gets a reference of its own for PyTuple_SetItem to
         # steal. Handing over the only one and releasing it afterwards took
@@ -9237,6 +9512,10 @@ class CApiEmitter:
         self.emit(f"Py_DecRef({arguments});", indent)
         self.emit(f"Py_DecRef({title});", indent)
         self.emit(f"Py_DecRef({bases});", indent)
+        if node.bases:
+            # What the header said is a reference of its own, whether or not
+            # it is what the class was made with.
+            self.emit(f"Py_DecRef({written});", indent)
         self.emit(f"Py_DecRef({namespace});", indent)
         if named_arguments != "0":
             self.emit(f"Py_DecRef({named_arguments});", indent)
@@ -9359,8 +9638,102 @@ class CApiEmitter:
         self.emit(f"Py_DecRef({value});", indent)
         self.emit(f"Py_DecRef({held});", indent)
 
+    def method_value(
+        self,
+        node: ast.ClassDef,
+        statement: ast.FunctionDef,
+        namespace: str,
+        known: set[str],
+        indent: int,
+    ) -> str:
+        """What a `def` in a class body binds, wrapped so that it does."""
+
+        first = (
+            statement.args.posonlyargs or statement.args.args
+        )
+        self.methods_of.append(
+            (node.name, first[0].arg if first else "")
+        )
+        try:
+            body = self.make_closure(statement, statement.name, indent)
+        finally:
+            self.methods_of.pop()
+        plain = body
+        body = self.hold_attributes(
+            statement, statement.decorator_list, body, indent
+        )
+        # A holder is a descriptor with a `__get__` of its own, so
+        # wrapping it in an instance method as well would bind twice.
+        binds_itself = body != plain
+        if statement.decorator_list:
+            self.class_scope.append((namespace, known))
+            # The decorator is handed the plain callable, not the
+            # bound wrapper. `staticmethod`, `classmethod` and
+            # `property` are descriptors that do their own binding,
+            # and an ordinary wrapping decorator returns a Python
+            # function - which binds by itself and passes the instance
+            # as the first argument, which is where a compiled method
+            # reads it from anyway.
+            try:
+                value = self.apply_decorators(
+                    statement.decorator_list, body, indent
+                )
+            finally:
+                self.class_scope.pop()
+        elif statement.name in _IMPLICITLY_WRAPPED:
+            # Python wraps three of these itself, whether or not the
+            # class says so: `__new__` is a staticmethod and
+            # `__init_subclass__` and `__class_getitem__` are
+            # classmethods. Bound as ordinary methods they were handed
+            # an instance that does not exist yet, and
+            # `__init_subclass__` reported `cls` missing.
+            wrapper = self.builtin(
+                _IMPLICITLY_WRAPPED[statement.name], indent
+            )
+            value = self.temporary()
+            self.emit(
+                f"{value} = PyObject_CallOneArg({wrapper}, {body});",
+                indent,
+            )
+            self.emit(f"Py_DecRef({wrapper});", indent)
+            self.emit(f"Py_DecRef({body});", indent)
+            self.checked(value, indent)
+        elif binds_itself:
+            value = body
+        else:
+            value = self.temporary()
+            self.emit(f"{value} = PyInstanceMethod_New({body});", indent)
+            self.emit(f"Py_DecRef({body});", indent)
+            self.checked(value, indent)
+        return value
+
+    def class_member(self, node: ast.stmt, indent: int) -> None:
+        """A `def` or a `class` under an `if`, a `try` or a loop in a class.
+
+        It binds in the class as one written straight in the body does. It
+        was a function of the scope around, and the class never had it.
+        """
+
+        owner, namespace, known, slot = node._py2bin_member
+        # A method's body cannot see what the class body has bound.
+        held = self.class_scope.pop()
+        try:
+            value = (
+                self.method_value(owner, node, namespace, known, indent)
+                if isinstance(node, ast.FunctionDef)
+                else self.build_class(node, indent)
+            )
+        finally:
+            self.class_scope.append(held)
+        # Under the name the statement around it reads it by; what is there
+        # is put in the namespace when that has run.
+        self.bind_target(
+            ast.copy_location(ast.Name(id=slot, ctx=ast.Store()), node), value, indent
+        )
+
     def class_body_statement(
         self,
+        owner: ast.ClassDef,
         statement: ast.stmt,
         namespace: str,
         known: set[str],
@@ -9414,11 +9787,29 @@ class CApiEmitter:
                 copy.deepcopy(statement)
             )
             ast.fix_missing_locations(statement)
+            waiting = [statement]
+            while waiting:
+                inner = waiting.pop()
+                if isinstance(inner, (ast.FunctionDef, ast.ClassDef)):
+                    if inner.name in renamed:
+                        inner._py2bin_member = (
+                            owner, namespace, known, renamed[inner.name]
+                        )
+                    continue
+                if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Del):
+                    for name, slot in renamed.items():
+                        if slot == inner.id:
+                            inner._py2bin_of_class = (namespace, name)
+                if not isinstance(inner, ast.Lambda):
+                    waiting.extend(ast.iter_child_nodes(inner))
         self.class_scope.append((namespace, known))
+        before = self.class_slots
+        self.class_slots = {**before, **{slot: name for name, slot in renamed.items()}}
         try:
             self.statement(statement, indent)
         finally:
             self.class_scope.pop()
+            self.class_slots = before
         for name in bound:
             slot = self.declare(renamed[name])
             self.emit(f"if ({slot}) {{", indent)
@@ -9640,6 +10031,11 @@ class CApiEmitter:
             [getattr(node, "lineno", 0)]
             + [getattr(one, "lineno", 0) for one in decorators]
         )
+        return self.described_at(line, shown)
+
+    def described_at(self, line: int, shown: str) -> "tuple[str, int] | None":
+        """The same, by where the function begins and what it is called."""
+
         written = getattr(self, "descriptions", {}).get((line, shown))
         if not written:
             return None
@@ -10659,6 +11055,7 @@ class CApiEmitter:
                 tree = expand_except_star(tree)
             except ExceptStarError as error:
                 raise self.fail(error.node, error.message) from None
+            tree = expand_classes(tree)
             tree = place_keywords(tree)
             tree = inline_calls(tree)
             # Does the program ever read `sys.argv`? Only then is recovering
@@ -10775,8 +11172,10 @@ class CApiEmitter:
             if self.twins.loops:
                 self.takes_turns = True
 
+        self.module_body = tree.body
+        self.fading_globals = _globals_unbound(tree)
         for position, node in enumerate(tree.body):
-            for settled_name in self.settles(node):
+            for settled_name in self.settles(node) - self.fading_globals:
                 self.certain_globals.add(settled_name)
                 self.certain_at.setdefault(settled_name, position)
 
@@ -11502,6 +11901,8 @@ class CApiEmitter:
             out.append("        PyErr_Print(); Py_Finalize(); exit(1);")
             out.append("    }")
             for bound in sorted(self.module_globals.get(key, ())):
+                if bound.startswith("_py2bin_"):
+                    continue  # the compiler's own, and not the module's to show
                 slot = f"g_{key}_{bound}"
                 out.append(
                     f"    if ({slot}) PyObject_SetAttrString("
@@ -11564,6 +11965,43 @@ class CApiEmitter:
         return lines
 
 
+def _unbound_in(body: "list[ast.stmt]") -> "tuple[set[str], set[str]]":
+    """What these statements delete, and what their clauses let go of."""
+
+    deleted: set[str] = set()
+    caught: set[str] = set()
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del):
+            deleted.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            caught.add(node.name)
+        elif isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+        ):
+            continue
+        pending.extend(ast.iter_child_nodes(node))
+    return deleted, caught
+
+
+def _globals_unbound(tree: ast.Module) -> set[str]:
+    """Names of the module that something in it unbinds, wherever it is."""
+
+    found = set().union(*_unbound_in(tree.body))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            unbound = set().union(*_unbound_in(node.body))
+            if unbound:
+                found |= unbound & {
+                    name
+                    for inner in ast.walk(node)
+                    if isinstance(inner, ast.Global)
+                    for name in inner.names
+                }
+    return found
+
+
 def _fill_esave_marks(function: "_Function") -> None:
     """Write the release-on-the-way-out cleanup where `leave` marked it.
 
@@ -11578,6 +12016,14 @@ def _fill_esave_marks(function: "_Function") -> None:
         function.body[index] = "\n".join(
             f"{pad}if ({slot}) {{ Py_DecRef({slot}); {slot} = 0; }}"
             for slot in function.exception_saves
+        )
+    for index, known in function.later_marks:
+        line = function.body[index]
+        pad = line[: len(line) - len(line.lstrip())]
+        function.body[index] = "\n".join(
+            f"{pad}if ({name}) Py_DecRef({name});"
+            for name in function.locals[known:]
+            if name.startswith("v_")
         )
 
 

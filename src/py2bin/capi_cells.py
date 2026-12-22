@@ -36,15 +36,20 @@ UNSET = "_py2bin_unset"
 def name_in_cell(node: ast.AST) -> str | None:
     """The program's name a cell read stands for, if this is one."""
 
-    if (
+    if not (
         isinstance(node, ast.Subscript)
-        and isinstance(node.value, ast.Name)
-        and node.value.id.startswith(PREFIX)
         and isinstance(node.slice, ast.Constant)
         and node.slice.value == 0
     ):
-        return node.value.id[len(PREFIX):]
-    return None
+        return None
+    if isinstance(node.value, ast.Name):
+        kept = node.value.id
+    elif isinstance(node.value, ast.Attribute):
+        # A generator keeps its cells on itself, under the same names.
+        kept = node.value.attr
+    else:
+        return None
+    return kept[len(PREFIX):] if kept.startswith(PREFIX) else None
 
 
 class CellError(Exception):
@@ -99,6 +104,22 @@ def _own_declarations(function: ast.AST) -> set[str]:
     return declared
 
 
+def _binds(node: ast.AST) -> str | None:
+    """The name this node binds where it stands, if it says one that way.
+
+    An assignment's target, and the two that are not `Name`s at all: what a
+    clause caught and what a pattern took.
+    """
+
+    if isinstance(node, ast.Name):
+        return node.id if isinstance(node.ctx, ast.Store) else None
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
 def _bound_here(function: ast.AST) -> set[str]:
     """Names this function binds itself: parameters, assignments, imports.
 
@@ -123,8 +144,8 @@ def _bound_here(function: ast.AST) -> set[str]:
     for node in _in_this_scope(function):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             bound.add(node.name)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            bound.add(node.id)
+        elif _binds(node) is not None:
+            bound.add(_binds(node))
         elif isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 bound.add((alias.asname or alias.name).split(".")[0])
@@ -149,7 +170,7 @@ def _comprehension_targets_of(node: ast.AST) -> set[str]:
         name.id
         for clause in node.generators
         for name in ast.walk(clause.target)
-        if isinstance(name, ast.Name)
+        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
     }
 
 
@@ -211,6 +232,39 @@ class _ToCell(ast.NodeTransformer):
         for statement in made:
             ast.fix_missing_locations(statement)
         return made
+
+    def _capture(self, node):
+        """What a pattern takes goes straight into the cell."""
+
+        taken = _binds(node)
+        self.generic_visit(node)
+        if taken == self.name:
+            node._py2bin_kept_on = self.visit_Name(
+                ast.copy_location(ast.Name(id=taken, ctx=ast.Store()), node)
+            )
+        return node
+
+    visit_MatchAs = _capture
+    visit_MatchStar = _capture
+    visit_MatchMapping = _capture
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.AST:
+        """`except E as name` fills the cell, and empties it on the way out."""
+
+        self.generic_visit(node)
+        if node.name != self.name:
+            return node
+        node.name = "_py2bin_caught_as"
+        filled, guarded = ast.parse(
+            f"{self.cell}[0] = _py2bin_caught_as\n"
+            f"try:\n    pass\nfinally:\n    {self.cell}[0] = {UNSET}\n"
+        ).body
+        for statement in (filled, guarded):
+            for one in ast.walk(statement):
+                ast.copy_location(one, node)
+        guarded.body = node.body
+        node.body = [filled, guarded]
+        return node
 
     def _comprehension(self, node):
         # A comprehension that binds a name of this spelling has a variable
@@ -289,7 +343,7 @@ def _comprehension_targets(node: ast.AST) -> set[str]:
         for inner in ast.walk(node)
         if isinstance(inner, ast.comprehension)
         for name in ast.walk(inner.target)
-        if isinstance(name, ast.Name)
+        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
     }
 
 
@@ -312,9 +366,21 @@ def _still_moving(function: ast.AST) -> set[str]:
     moving: set[str] = set()
 
     bindings = [
-        (node, getattr(node, "lineno", 0))
+        (_binds(node), getattr(node, "lineno", 0))
         for node in _in_this_scope(function)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        if _binds(node) is not None
+    ]
+    # Taken away is changed too: what is made before a `del`, or inside the
+    # clause whose name it reads, finds nothing there afterwards.
+    bindings += [
+        (node.id, getattr(node, "lineno", 0))
+        for node in _in_this_scope(function)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del)
+    ]
+    bindings += [
+        (node.name, (getattr(node, "end_lineno", 0) or 0) + 1)
+        for node in _in_this_scope(function)
+        if isinstance(node, ast.ExceptHandler) and node.name
     ]
     loops = [
         node
@@ -344,9 +410,9 @@ def _still_moving(function: ast.AST) -> set[str]:
         captured = (_read_by(closure) - its_own) & local
         if not captured:
             continue
-        for node, bound_at in bindings:
-            if bound_at > line and node.id in captured:
-                moving.add(node.id)
+        for name, bound_at in bindings:
+            if bound_at > line and name in captured:
+                moving.add(name)
         for loop in loops:
             start = getattr(loop, "lineno", 0)
             end = getattr(loop, "end_lineno", start) or start
@@ -357,13 +423,38 @@ def _still_moving(function: ast.AST) -> set[str]:
                 inside.append(loop.target)
             for statement in inside:
                 for node in ast.walk(statement):
-                    if (
-                        isinstance(node, ast.Name)
-                        and isinstance(node.ctx, ast.Store)
-                        and node.id in captured
-                    ):
-                        moving.add(node.id)
+                    if _binds(node) in captured:
+                        moving.add(_binds(node))
     return moving
+
+
+def _parameters(function: ast.AST) -> set[str]:
+    """Every name a call fills in."""
+
+    arguments = getattr(function, "args", None)
+    if arguments is None:
+        return set()
+    return {
+        argument.arg
+        for argument in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            *([arguments.vararg] if arguments.vararg else []),
+            *([arguments.kwarg] if arguments.kwarg else []),
+        )
+    }
+
+
+def _unbound_here(function: ast.AST) -> set[str]:
+    """Names this function deletes, or lets go of where a clause ends."""
+
+    return {
+        node.id if isinstance(node, ast.Name) else node.name
+        for node in _in_this_scope(function)
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del))
+        or (isinstance(node, ast.ExceptHandler) and node.name)
+    }
 
 
 def _rewrite(function: ast.AST) -> None:
@@ -375,25 +466,22 @@ def _rewrite(function: ast.AST) -> None:
             if name in _bound_here(function)
         }
         | _still_moving(function)
+        # A parameter arrives bound, and is taken to stay so.
+        | (_parameters(function) & _unbound_here(function))
     )
     if not wanted:
         return
 
-    arguments = getattr(function, "args", None)
-    parameters = set()
-    if arguments is not None:
-        parameters = {
-            argument.arg
-            for argument in (
-                *arguments.posonlyargs,
-                *arguments.args,
-                *arguments.kwonlyargs,
-            )
-        }
+    parameters = _parameters(function)
 
     for name in wanted:
         transformer = _ToCell(name)
-        function.body = [transformer.visit(node) for node in function.body]
+        # Not a list of what each became: `del name` becomes two statements.
+        rebuilt: list[ast.stmt] = []
+        for node in function.body:
+            made = transformer.visit(node)
+            rebuilt.extend(made if isinstance(made, list) else [made])
+        function.body = rebuilt
         # A parameter already holds a value, so the cell starts from it; any
         # other name starts empty, exactly as an unassigned local does.
         # Empty is not `None`: a program can put `None` there itself, and
@@ -514,7 +602,7 @@ def _targets_of(node: ast.expr) -> set[str]:
         inner.id
         for clause in node.generators
         for inner in ast.walk(clause.target)
-        if isinstance(inner, ast.Name)
+        if isinstance(inner, ast.Name) and isinstance(inner.ctx, ast.Store)
     }
 
 

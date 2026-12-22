@@ -2990,6 +2990,94 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - objects in arrays, and what a declaration leaves unsaid
+
+**C++: these gave a wrong answer, with nothing said.**
+
+*An array of objects was built and never taken apart.* `C a[2];` in a
+function ran two constructors and no destructor, so an array of strings
+leaked and a count of live objects was wrong. Every way out of the scope now
+takes the elements apart, last first: the end of the block, `return`,
+`break`, `continue`, `goto` and an exception - including one thrown by the
+constructor of a later element, which leaves the earlier ones to be
+destroyed. A `static` array in a function is built once and not at every
+call.
+
+*An array of objects outside a function*, given its values as objects - `C
+g[2] = {C(1), C(2)};` - was filled with the bytes of temporaries that had
+already been destroyed, and elements the list did not reach were never
+built. Each element is built where it stands before `main`, in any number of
+dimensions, and taken apart after it.
+
+*`delete p` on a class with a virtual destructor of its own making* did not
+destroy the class's own members, and *a constructor that delegates to
+another* built the members twice.
+
+*A class with both a copy and a move in a `std::vector`* is refused by name,
+because what the container runs cannot yet be told apart. The refusal looked
+for `vector<T>` and missed it written as `std::vector<T>`, which was built
+all the same. It is now asked of every container that makes values of the
+class, however it is written; `std::unique_ptr` and `std::shared_ptr`, which
+only point at one, are not refused.
+
+**C++: these were refused.** `std::swap` on a class with both a copy and a
+move, and the copy and the move C++ writes for a class that only holds one.
+An object declared on the end of its class - `struct P { ... } a(1), *b;`.
+File-scope objects built with braces, several to a line, or from a call.
+Members a class inherits, reached through an element or any other
+expression (`rows[1].v`). A subscript on an element of a file-scope array of
+containers. Parameters without a name in a function that takes a reference.
+Default arguments that are objects, on constructors and members, and
+constructors told apart once they are counted. Static members that are
+arrays, are reached through an object, or are inherited; overloaded static
+members. A literal assigned through a call that answers a reference (`u.at(2)
+= "s"`). An overload reached by a pointer or reference to a derived class,
+and `c ? new Kid : new Base`. A name that an earlier function also uses for
+a parameter or a local of its own is no longer mistaken for that one.
+
+Function templates over the containers with more than one parameter:
+`template <typename K, typename V> void show(const std::map<K, V> &m)`, and
+the same for a set, a pair and an unordered map, work out `K` and `V` from
+the call, and a loop over `m` in one walks it by its iterators. A function
+that takes a pointer to a function after an object - `int fold(M m, int
+(*f)(int, int))` - and one function handed both to such a parameter and to a
+`std::function` in a single statement.
+
+**C.** A named `const` integer stands where a constant is asked for - a
+`case`, an array's length, another constant - and `atexit` takes as many
+functions as it is given.
+
+**Python (`compile-capi`).** `super()` and `__class__` mean the class a
+method was written in when that class is made inside a function or another
+class, is replaced by its decorator (`dataclass(slots=True)`), or has its
+name bound to something else. Names in a class body are looked up where
+Python looks: the class, then the module, then the builtins, also after a
+`del` and inside an `if`, a loop or a `try`. `except E as name` and `del
+name` leave the name unbound, for a closure that reads it as well. `match`,
+`await` and `yield` may stand anywhere in a generator or a coroutine, inside
+a pattern's guard, a handler or a `finally`. A generator, and a function an
+exception leaves, let go of what they held at the point CPython does.
+`globals()` and `dir()` list the program's names and none of the compiler's.
+Two leaks are gone: a class with a base, made inside a function, was never
+freed, and a closure that raised was kept with everything it held.
+
+**Speed.** Translating C++ takes about a third of the processor time it did
+on a large file: patterns are compiled once rather than each time they fall
+out of a small cache, and a question about the word before a call reads that
+word and not the whole file ahead of it. The C written is the same, and is
+now the same on every run: a temporary's name used to depend on the
+interpreter's hash seed. In a compiled generator a plain `yield` takes about
+28% less time, `yield from` about half and `await` about 15% less. All three
+are still well behind CPython's own, which are more than ten times faster.
+
+Still refused by name: a class with both a copy and a move held in a library
+container, a parameter that is a reference to an array of objects, and `c ?
+&kid : &base` on two classes.
+
+2720 tests; 1107 programs against clang++ on the host, and 5 more with no
+reference; 15 projects; 7206 builds across six targets; 152 Python programs
+against CPython through `compile-capi`, and 20 C programs against clang.
+
 ### 0.9.13 - what the last round refused
 
 The note below ended each language with a list of what was refused by name.
@@ -3031,10 +3119,9 @@ or local that is not built in place, a temporary assigned, and an argument
 handed to a function taking the class. A moved `const` object is copied, as
 C++ says. A temporary handed to a parameter taken by value is the
 parameter, with no copy between. Still refused by name, because the line
-that moves is written for a type it does not know or is not written at all:
-a move into a library template (`v.push_back(std::move(x))`), such a class
-as a template argument, a function template handed one (`std::swap`), and
-the move C++ writes for a class that only holds one.
+that moves is written for a type it does not know: a move into a library
+template (`v.push_back(std::move(x))`), and such a class as a template
+argument.
 
 *A `const` and a plain method of one name with different bodies.* The call
 is sent to the one the object's constness chooses - read from the

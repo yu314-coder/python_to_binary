@@ -57,15 +57,40 @@ import copy
 
 from .capi_cells import _Named, _bound_here
 
-#: The attribute holding which block to run next. Prefixed because it shares a
+#: The attribute holding the block to resume at, or 0 before the first, -1
+#: after the last and RUNNING in between. Prefixed because it shares a
 #: namespace with the function's own locals, which become attributes too.
 STATE = "_py2bin_state"
 #: Where a `for` loop keeps the iterator it is walking, one per loop.
 ITERATOR = "_py2bin_iter"
-#: What `send` last put in, which a resumed `x = yield` reads.
+#: What `send` was given, which a resumed `x = yield` reads.
 SENT = "_py2bin_sent"
-#: What `throw` left for the machine to raise where it was suspended.
+#: What `throw` was given, to raise where the machine was suspended.
 THROWN = "_py2bin_thrown"
+#: The state while the body runs, which a second `next` from inside it meets.
+RUNNING = -2
+#: What a `return` answers, kept while the cleanups on the way out run.
+ANSWER = "_py2bin_answer"
+#: What nothing in a program can be: an exhausted iterator's answer, and what
+#: is left for a cleanup by a jump that is only passing through it.
+ABSENT = "_py2bin_absent"
+#: In front of every name the function binds, on the object that runs it. The
+#: machine has methods of its own there, and `send` and `close` are ordinary
+#: names for a parameter: `async def app(scope, receive, send)`.
+_HELD = "_py2bin_at_"
+
+
+#: The block to run next, while the machine runs: a jump is an assignment to a
+#: local, and only a suspension writes to the object.
+_WHERE = "_py2bin_where"
+#: What it is about to hand out, worked out while the machine still runs.
+_OUT = "_py2bin_out"
+
+
+def _slot(name: str) -> str:
+    """The attribute a name of the function's is kept under."""
+
+    return name if name.startswith("_py2bin") else _HELD + name
 
 
 def _suspends(body: list[ast.stmt]) -> bool:
@@ -96,131 +121,208 @@ def is_generator(node: ast.FunctionDef) -> bool:
     return any(_yields(statement) for statement in node.body)
 
 
-#: PEP 380's expansion of `yield from`, whole: values sent in reach the
-#: sub-iterator, its return value is the value of the expression, and what is
-#: thrown or closed at the delegating generator is passed on to it.
-#:
-#: The passthrough is the part that reads oddly, and it is the part that
-#: matters for cleanup. While a generator is delegating it is not itself
-#: suspended at a `yield` of its own - the sub-iterator is - so closing it has
-#: to close the sub-iterator, or that one's `finally` never runs. Python says
-#: the same by putting `close` and `throw` in the expansion; both are asked
-#: for by name rather than assumed, because a plain iterator has neither and
-#: delegating to a list is allowed.
-_DELEGATION = """
-_py2bin_i{n} = iter(_py2bin_src{n})
-_py2bin_r{n} = None
-_py2bin_go{n} = 1
-try:
-    _py2bin_y{n} = next(_py2bin_i{n})
-except StopIteration as _py2bin_e{n}:
-    _py2bin_r{n} = _py2bin_e{n}.value
-    _py2bin_go{n} = 0
-while _py2bin_go{n}:
-    _py2bin_s{n} = None
-    _py2bin_t{n} = None
-    try:
-        _py2bin_s{n} = yield _py2bin_y{n}
-    except GeneratorExit as _py2bin_g{n}:
-        _py2bin_c{n} = getattr(_py2bin_i{n}, "close", None)
-        if _py2bin_c{n} is not None:
-            _py2bin_c{n}()
-        raise _py2bin_g{n}
-    except BaseException as _py2bin_b{n}:
-        _py2bin_t{n} = _py2bin_b{n}
-    if _py2bin_t{n} is None:
-        try:
-            if _py2bin_s{n} is None:
-                _py2bin_y{n} = next(_py2bin_i{n})
-            else:
-                _py2bin_y{n} = _py2bin_i{n}.send(_py2bin_s{n})
-        except StopIteration as _py2bin_e{n}:
-            _py2bin_r{n} = _py2bin_e{n}.value
-            _py2bin_go{n} = 0
-    else:
-        _py2bin_h{n} = getattr(_py2bin_i{n}, "throw", None)
-        if _py2bin_h{n} is None:
-            raise _py2bin_t{n}
-        try:
-            _py2bin_y{n} = _py2bin_h{n}(_py2bin_t{n})
-        except StopIteration as _py2bin_e{n}:
-            _py2bin_r{n} = _py2bin_e{n}.value
-            _py2bin_go{n} = 0
-"""
+#: What the machine is waiting on, while it is: a `yield from` hands every step
+#: to it. Empty once that has answered.
+WAITS = "_py2bin_waits"
 
 
-class _Hoister(ast.NodeTransformer):
-    """Lift `await` and `yield from` out of the expressions they sit in.
+def _stops(node: "ast.AST | None") -> bool:
+    """Whether working this expression out suspends the function it is in."""
+
+    if node is None or isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+    ):
+        return False
+    if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+        return True
+    return any(_stops(child) for child in ast.iter_child_nodes(node))
+
+
+class _Hoister:
+    """Lift `await`, `yield` and `yield from` out of expressions.
 
     `total = total + await f(x)` has to become two statements, because the
     expansion of an `await` is a loop and a loop is not an expression. The
     lifted value goes into a temporary that the statement then reads.
 
-    Where lifting would change *when* something runs, it is refused instead:
-    the second operand of `and`/`or` and the arms of `a if c else b` are
-    conditional, and a comprehension's body runs once per item. Hoisting any
-    of those would run the await unconditionally, or once instead of many
-    times, and quietly give a different program.
+    What was to be worked out before it goes too: Python works an expression
+    out from the left, so in `take(a.pop(), await b())` the `pop` comes first,
+    and in `self.n + await more()` it is the `n` from before the wait that is
+    added. Only a plain name or a constant can stay where it is written.
+
+    `and`, `or` and `a if c else b` may not reach the part that waits, so
+    each becomes the `if` it means.
     """
 
     def __init__(self) -> None:
         self.count = 0
         self.lifted: list[ast.stmt] = []
 
-    def _lift(self, node: ast.expr) -> ast.expr:
+    def _name(self) -> str:
         self.count += 1
-        name = f"_py2bin_await{self.count}"
+        return f"_py2bin_await{self.count}"
+
+    def _put(self, name: str, value: ast.expr) -> None:
         self.lifted.append(
-            ast.copy_location(
-                ast.Assign(
-                    targets=[ast.Name(id=name, ctx=ast.Store())], value=node
+            ast.fix_missing_locations(
+                ast.copy_location(
+                    ast.Assign(
+                        targets=[ast.Name(id=name, ctx=ast.Store())], value=value
+                    ),
+                    value,
+                )
+            )
+        )
+
+    def lift(self, node: ast.expr) -> ast.expr:
+        name = self._name()
+        self._put(name, node)
+        return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
+
+    def settled(self, node: ast.expr) -> ast.expr:
+        """`node`, worked out here and now."""
+
+        if isinstance(node, (ast.Constant, ast.Name)):
+            return node
+        if isinstance(node, ast.Starred):
+            node.value = self.settled(node.value)
+            return node
+        if isinstance(node, ast.Slice):
+            for part in ("lower", "upper", "step"):
+                if getattr(node, part) is not None:
+                    setattr(node, part, self.settled(getattr(node, part)))
+            return node
+        if isinstance(node, ast.FormattedValue):
+            whole = ast.copy_location(ast.JoinedStr(values=[node]), node)
+            return ast.copy_location(
+                ast.FormattedValue(
+                    value=self.lift(whole), conversion=-1, format_spec=None
                 ),
                 node,
             )
+        return self.lift(node)
+
+    def _aside(self, work) -> list[ast.stmt]:
+        """What `work` lifts, as statements of their own."""
+
+        before, self.lifted = self.lifted, []
+        try:
+            work()
+            return self.lifted
+        finally:
+            self.lifted = before
+
+    def _choice(self, test: ast.expr, body, orelse: list[ast.stmt]) -> None:
+        self.lifted.append(
+            ast.fix_missing_locations(
+                ast.copy_location(ast.If(test=test, body=body, orelse=orelse), test)
+            )
         )
-        return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
 
-    def visit_Await(self, node: ast.Await) -> ast.expr:
-        node.value = self.visit(node.value)
-        return self._lift(node)
+    def visit(self, node: "ast.expr | None") -> "ast.expr | None":
+        if not _stops(node):
+            return node
+        if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
+            node.value = self.visit(node.value)
+            return self.lift(node)
+        if isinstance(node, ast.BoolOp):
+            held = self._name()
 
-    def visit_YieldFrom(self, node: ast.YieldFrom) -> ast.expr:
-        node.value = self.visit(node.value)
-        return self._lift(node)
-
-    def _refuse_inside(self, node: ast.AST, where: str) -> None:
-        for inner in ast.walk(node):
-            if isinstance(inner, (ast.Await, ast.YieldFrom)):
-                raise GeneratorRewriteError(
-                    inner, f"an `await` inside {where}"
+            def reach(at: int) -> None:
+                self._put(held, self.visit(node.values[at]))
+                if at + 1 == len(node.values):
+                    return
+                test: ast.expr = ast.copy_location(
+                    ast.Name(id=held, ctx=ast.Load()), node
                 )
+                if isinstance(node.op, ast.Or):
+                    test = ast.copy_location(
+                        ast.UnaryOp(op=ast.Not(), operand=test), node
+                    )
+                self._choice(test, self._aside(lambda: reach(at + 1)), [])
 
-    def visit_BoolOp(self, node: ast.BoolOp) -> ast.AST:
-        for value in node.values[1:]:
-            self._refuse_inside(value, "`and` or `or`, which may not run it")
-        node.values[0] = self.visit(node.values[0])
+            reach(0)
+            return ast.copy_location(ast.Name(id=held, ctx=ast.Load()), node)
+        if isinstance(node, ast.IfExp):
+            test = self.visit(node.test)
+            held = self._name()
+            arms = [
+                self._aside(lambda arm=arm: self._put(held, self.visit(arm)))
+                for arm in (node.body, node.orelse)
+            ]
+            self._choice(test, *arms)
+            return ast.copy_location(ast.Name(id=held, ctx=ast.Load()), node)
+        parts = self._parts(node)
+        last = max(
+            index for index, (owner, field) in enumerate(parts)
+            if _stops(self._read(owner, field))
+        )
+        for index, (owner, field) in enumerate(parts[: last + 1]):
+            part = self._read(owner, field)
+            if part is None:
+                continue
+            part = self.visit(part)
+            if index < last:
+                part = self.settled(part)
+            if isinstance(field, int):
+                owner[field] = part
+            else:
+                setattr(owner, field, part)
         return node
 
-    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
-        for arm in (node.body, node.orelse):
-            self._refuse_inside(arm, "an `a if c else b` arm")
-        node.test = self.visit(node.test)
-        return node
+    @staticmethod
+    def _read(owner, field):
+        return owner[field] if isinstance(field, int) else getattr(owner, field)
 
-    def visit_ListComp(self, node):
-        self._refuse_inside(node, "a comprehension")
-        return node
+    def _parts(self, node: ast.expr) -> list:
+        """What this expression is made of, in the order it is worked out."""
 
-    visit_SetComp = visit_ListComp
-    visit_DictComp = visit_ListComp
-    visit_GeneratorExp = visit_ListComp
-
-    def visit_FunctionDef(self, node):
-        return node
-
-    visit_AsyncFunctionDef = visit_FunctionDef
-    visit_Lambda = visit_FunctionDef
-    visit_ClassDef = visit_FunctionDef
+        if isinstance(node, ast.BinOp):
+            return [(node, "left"), (node, "right")]
+        if isinstance(node, ast.UnaryOp):
+            return [(node, "operand")]
+        if isinstance(node, ast.Compare):
+            for later in node.comparators[1:]:
+                if _stops(later):
+                    raise GeneratorRewriteError(
+                        later,
+                        "an `await` or a `yield` past the first comparison of "
+                        "a chain, which may not reach it",
+                    )
+            return [(node, "left"), (node.comparators, 0)]
+        if isinstance(node, ast.Call):
+            return [
+                (node, "func"),
+                *((node.args, index) for index in range(len(node.args))),
+                *((one, "value") for one in node.keywords),
+            ]
+        if isinstance(
+            node, (ast.Attribute, ast.Starred, ast.NamedExpr)
+        ):
+            return [(node, "value")]
+        if isinstance(node, ast.FormattedValue):
+            return [(node, "value"), (node, "format_spec")]
+        if isinstance(node, ast.JoinedStr):
+            return [(node.values, index) for index in range(len(node.values))]
+        if isinstance(node, ast.Subscript):
+            return [(node, "value"), (node, "slice")]
+        if isinstance(node, ast.Slice):
+            return [(node, "lower"), (node, "upper"), (node, "step")]
+        if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return [(node.elts, index) for index in range(len(node.elts))]
+        if isinstance(node, ast.Dict):
+            return [
+                pair
+                for index in range(len(node.values))
+                for pair in ((node.keys, index), (node.values, index))
+            ]
+        if isinstance(
+            node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            raise GeneratorRewriteError(node, "an `await` inside a comprehension")
+        raise GeneratorRewriteError(
+            node, f"an `await` or a `yield` inside a `{type(node).__name__}`"
+        )
 
 
 #: The bodies a compound statement holds, which are hoisted in their own right.
@@ -230,106 +332,162 @@ _NESTED = ("body", "orelse", "finalbody")
 def _hoist(body: list[ast.stmt]) -> list[ast.stmt]:
     """Lift awaits out of each statement, and out of the bodies it holds.
 
-    A `while` test is left alone and refused if it awaits: the test runs again
-    on every turn of the loop, and a value hoisted in front of the loop would
-    be computed once. That is a different program, so it is not written.
+    A `while` test runs again on every turn of the loop, so one that waits
+    moves inside: `while True:` with the test taken at the top, and its `else`
+    in front of the `break` that a false one means.
     """
 
     out: list[ast.stmt] = []
     for statement in body:
-        if isinstance(statement, ast.While):
-            hoister = _Hoister()
-            hoister._refuse_inside(statement.test, "a `while` condition")
+        if isinstance(
+            statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            out.append(statement)
+            continue
+        if isinstance(statement, ast.While) and _stops(statement.test):
+            statement = ast.fix_missing_locations(
+                ast.copy_location(
+                    ast.While(
+                        test=ast.Constant(value=True),
+                        body=[
+                            ast.If(
+                                test=ast.UnaryOp(
+                                    op=ast.Not(), operand=statement.test
+                                ),
+                                body=[*statement.orelse, ast.Break()],
+                                orelse=[],
+                            ),
+                            *statement.body,
+                        ],
+                        orelse=[],
+                    ),
+                    statement,
+                )
+            )
         for field in _NESTED:
             held = getattr(statement, field, None)
             if isinstance(held, list) and held and isinstance(held[0], ast.stmt):
                 setattr(statement, field, _hoist(held))
-        if isinstance(statement, ast.Try):
-            for handler in statement.handlers:
-                handler.body = _hoist(handler.body)
+        for handler in getattr(statement, "handlers", ()):
+            handler.body = _hoist(handler.body)
+        for case in getattr(statement, "cases", ()):
+            case.body = _hoist(case.body)
         hoister = _Hoister()
-        if isinstance(
-            statement,
-            (ast.Expr, ast.Assign, ast.AugAssign, ast.Return, ast.If, ast.For),
-        ):
-            # The statement's own expression - an `if` test, a `for` iterable,
-            # the value of an assignment. The bodies were done above.
-            rebuilt = _hoist_head(statement, hoister)
-        else:
-            rebuilt = statement
+        rebuilt = _hoist_head(statement, hoister)
         out.extend(hoister.lifted)
-        out.append(rebuilt)
+        out.extend(rebuilt)
     return out
 
 
-def _hoist_head(statement: ast.stmt, hoister: "_Hoister") -> ast.stmt:
+def _hoist_head(statement: ast.stmt, hoister: "_Hoister") -> list[ast.stmt]:
     """Hoist out of a statement's own expression, leaving its bodies alone."""
 
-    if isinstance(statement, ast.If):
+    waits = (ast.Await, ast.Yield, ast.YieldFrom)
+    if isinstance(statement, (ast.If, ast.While)):
         statement.test = hoister.visit(statement.test)
     elif isinstance(statement, ast.For):
         statement.iter = hoister.visit(statement.iter)
-    elif isinstance(statement, ast.Return):
-        if statement.value is not None:
-            statement.value = hoister.visit(statement.value)
+    elif isinstance(statement, ast.Match):
+        statement.subject = hoister.visit(statement.subject)
+    elif isinstance(statement, ast.With):
+        statement.items[0].context_expr = hoister.visit(
+            statement.items[0].context_expr
+        )
+    elif isinstance(statement, ast.Raise):
+        if _stops(statement.cause):
+            statement.exc = hoister.settled(hoister.visit(statement.exc))
+        statement.exc = hoister.visit(statement.exc)
+        statement.cause = hoister.visit(statement.cause)
+    elif isinstance(statement, ast.Assert):
+        statement.test = hoister.visit(statement.test)
     elif isinstance(statement, ast.AugAssign):
-        statement.value = hoister.visit(statement.value)
-    else:
-        statement.value = hoister.visit(statement.value)
-    return statement
+        if not _stops(statement.value) and not _stops(statement.target):
+            return [statement]
+        # What is there now is read before the wait, and written after.
+        target = statement.target
+        if isinstance(target, ast.Name):
+            statement.value = hoister.visit(statement.value)
+            return [statement]
+        target.value = hoister.settled(hoister.visit(target.value))
+        if isinstance(target, ast.Subscript):
+            target.slice = hoister.settled(hoister.visit(target.slice))
+        now = copy.deepcopy(target)
+        now.ctx = ast.Load()
+        held = hoister.lift(now)
+        added = hoister.visit(statement.value)
+        place = ast.Name(id=held.id, ctx=ast.Store())
+        return [
+            ast.fix_missing_locations(ast.copy_location(one, statement))
+            for one in (
+                ast.AugAssign(target=place, op=statement.op, value=added),
+                ast.Assign(targets=[target], value=held),
+            )
+        ]
+    elif isinstance(statement, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)):
+        value = statement.value
+        targets = (
+            statement.targets if isinstance(statement, ast.Assign)
+            else [statement.target] if isinstance(statement, ast.AnnAssign)
+            else []
+        )
+        placed = any(_stops(target) for target in targets)
+        if (
+            isinstance(value, waits)
+            and not placed
+            and (
+                isinstance(statement, ast.Expr)
+                or isinstance(statement, ast.Assign)
+                and len(targets) == 1
+                and (
+                    isinstance(targets[0], ast.Name)
+                    or not isinstance(value, ast.Yield)
+                )
+            )
+        ):
+            # A shape the machine takes as it is.
+            value.value = hoister.visit(value.value)
+        else:
+            statement.value = hoister.visit(value)
+        if placed:
+            statement.value = hoister.settled(statement.value)
+            for target in targets:
+                if isinstance(target, (ast.Attribute, ast.Subscript)):
+                    target.value = hoister.settled(hoister.visit(target.value))
+                    if isinstance(target, ast.Subscript):
+                        target.slice = hoister.visit(target.slice)
+                elif _stops(target):
+                    raise GeneratorRewriteError(
+                        target, "an `await` in one of several places assigned to"
+                    )
+    return [statement]
 
 
 class _DelegationRewriter(ast.NodeTransformer):
-    """Write `yield from` out as the loop the language defines it to be.
+    """Say what each `await` and `yield from` waits on.
 
-    PEP 380 gives `yield from` a formal expansion in terms of `yield`, `next`,
-    `send`, `throw` and `close`, and that expansion is ordinary Python - so it
-    is written out here and the state machine never has to know delegation
-    exists.
-
-    `await x` is the same expansion over `x.__await__()`, which is what the
-    language says an `await` of an object with `__await__` means.
+    `yield from x` waits on `iter(x)`, and `await x` on what `x.__await__()`
+    answers with. Past that they are the same thing, and the machine takes
+    both as a `yield from`.
     """
 
-    def __init__(self) -> None:
-        self.count = 0
+    def _source(self, value: ast.expr) -> ast.expr:
+        if isinstance(value, ast.Await):
+            asked: ast.expr = ast.Name(id="_py2bin_awaiting", ctx=ast.Load())
+        else:
+            asked = _builtin("iter")
+        call = ast.Call(func=asked, args=[value.value], keywords=[])
+        return ast.fix_missing_locations(
+            ast.copy_location(ast.YieldFrom(value=call), value)
+        )
 
-    def _expand(self, source: ast.expr, target: ast.expr | None) -> list[ast.stmt]:
-        self.count += 1
-        name = self.count
-        body = ast.parse(_DELEGATION.format(n=name)).body
-        # The first statement is `_i = iter(_src)`; give it the real source.
-        body[0].value.args[0] = source
-        if target is not None:
-            body.append(
-                ast.Assign(
-                    targets=[target],
-                    value=ast.Name(id=f"_py2bin_r{name}", ctx=ast.Load()),
-                )
-            )
-        return body
+    def _whole(self, node):
+        if isinstance(node.value, (ast.YieldFrom, ast.Await)):
+            node.value = self._source(node.value)
+            return node
+        return self.generic_visit(node)
 
-    def visit_Expr(self, node: ast.Expr) -> ast.stmt | list[ast.stmt]:
-        inner = node.value
-        if isinstance(inner, ast.YieldFrom):
-            return self._expand(inner.value, None)
-        if isinstance(inner, ast.Await):
-            return self._expand(_awaited(inner.value), None)
-        self.generic_visit(node)
-        return node
-
-    def visit_Assign(self, node: ast.Assign) -> ast.stmt | list[ast.stmt]:
-        if isinstance(node.value, (ast.YieldFrom, ast.Await)) and len(
-            node.targets
-        ) == 1:
-            source = (
-                node.value.value
-                if isinstance(node.value, ast.YieldFrom)
-                else _awaited(node.value.value)
-            )
-            return self._expand(source, node.targets[0])
-        self.generic_visit(node)
-        return node
+    visit_Expr = _whole
+    visit_Assign = _whole
 
     def visit_YieldFrom(self, node: ast.YieldFrom) -> ast.AST:
         raise GeneratorRewriteError(
@@ -347,53 +505,6 @@ class _DelegationRewriter(ast.NodeTransformer):
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef
     visit_ClassDef = visit_FunctionDef
-
-
-class _CleanupBeforeExit(ast.NodeTransformer):
-    """Run a `finally` before a `break` or `continue` that leaves past it.
-
-    Those jump straight to the loop's own blocks, going round the block that
-    holds the cleanup - so it would simply not run. A copy of it is put
-    immediately before the jump instead, which is what the jump would have
-    reached had it gone the ordinary way.
-
-    A loop written inside the protected region is left alone: a `break` there
-    belongs to that loop and never leaves the region at all. So is a nested
-    function, whose loops are its own.
-    """
-
-    def __init__(self, cleanup: "list[ast.stmt]"):
-        self.cleanup = cleanup
-
-    def visit_For(self, node):
-        return node
-
-    visit_While = visit_For
-
-    def visit_FunctionDef(self, node):
-        return node
-
-    visit_AsyncFunctionDef = visit_FunctionDef
-    visit_Lambda = visit_FunctionDef
-
-    def _leave(self, node):
-        return [*(copy.deepcopy(item) for item in self.cleanup), node]
-
-    def visit_Break(self, node):
-        return self._leave(node)
-
-    def visit_Continue(self, node):
-        return self._leave(node)
-
-
-def _awaited(value: ast.expr) -> ast.expr:
-    """`x` becomes `x.__await__()`, which is what awaiting it means."""
-
-    return ast.Call(
-        func=ast.Attribute(value=value, attr="__await__", ctx=ast.Load()),
-        args=[],
-        keywords=[],
-    )
 
 
 def _yields(node: ast.AST) -> bool:
@@ -423,26 +534,195 @@ def _yields(node: ast.AST) -> bool:
     return False
 
 
-class _ReturnRewriter(ast.NodeTransformer):
-    """Turn `return` into the end of the iteration.
+class _Leave(ast.stmt):
+    """A `break` or a `continue` of a loop that has been cut into blocks.
 
-    A bare `return` in a generator means "stop", and left as written it becomes
-    `return None` out of `__next__` - which the iterator protocol reads as
-    *yielding* None, forever. It has to raise StopIteration instead, and that
-    is true wherever it appears, including inside a statement that does not
-    yield and is otherwise copied across unchanged.
+    `target` is the block it goes to and `depth` how many `try`s were around
+    the loop: every one deeper than that is left on the way, and its cleanup
+    runs first.
+    """
+
+    _fields = ()
+    target = -1
+    depth = 0
+
+
+class _Departures(ast.NodeTransformer):
+    """Turn each way out of a statement copied across whole into a jump.
+
+    The statement does not suspend, so it stays as written - inside the
+    machine's dispatch loop, where a `return` would answer from `__next__`
+    and a jump is what is meant.
     """
 
     def __init__(self, machine: "_Machine") -> None:
         self.machine = machine
+        self.inside = 0
+        self.guarded = 0
 
     def visit_Return(self, node: ast.Return) -> list[ast.stmt]:
         return [
             ast.copy_location(part, node)
-            for part in self.machine._stop(node.value)
+            for part in self.machine._answer(
+                node.value, self.inside > 0, self.guarded > 0
+            )
         ]
 
+    def visit__Leave(self, node: _Leave) -> list[ast.stmt]:
+        return [
+            ast.copy_location(part, node)
+            for part in self.machine._depart(node.target, node.depth)
+        ]
+
+    def _loop(self, node):
+        self.inside += 1
+        self.generic_visit(node)
+        self.inside -= 1
+        return node
+
+    visit_For = _loop
+    visit_While = _loop
+
+    def _guard(self, node):
+        self.guarded += 1
+        self.generic_visit(node)
+        self.guarded -= 1
+        return node
+
+    visit_Try = _guard
+    visit_TryStar = _guard
+    visit_With = _guard
+
     def visit_FunctionDef(self, node):  # a nested function's return is its own
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
+
+
+class _Matches(ast.NodeTransformer):
+    """Cut a `match` that suspends.
+
+    A case holding a `yield` cannot be cut inside the `match`, so the `match`
+    only says which case it was and an `if` on that runs the body. A guard
+    holding one ends the `match` at its case: the guard is asked after it,
+    and where it says no a second `match` goes on with the cases below.
+    """
+
+    def __init__(self, guards: bool = False) -> None:
+        # Those whose guard suspends are cut first of all, so that the guard
+        # is a statement's by the time expressions are taken apart.
+        self.guards = guards
+        self.count = 0
+
+    def visit_Match(self, node: ast.Match) -> "ast.stmt | list[ast.stmt]":
+        self.generic_visit(node)
+        asked = [
+            number
+            for number, case in enumerate(node.cases, 1)
+            if self.guards and _stops(case.guard)
+        ]
+        if not asked and (
+            self.guards
+            or not any(_yields(one) for case in node.cases for one in case.body)
+        ):
+            return node
+        self.count += 1
+        which = f"_py2bin_{'asked' if self.guards else 'case'}{self.count}"
+        chain: list[ast.stmt] = []
+        for number, case in reversed(list(enumerate(node.cases, 1))):
+            chain = [
+                ast.If(
+                    test=ast.Compare(
+                        left=ast.Name(id=which, ctx=ast.Load()),
+                        ops=[ast.Eq()],
+                        comparators=[ast.Constant(value=number)],
+                    ),
+                    body=case.body,
+                    orelse=chain,
+                )
+            ]
+            case.body = [
+                ast.Assign(
+                    targets=[ast.Name(id=which, ctx=ast.Store())],
+                    value=ast.Constant(value=number),
+                )
+            ]
+        start = ast.Assign(
+            targets=[ast.Name(id=which, ctx=ast.Store())],
+            value=ast.Constant(value=0),
+        )
+        tried: "list[ast.stmt]" = [node]
+        if asked:
+            subject = f"_py2bin_subject{self.count}"
+
+            def named(name: str, value: ast.expr) -> ast.stmt:
+                return ast.Assign(
+                    targets=[ast.Name(id=name, ctx=ast.Store())], value=value
+                )
+
+            def it_is(number: int) -> ast.expr:
+                return ast.Compare(
+                    left=ast.Name(id=which, ctx=ast.Load()),
+                    ops=[ast.Eq()],
+                    comparators=[ast.Constant(value=number)],
+                )
+
+            def from_case(first: int) -> "list[ast.stmt]":
+                """The cases from this one on, cut after the next such guard."""
+
+                last = next((one for one in asked if one >= first), None)
+                upto = last if last is not None else len(node.cases)
+                part = ast.Match(
+                    subject=ast.Name(id=subject, ctx=ast.Load()),
+                    cases=node.cases[first - 1 : upto],
+                )
+                if last is None:
+                    return [part]
+                guard, node.cases[last - 1].guard = node.cases[last - 1].guard, None
+                made: "list[ast.stmt]" = [part]
+                if last == len(node.cases):
+                    # Nothing is tried after this one, so Python has let go
+                    # of the subject by the time the guard is asked.
+                    made.append(
+                        ast.If(
+                            test=it_is(last),
+                            body=[named(subject, ast.Constant(value=None))],
+                            orelse=[],
+                        )
+                    )
+                made.append(
+                    ast.If(
+                        test=it_is(last),
+                        body=[
+                            ast.If(
+                                test=ast.UnaryOp(op=ast.Not(), operand=guard),
+                                body=[named(which, ast.Constant(value=0))],
+                                orelse=[],
+                            )
+                        ],
+                        orelse=[],
+                    )
+                )
+                if last < len(node.cases):
+                    made.append(
+                        ast.If(test=it_is(0), body=from_case(last + 1), orelse=[])
+                    )
+                return made
+
+            tried = [
+                named(subject, node.subject),
+                *from_case(1),
+                # Let go of before a case's body runs, as Python does.
+                named(subject, ast.Constant(value=None)),
+            ]
+        return [
+            ast.fix_missing_locations(ast.copy_location(one, node))
+            for one in (start, *tried, *chain)
+        ]
+
+    def visit_FunctionDef(self, node):
         return node
 
     visit_AsyncFunctionDef = visit_FunctionDef
@@ -463,24 +743,36 @@ class _ExitRewriter(ast.NodeTransformer):
     it. That is why this does not simply walk the whole subtree.
     """
 
-    def __init__(self, machine: "_Machine", test: int, after: int) -> None:
-        self.machine = machine
+    def __init__(self, depth: int, test: int, after: int) -> None:
+        self.depth = depth
         self.test = test
         self.after = after
 
-    def visit_Break(self, node: ast.Break) -> list[ast.stmt]:
-        return [ast.copy_location(part, node) for part in self.machine._goto(self.after)]
+    def _to(self, block: int, node: ast.stmt) -> ast.stmt:
+        leaving = _Leave()
+        leaving.target = block
+        leaving.depth = self.depth
+        return ast.copy_location(leaving, node)
 
-    def visit_Continue(self, node: ast.Continue) -> list[ast.stmt]:
-        return [ast.copy_location(part, node) for part in self.machine._goto(self.test)]
+    def visit_Break(self, node: ast.Break) -> ast.stmt:
+        return self._to(self.after, node)
+
+    def visit_Continue(self, node: ast.Continue) -> ast.stmt:
+        return self._to(self.test, node)
 
     def visit_For(self, node):
+        # Its `else` is outside it: a `break` there is this loop's.
+        node.orelse = [self.visit(one) for one in node.orelse]
         return node
 
     visit_While = visit_For
-    visit_FunctionDef = visit_For
-    visit_Lambda = visit_For
-    visit_ClassDef = visit_For
+
+    def visit_FunctionDef(self, node):
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
 
 
 class _Machine:
@@ -500,26 +792,28 @@ class _Machine:
         #: Every name the body binds, which becomes an attribute.
         self.names: set[str] = set()
         self.loops = 0
+        #: The block that ends the iteration with what `ANSWER` holds, once
+        #: something needs one.
+        self.finish = -1
+        #: Whether a `return` was left inside a loop that was copied whole,
+        #: which answers `ABSENT` and has the machine go round again.
+        self.goes_round = False
+        #: Whether anything here has to run if the generator is dropped.
+        self.watches = False
 
     # --- helpers that build the small AST pieces ------------------------
 
     def _self(self, attribute: str, store: bool = False) -> ast.Attribute:
         return ast.Attribute(
             value=ast.Name(id="self", ctx=ast.Load()),
-            attr=attribute,
+            attr=_slot(attribute),
             ctx=ast.Store() if store else ast.Load(),
         )
 
     def _goto(self, block: int) -> list[ast.stmt]:
         """Set the next block and go round the dispatch loop again."""
 
-        return [
-            ast.Assign(
-                targets=[self._self(STATE, store=True)],
-                value=ast.Constant(value=block),
-            ),
-            ast.Continue(),
-        ]
+        return [_jump(ast.Constant(value=block)), ast.Continue()]
 
     def _stop(self, value: ast.expr | None = None) -> list[ast.stmt]:
         """End the iteration, carrying a return value if there was one.
@@ -528,20 +822,89 @@ class _Machine:
         what `yield from` answers with, which is the only way to see it.
         """
 
-        return [
-            ast.Assign(
-                targets=[self._self(STATE, store=True)],
-                value=ast.Constant(value=-1),
-            ),
-            ast.Raise(
-                exc=ast.Call(
-                    func=ast.Name(id="StopIteration", ctx=ast.Load()),
-                    args=[] if value is None else [value],
-                    keywords=[],
-                ),
-                cause=None,
-            ),
+        ended = ast.parse(
+            f"{_OUT} = None\n"
+            f"self.{STATE} = -1\n"
+            f"raise StopIteration({_OUT})\n"
+        ).body
+        # Worked out first: what goes wrong in it goes wrong in the body.
+        if value is None:
+            del ended[0]
+        else:
+            ended[0].value = value
+        raised = ended[-1]
+        raised.exc = (
+            _builtin("StopIteration")
+            if value is None
+            else ast.Call(
+                func=_builtin("StopIteration"), args=raised.exc.args, keywords=[]
+            )
+        )
+        return ended
+
+    def _wait(self, value: "ast.expr | None", resume: int) -> list[ast.stmt]:
+        """Hand `value` out, and be resumed at that block."""
+
+        out = ast.parse(
+            f"{_OUT} = None\nself.{STATE} = {resume}\nreturn {_OUT}\n"
+        ).body
+        if value is not None:
+            out[0].value = value
+        return out
+
+    def _set(self, attribute: str, value: ast.expr) -> ast.stmt:
+        return ast.Assign(targets=[self._self(attribute, store=True)], value=value)
+
+    def _depart(self, target: int, depth: int) -> list[ast.stmt]:
+        """Go to a block outside some of the `try`s around this one.
+
+        Each `finally` on the way runs first, innermost first: it is left
+        `ABSENT` where it looks for an exception to put back, and told where
+        to go on to.
+        """
+
+        through = [
+            entry for entry in reversed(self.region[depth:]) if entry[2]
         ]
+        jumps: list[ast.stmt] = []
+        for index, (_handlers, _entries, _cleanup, leave, pending) in enumerate(
+            through
+        ):
+            onward = through[index + 1][3] if index + 1 < len(through) else target
+            jumps.append(self._set(pending, self._self(ABSENT)))
+            jumps.append(
+                self._set(_onward(leave), ast.Constant(value=onward))
+            )
+        return jumps + self._goto(through[0][3] if through else target)
+
+    def _answer(
+        self, value: "ast.expr | None", inside: bool, guarded: bool
+    ) -> list[ast.stmt]:
+        """`return value`, from inside whatever is around it here.
+
+        Ending the iteration raises `StopIteration`, and nothing the program
+        wrote may see that: raised where the `return` stands, it was caught
+        by the program's own `except Exception` and handed to a manager's
+        `__exit__` as though the body had failed.
+        """
+
+        if not self.region and not guarded:
+            return self._stop(value)
+        if self.finish < 0:
+            self.blocks.append(self._stop(self._self(ANSWER)))
+            self.guards.append([])
+            self.finish = len(self.blocks) - 1
+        jump = [
+            self._set(ANSWER, value or ast.Constant(value=None)),
+            *self._depart(self.finish, 0),
+        ]
+        if inside:
+            self.goes_round = True
+            jump[-2:] = [
+                self._set(STATE, jump[-2].value),
+                ast.Return(value=self._self(ABSENT)),
+            ]
+        return jump
 
     def _new_block(self) -> int:
         self.blocks.append([])
@@ -551,8 +914,6 @@ class _Machine:
     # --- the cut itself ---------------------------------------------------
 
     def build(self) -> None:
-        # Every `return` first, wherever it sits, so that the cut below never
-        # meets one and no copied statement carries one through.
         # One pass at a time, each over a flat list: a rewriter that answers
         # with several statements cannot be fed to the next one directly.
         def pass_over(body: list[ast.stmt], rewriter) -> list[ast.stmt]:
@@ -562,9 +923,9 @@ class _Machine:
                 out.extend(replaced if isinstance(replaced, list) else [replaced])
             return out
 
-        body = _hoist(self.function.body)
+        body = _hoist(pass_over(self.function.body, _Matches(guards=True)))
         body = pass_over(body, _DelegationRewriter())
-        body = pass_over(body, _ReturnRewriter(self))
+        body = pass_over(body, _Matches())
         first = self._new_block()
         end = self._emit(body, first)
         self.blocks[end].extend(self._stop())
@@ -583,24 +944,56 @@ class _Machine:
                 f"an `{type(statement).__name__[5:].lower()}` needs the "
                 "asynchronous iteration protocol",
             )
+        if isinstance(statement, _Leave):
+            self.blocks[block].extend(
+                self._depart(statement.target, statement.depth)
+            )
+            return self._new_block()
+        if isinstance(statement, ast.Return):
+            self.blocks[block].extend(self._answer(statement.value, False, False))
+            return self._new_block()
         if not _yields(statement):
+            statement = _Departures(self).visit(statement)
             # Nothing suspends inside it, so it stays exactly as written -
             # only its names are rewritten to attributes, which happens later.
             self.blocks[block].append(statement)
             self._collect(statement)
             return block
+        if isinstance(statement, (ast.Expr, ast.Assign)) and isinstance(
+            statement.value, ast.YieldFrom
+        ):
+            # One block that comes back to itself: it hands the step on, and
+            # while there is something to wait for it hands out what came.
+            step = self._new_block()
+            self.blocks[block].append(self._set(WAITS, statement.value.value))
+            self.blocks[block].extend(
+                ast.parse(f"{SENT} = None\n{THROWN} = None\n").body
+            )
+            self.blocks[block].extend(self._goto(step))
+            self.blocks[step].extend(
+                ast.parse(
+                    f"{_OUT} = _py2bin_onward(self, {SENT}, {THROWN})\n"
+                    f"if self.{WAITS} is not None:\n"
+                    f"    self.{STATE} = {step}\n"
+                    f"    return {_OUT}\n"
+                ).body
+            )
+            if isinstance(statement, ast.Assign):
+                kept = ast.copy_location(
+                    ast.Assign(
+                        targets=statement.targets,
+                        value=ast.Name(id=_OUT, ctx=ast.Load()),
+                    ),
+                    statement,
+                )
+                self.blocks[step].append(kept)
+                self._collect(kept)
+            # Nothing is held past the wait that the program does not hold.
+            self.blocks[step].extend(ast.parse(f"{_OUT} = None").body)
+            return step
         if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Yield):
             resume = self._new_block()
-            value = statement.value.value or ast.Constant(value=None)
-            self.blocks[block].extend(
-                [
-                    ast.Assign(
-                        targets=[self._self(STATE, store=True)],
-                        value=ast.Constant(value=resume),
-                    ),
-                    ast.Return(value=value),
-                ]
-            )
+            self.blocks[block].extend(self._wait(statement.value.value, resume))
             # A `yield` whose value nobody wanted still suspends, so `throw`
             # has to be able to reach it - the block a resume lands in is
             # wrapped in whatever `try` surrounded the `yield`, which is what
@@ -619,16 +1012,7 @@ class _Machine:
             target = statement.targets[0].id
             self.names.add(target)
             resume = self._new_block()
-            value = statement.value.value or ast.Constant(value=None)
-            self.blocks[block].extend(
-                [
-                    ast.Assign(
-                        targets=[self._self(STATE, store=True)],
-                        value=ast.Constant(value=resume),
-                    ),
-                    ast.Return(value=value),
-                ]
-            )
+            self.blocks[block].extend(self._wait(statement.value.value, resume))
             # `throw` leaves the exception here and resumes; the language
             # says it is raised *at the suspension point*, which is exactly
             # the top of the block a `yield` comes back to.
@@ -637,7 +1021,7 @@ class _Machine:
             self.blocks[resume].append(
                 ast.Assign(
                     targets=[self._self(target, store=True)],
-                    value=self._self(SENT),
+                    value=ast.Name(id=SENT, ctx=ast.Load()),
                 )
             )
             return resume
@@ -659,35 +1043,33 @@ class _Machine:
                 )
             return after
         if isinstance(statement, ast.While):
-            if statement.orelse:
-                raise GeneratorRewriteError(
-                    statement, "a `while ... else` containing `yield`"
-                )
             test = self._new_block()
             body = self._new_block()
             after = self._new_block()
+            over = self._new_block() if statement.orelse else after
             self.blocks[block].extend(self._goto(test))
             self.blocks[test].append(
                 ast.If(
                     test=statement.test,
                     body=self._goto(body),
-                    orelse=self._goto(after),
+                    orelse=self._goto(over),
                 )
             )
             self.blocks[
                 self._emit(self._exits(statement.body, test, after), body)
             ].extend(self._goto(test))
+            if statement.orelse:
+                self.blocks[self._emit(statement.orelse, over)].extend(
+                    self._goto(after)
+                )
             return after
         if isinstance(statement, ast.For):
-            if statement.orelse:
-                raise GeneratorRewriteError(
-                    statement, "a `for ... else` containing `yield`"
-                )
             if not isinstance(
-                statement.target, (ast.Name, ast.Subscript, ast.Tuple, ast.List)
+                statement.target,
+                (ast.Name, ast.Subscript, ast.Attribute, ast.Tuple, ast.List),
             ):
                 raise GeneratorRewriteError(
-                    statement, "a `for` over an attribute target containing `yield`"
+                    statement, "a `for` over this target containing `yield`"
                 )
             # Desugared to a while over an explicit iterator, because the
             # iterator has to outlive the suspension and a `for` keeps it
@@ -714,11 +1096,17 @@ class _Machine:
             test = self._new_block()
             body = self._new_block()
             after = self._new_block()
+            over = self._new_block() if statement.orelse else after
+            # However the loop ends, what it walked is let go of there: a
+            # generator left by a `break` runs its `finally` at that moment.
+            self.blocks[after].extend(
+                self._set(one, ast.Constant(value=None)) for one in (probe, holder)
+            )
             self.blocks[block].append(
                 ast.Assign(
                     targets=[self._self(holder, store=True)],
                     value=ast.Call(
-                        func=ast.Name(id="iter", ctx=ast.Load()),
+                        func=_builtin("iter"),
                         args=[statement.iter],
                         keywords=[],
                     ),
@@ -731,7 +1119,7 @@ class _Machine:
                 ast.Assign(
                     targets=[self._self(probe, store=True)],
                     value=ast.Call(
-                        func=ast.Name(id="next", ctx=ast.Load()),
+                        func=_builtin("next"),
                         args=[
                             self._self(holder),
                             ast.Attribute(
@@ -757,7 +1145,7 @@ class _Machine:
                             )
                         ],
                     ),
-                    body=self._goto(after),
+                    body=self._goto(over),
                     orelse=self._goto(body),
                 )
             )
@@ -774,27 +1162,35 @@ class _Machine:
             self.blocks[
                 self._emit(self._exits(statement.body, test, after), body)
             ].extend(self._goto(test))
+            if statement.orelse:
+                self.blocks[self._emit(statement.orelse, over)].extend(
+                    self._goto(after)
+                )
             return after
         if isinstance(statement, ast.Try):
-            if statement.orelse:
-                raise GeneratorRewriteError(
-                    statement, "a `try ... else` containing `yield`"
+            self.watches = True
+            if statement.finalbody and statement.handlers:
+                # Two, one in the other, which is what the pair means: the
+                # cleanup runs whatever becomes of a clause, too.
+                inner = ast.copy_location(
+                    ast.Try(
+                        body=statement.body,
+                        handlers=statement.handlers,
+                        orelse=statement.orelse,
+                        finalbody=[],
+                    ),
+                    statement,
+                )
+                statement = ast.copy_location(
+                    ast.Try(
+                        body=[inner],
+                        handlers=[],
+                        orelse=[],
+                        finalbody=statement.finalbody,
+                    ),
+                    statement,
                 )
             cleanup_body = statement.finalbody
-            if cleanup_body:
-                # A `break` or `continue` leaving the region jumps to the
-                # loop's own blocks and would go round the cleanup. A copy of
-                # it runs first instead, which is what the jump would have
-                # reached had it left the ordinary way.
-                through = _CleanupBeforeExit(cleanup_body)
-                statement.body = [
-                    inner
-                    for item in statement.body
-                    for inner in (
-                        lambda got: got if isinstance(got, list) else [got]
-                    )(through.visit(item))
-                ]
-                ast.fix_missing_locations(statement)
             after = self._new_block()
             # One entry block per clause, outside the region: a handler does
             # not guard itself.
@@ -811,6 +1207,7 @@ class _Machine:
                 leave = self._new_block()
                 pending = f"_py2bin_pending{leave}"
                 self.names.add(pending)
+                self.names.add(_onward(leave))
             self.blocks[block].extend(self._goto(body))
             if pending is not None:
                 self.blocks[block].append(
@@ -841,6 +1238,18 @@ class _Machine:
                             comparators=[ast.Constant(value=None)],
                         ),
                         body=[
+                            ast.If(
+                                test=ast.Compare(
+                                    left=ast.Name(id=pending, ctx=ast.Load()),
+                                    ops=[ast.Is()],
+                                    comparators=[self._self(ABSENT)],
+                                ),
+                                body=[
+                                    _jump(self._self(_onward(leave))),
+                                    ast.Continue(),
+                                ],
+                                orelse=[],
+                            ),
                             ast.Raise(
                                 exc=ast.Name(id=pending, ctx=ast.Load()),
                                 cause=None,
@@ -850,6 +1259,11 @@ class _Machine:
                     )
                 )
                 self.blocks[finished].extend(self._goto(after))
+            if statement.orelse:
+                # Outside the clauses: they are not for what goes wrong here.
+                otherwise = self._new_block()
+                self.blocks[end].extend(self._goto(otherwise))
+                end = self._emit(statement.orelse, otherwise)
             self.blocks[end].extend(self._goto(leave))
             for handler, entry in zip(statement.handlers, entries):
                 if handler.name:
@@ -871,13 +1285,16 @@ class _Machine:
                 self.blocks[ending].extend(
                     ast.parse(
                         f"_py2bin_set_handled(self.{_before(entry)})\n"
+                        + (
+                            f"self.{_slot(handler.name)} = None\n"
+                            f"del self.{_slot(handler.name)}\n"
+                            if handler.name
+                            else ""
+                        )
                     ).body
                 )
                 self.blocks[ending].extend(self._goto(leave))
             return after
-        if isinstance(statement, ast.Return):
-            self.blocks[block].extend(self._stop(statement.value))
-            return self._new_block()
         raise GeneratorRewriteError(
             statement,
             f"a `{type(statement).__name__.lower()}` containing `yield`",
@@ -886,7 +1303,7 @@ class _Machine:
     def _exits(self, body: list[ast.stmt], test: int, after: int) -> list[ast.stmt]:
         """Rewrite this loop body's own `break`/`continue` into jumps."""
 
-        rewriter = _ExitRewriter(self, test, after)
+        rewriter = _ExitRewriter(len(self.region), test, after)
         rebuilt: list[ast.stmt] = []
         for statement in body:
             replaced = rewriter.visit(statement)
@@ -899,11 +1316,43 @@ class _Machine:
     def _collect(self, statement: ast.stmt) -> None:
         for node in ast.walk(statement):
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                self.names.add(node.id)
+                if node.id not in (_WHERE, _OUT):
+                    self.names.add(node.id)
             elif isinstance(node, (ast.Yield, ast.YieldFrom)):
                 raise GeneratorRewriteError(
                     node, "a `yield` whose value is used needs `send`"
                 )
+
+
+def _jump(block: ast.expr) -> ast.stmt:
+    return ast.Assign(targets=[ast.Name(id=_WHERE, ctx=ast.Store())], value=block)
+
+
+def _onward(leave: int) -> str:
+    """Where a cleanup goes on to when only a jump is passing through it."""
+
+    return f"_py2bin_onward{leave}"
+
+
+def _caught_on(handler: ast.ExceptHandler, frame: str) -> ast.ExceptHandler:
+    """`except E as name:` where `name` is one of the generator's own.
+
+    Bound where the clause begins and unbound however it ends, as the clause
+    itself does with a plain name.
+    """
+
+    kept = f"{frame}.{_slot(handler.name)}"
+    handler.name = "_py2bin_caught_as"
+    bound, guarded = ast.parse(
+        f"{kept} = _py2bin_caught_as\n"
+        f"try:\n    pass\nfinally:\n    {kept} = None\n    del {kept}\n"
+    ).body
+    for statement in (bound, guarded):
+        for one in ast.walk(statement):
+            ast.copy_location(one, handler)
+    guarded.body = handler.body
+    handler.body = [bound, guarded]
+    return handler
 
 
 class _ToAttributes(ast.NodeTransformer):
@@ -913,6 +1362,8 @@ class _ToAttributes(ast.NodeTransformer):
         self.names = names
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
+        if isinstance(node, _Builtin):
+            return node
         if isinstance(node, _AsWritten):
             return ast.copy_location(ast.Name(id=node.id, ctx=ast.Load()), node)
         if node.id not in self.names:
@@ -920,11 +1371,82 @@ class _ToAttributes(ast.NodeTransformer):
         return ast.copy_location(
             ast.Attribute(
                 value=ast.Name(id="self", ctx=ast.Load()),
-                attr=node.id,
+                attr=_slot(node.id),
                 ctx=node.ctx,
             ),
             node,
         )
+
+    def _capture(self, node):
+        """What a pattern binds is kept where the rest of the names are."""
+
+        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+        self.generic_visit(node)
+        cell = getattr(node, "_py2bin_kept_on", None)
+        if isinstance(cell, ast.AST):
+            node._py2bin_kept_on = self.visit(cell)
+            return node
+        if name in self.names:
+            node._py2bin_kept_on = ("self", _slot(name))
+        return node
+
+    visit_MatchAs = _capture
+    visit_MatchStar = _capture
+    visit_MatchMapping = _capture
+
+    def visit_ExceptHandler(self, node):
+        self.generic_visit(node)
+        return _caught_on(node, "self") if node.name in self.names else node
+
+    def visit_Delete(self, node: ast.Delete) -> ast.AST:
+        # Read first, which says so where there is nothing to delete.
+        read = [
+            ast.Expr(value=ast.Name(id=target.id, ctx=ast.Load()))
+            for target in node.targets
+            if isinstance(target, ast.Name) and target.id in self.names
+        ]
+        self.generic_visit(node)
+        if not read:
+            return node
+        return ast.fix_missing_locations(
+            ast.copy_location(
+                ast.If(
+                    test=ast.Constant(value=True),
+                    body=[*(self.visit(one) for one in read), node],
+                    orelse=[],
+                ),
+                node,
+            )
+        )
+
+    def _comprehension(self, node):
+        """A comprehension's targets are its own, whatever they are called."""
+
+        targets = {
+            name.id
+            for clause in node.generators
+            for name in ast.walk(clause.target)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
+        }
+        node.generators[0].iter = self.visit(node.generators[0].iter)
+        around, self.names = self.names, self.names - targets
+        try:
+            for index, clause in enumerate(node.generators):
+                if index:
+                    clause.iter = self.visit(clause.iter)
+                clause.target = self.visit(clause.target)
+                clause.ifs = [self.visit(test) for test in clause.ifs]
+            for field in ("elt", "key", "value"):
+                if getattr(node, field, None) is not None:
+                    setattr(node, field, self.visit(getattr(node, field)))
+        finally:
+            self.names = around
+        return node
+
+    visit_ListComp = _comprehension
+    visit_SetComp = _comprehension
+    visit_DictComp = _comprehension
+    visit_GeneratorExp = _comprehension
 
     def visit_FunctionDef(self, node):
         """A nested scope keeps its own names - but not what is around it.
@@ -984,7 +1506,9 @@ class _WithRewriter(ast.NodeTransformer):
 
     def visit_With(self, node: ast.With) -> ast.AST:
         self.generic_visit(node)
-        if not _suspends(node.body):
+        if not _suspends(node.body) and not any(
+            _stops(item.context_expr) for item in node.items[1:]
+        ):
             return node  # the ordinary compiler does better with these
         body = node.body
         for item in reversed(node.items):
@@ -1008,10 +1532,6 @@ class _WithRewriter(ast.NodeTransformer):
         `break` there would outlive the loop it belonged to.
         """
         self.generic_visit(node)
-        if node.orelse:
-            raise GeneratorRewriteError(
-                node, "an `async for ... else` containing `yield`"
-            )
         self.count += 1
         iterator = f"_py2bin_aiter{self.count}"
         finished = f"_py2bin_adone{self.count}"
@@ -1036,7 +1556,7 @@ class _WithRewriter(ast.NodeTransformer):
             ],
             handlers=[
                 ast.ExceptHandler(
-                    type=ast.Name(id="StopAsyncIteration", ctx=ast.Load()),
+                    type=_builtin("StopAsyncIteration"),
                     name=None,
                     body=[
                         ast.Assign(
@@ -1074,6 +1594,15 @@ class _WithRewriter(ast.NodeTransformer):
                 ],
                 orelse=[],
             ),
+            ast.Assign(
+                targets=[name(iterator, True)], value=ast.Constant(value=None)
+            ),
+            # A `break` leaves the flag down, and an `else` is for the rest.
+            *(
+                [ast.If(test=name(finished), body=node.orelse, orelse=[])]
+                if node.orelse
+                else []
+            ),
         ]
 
     def _expand(
@@ -1106,7 +1635,7 @@ class _WithRewriter(ast.NodeTransformer):
             )
 
         of_type = ast.Call(
-            func=ast.Name(id="type", ctx=ast.Load()), args=[name(manager)],
+            func=_builtin("type"), args=[name(manager)],
             keywords=[],
         )
         head: list[ast.stmt] = [
@@ -1119,7 +1648,7 @@ class _WithRewriter(ast.NodeTransformer):
         entered = maybe_await(ast.Call(
             func=ast.Attribute(
                 value=ast.Call(
-                    func=ast.Name(id="type", ctx=ast.Load()),
+                    func=_builtin("type"),
                     args=[name(manager)], keywords=[],
                 ),
                 attr=enter_name, ctx=ast.Load(),
@@ -1135,44 +1664,19 @@ class _WithRewriter(ast.NodeTransformer):
         )
 
         nothing = [ast.Constant(value=None)] * 3
-        # A `return` in this machine is signalled by raising StopIteration, so
-        # the handler below sees the frame leaving as though it were a
-        # failure - and hands __aexit__ a StopIteration where CPython passes
-        # None. Told apart here: the machine leaving is a clean exit, and the
-        # exception is put back afterwards so the frame still ends.
-        leaving: list[ast.stmt] = [
-            ast.If(
-                test=ast.Call(
-                    func=ast.Name(id="isinstance", ctx=ast.Load()),
-                    args=[
-                        ast.Name(id=caught, ctx=ast.Load()),
-                        ast.Name(id="StopIteration", ctx=ast.Load()),
-                    ],
-                    keywords=[],
-                ),
-                body=[
-                    ast.Expr(value=call_exit(nothing)),
-                    ast.Raise(
-                        exc=ast.Name(id=caught, ctx=ast.Load()), cause=None
-                    ),
-                ],
-                orelse=[],
-            )
-        ] if awaited else []
         handler = ast.ExceptHandler(
-            type=ast.Name(id="BaseException", ctx=ast.Load()),
+            type=_builtin("BaseException"),
             name=caught,
             body=[
                 ast.Assign(
                     targets=[name(raised, True)], value=ast.Constant(value=True)
                 ),
-                *leaving,
                 ast.If(
                     test=ast.UnaryOp(
                         op=ast.Not(),
                         operand=call_exit([
                             ast.Call(
-                                func=ast.Name(id="type", ctx=ast.Load()),
+                                func=_builtin("type"),
                                 args=[name(caught)], keywords=[],
                             ),
                             name(caught),
@@ -1197,16 +1701,6 @@ class _WithRewriter(ast.NodeTransformer):
                 orelse=[],
             )
         ]
-        if awaited:
-            # The cleanup has to be awaited, and a `finally` that suspends is
-            # exactly what the machine refuses. It does not need one: the
-            # handler already catches everything, so the only way past the try
-            # is with the exception dealt with, and the ordinary exit can just
-            # follow the statement.
-            return head + [
-                ast.Try(body=body, handlers=[handler], orelse=[], finalbody=[]),
-                *cleanup,
-            ]
         return head + [
             ast.Try(body=body, handlers=[handler], orelse=[], finalbody=cleanup)
         ]
@@ -1273,6 +1767,7 @@ def rewrite(
     index: int,
     awaitable: bool = False,
     asynchronous: bool = False,
+    qualified: str = "",
 ) -> tuple[ast.ClassDef, ast.FunctionDef]:
     """The class that runs the generator, and the function that makes one.
 
@@ -1340,15 +1835,23 @@ def rewrite(
     ]
     ast.fix_missing_locations(node)
     _keep_what_statements_bind(node)
+    own = _own_bindings(node)
+    first_line = min(
+        [node.lineno] + [one.lineno for one in node.decorator_list]
+    )
     machine = _Machine(node)
-    machine.names.update(machine_parameters)
     machine.build()
+    # The function's own, and the machine's. What a nested function or a
+    # comprehension binds is theirs, and a name declared `global` nobody's.
+    machine.names = {
+        name for name in machine.names if name.startswith("_py2bin")
+    } | own | set(machine_parameters)
     frame = _frame_name(index)
     reaches = _reach_through_the_frame(node, machine.names, frame)
     _refuse_closures_over_locals(node, machine.names)
     rename = _ToAttributes(machine.names)
-    dispatch: list[ast.stmt] = []
-    for number in reversed(range(len(machine.blocks))):
+    arms: list[list[ast.stmt]] = []
+    for number in range(len(machine.blocks)):
         body = [rename.visit(statement) for statement in machine.blocks[number]] or [
             ast.Pass()
         ]
@@ -1382,7 +1885,7 @@ def rewrite(
                             targets=[
                                 ast.Attribute(
                                     value=ast.Name(id="self", ctx=ast.Load()),
-                                    attr=handler.name,
+                                    attr=_slot(handler.name),
                                     ctx=ast.Store(),
                                 )
                             ],
@@ -1415,29 +1918,40 @@ def rewrite(
                 store.extend(machine._goto(leave))
                 caught.append(
                     ast.ExceptHandler(
-                        type=ast.Name(id="BaseException", ctx=ast.Load()),
+                        type=_builtin("BaseException"),
                         name="_py2bin_caught",
                         body=store,
                     )
                 )
             body = [ast.Try(body=body, handlers=caught, orelse=[], finalbody=[])]
-        dispatch = [
+        for one in body:
+            one._py2bin_alone = True
+        arms.append(body)
+
+    def choose(low: int, high: int) -> list[ast.stmt]:
+        """The block whose number is in this range, halved until it is one.
+
+        One test after another asked as many questions as the body has
+        `yield`s, each inside the last, and a coroutine with a hundred
+        `await`s was nested too deep to translate.
+        """
+
+        if low == high:
+            return arms[low]
+        middle = (low + high) // 2
+        return [
             ast.If(
                 test=ast.Compare(
-                    left=ast.Attribute(
-                        value=ast.Name(id="self", ctx=ast.Load()),
-                        attr=STATE,
-                        ctx=ast.Load(),
-                    ),
-                    ops=[ast.Eq()],
-                    comparators=[ast.Constant(value=number)],
+                    left=ast.Name(id=_WHERE, ctx=ast.Load()),
+                    ops=[ast.LtE()],
+                    comparators=[ast.Constant(value=middle)],
                 ),
-                body=body,
-                orelse=dispatch,
+                body=choose(low, middle),
+                orelse=choose(middle + 1, high),
             )
         ]
-    if not dispatch:
-        dispatch = [ast.Pass()]
+
+    dispatch = choose(0, len(arms) - 1)
     setup: list[ast.stmt] = [
         ast.Assign(
             targets=[
@@ -1465,34 +1979,19 @@ def rewrite(
             # literal asks the program's namespace for nothing.
             value=ast.List(elts=[], ctx=ast.Load()),
         ),
-        ast.Assign(
-            targets=[
-                ast.Attribute(
-                    value=ast.Name(id="self", ctx=ast.Load()),
-                    attr=SENT,
-                    ctx=ast.Store(),
-                )
-            ],
-            value=ast.Constant(value=None),
-        ),
-        ast.Assign(
-            targets=[
-                ast.Attribute(
-                    value=ast.Name(id="self", ctx=ast.Load()),
-                    attr=THROWN,
-                    ctx=ast.Store(),
-                )
-            ],
-            value=ast.Constant(value=None),
-        ),
     ]
+    if asynchronous:
+        setup.append(machine._set("_py2bin_hooked", ast.Constant(value=None)))
     for name in sorted(machine.names):
+        if name not in machine_parameters and not name.startswith("_py2bin"):
+            # Not bound yet, and reading it has to say so.
+            continue
         setup.append(
             ast.Assign(
                 targets=[
                     ast.Attribute(
                         value=ast.Name(id="self", ctx=ast.Load()),
-                        attr=name,
+                        attr=_slot(name),
                         ctx=ast.Store(),
                     )
                 ],
@@ -1506,13 +2005,17 @@ def rewrite(
             )
         )
     class_name = f"_py2bin_gen{index}_{node.name}"
+    kind = _kind(awaitable, asynchronous)
+    called = "<genexpr>" if node.name.startswith("_py2bin_ge") else node.name
+    escaped = ("StopIteration", "StopAsyncIteration")[: 2 if asynchronous else 1]
     made = ast.ClassDef(
         name=class_name,
-        bases=[],
+        bases=[ast.Name(id=_BASES[kind][0], ctx=ast.Load())],
         keywords=[],
         decorator_list=[],
         type_params=[],
         body=[
+            machine_named(called, qualified or called),
             ast.FunctionDef(
                 name="__init__",
                 # The parameters arrive under names of this machine's own
@@ -1617,8 +2120,10 @@ def rewrite(
             # protocol, and it is the same here - the only difference is what
             # a resumed `x = yield` finds waiting for it.
             ast.FunctionDef(
-                name="_py2bin_run",
-                args=_arguments(["self"]),
+                name="_py2bin_turn" if machine.goes_round else "_py2bin_run",
+                args=ast.parse(
+                    f"def _(self, {SENT}=None, {THROWN}=None): pass"
+                ).body[0].args,
                 body=[
                     # What a closure made in this body reads its names
                     # through: this object, under a name no other
@@ -1633,7 +2138,7 @@ def rewrite(
                         if reaches
                         else []
                     ),
-                    *_edges(),
+                    *_edges(kind),
                     # Anything that leaves the machine leaves it finished.
                     # A `yield` is a `return` from here and never comes this
                     # way; an exception the body did not catch does, and
@@ -1648,8 +2153,26 @@ def rewrite(
                             )
                         ],
                         handlers=[
+                            # The machine ends by raising `StopIteration`
+                            # itself, with the state already at the end. One
+                            # out of the program's own text is a mistake in
+                            # it, and Python will not let that pass for the
+                            # end.
+                            *ast.parse(
+                                "try:\n    pass\n"
+                                + "".join(
+                                    f"except {one} as _py2bin_wrong:\n"
+                                    f"    if self.{STATE} == -1:\n"
+                                    f"        raise\n"
+                                    f"    self.{STATE} = -1\n"
+                                    f"    raise RuntimeError("
+                                    f"'{_BASES[kind][1]} raised {one}'"
+                                    f") from _py2bin_wrong\n"
+                                    for one in escaped
+                                )
+                            ).body[0].handlers,
                             ast.ExceptHandler(
-                                type=ast.Name(id="BaseException", ctx=ast.Load()),
+                                type=_builtin("BaseException"),
                                 name=None,
                                 body=[
                                     ast.Assign(
@@ -1676,105 +2199,63 @@ def rewrite(
                 type_params=[],
                 returns=None,
             ),
-            ast.FunctionDef(
-                name="__next__",
-                args=_arguments(["self"]),
-                body=[
-                    ast.Assign(
-                        targets=[
-                            ast.Attribute(
-                                value=ast.Name(id="self", ctx=ast.Load()),
-                                attr=SENT,
-                                ctx=ast.Store(),
-                            )
-                        ],
-                        value=ast.Constant(value=None),
-                    ),
-                    ast.Return(
-                        value=ast.Call(
-                            func=ast.Attribute(
-                                value=ast.Name(id="self", ctx=ast.Load()),
-                                attr="_py2bin_run",
-                                ctx=ast.Load(),
-                            ),
-                            args=[],
-                            keywords=[],
-                        )
-                    ),
-                ],
-                decorator_list=[],
-                type_params=[],
-                returns=None,
+            *(
+                ast.parse(
+                    f"def _py2bin_run(self, {SENT}=None, {THROWN}=None):\n"
+                    f"    _py2bin_item = self._py2bin_turn({SENT}, {THROWN})\n"
+                    f"    while _py2bin_item is self.{ABSENT}:\n"
+                    f"        _py2bin_item = self._py2bin_turn(None, None)\n"
+                    f"    return _py2bin_item\n"
+                ).body
+                if machine.goes_round
+                else []
             ),
-            # `throw` puts the exception where the resume block will find
-            # it; `close` is `throw(GeneratorExit)` and the language's rules
+            *(
+                ast.parse(
+                    f"def __del__(self):\n"
+                    f"    if self.{STATE} > 0:\n"
+                    + (
+                        "        if self._py2bin_hooked:\n"
+                        "            self._py2bin_hooked(self)\n"
+                        if asynchronous
+                        else "        self.close()\n"
+                    )
+                ).body
+                if machine.watches
+                else []
+            ),
+            # A step with nothing sent and nothing thrown, which is what the
+            # machine takes when it is told nothing: no call in between.
+            *ast.parse("__next__ = _py2bin_run\n").body,
+            # `throw` hands the machine the exception to raise where it waits;
+            # `close` is `throw(GeneratorExit)` and the language's rules
             # about what the generator may do with it. Both are written out
             # as Python and compiled like the rest of the class.
             # A generator that has not run yet has nowhere to put what
             # `send` is given: there is no suspended `yield` waiting for it.
             # Python says so; this accepted the value and dropped it.
             *ast.parse(
-                f"def _py2bin_refuse_send(self, _py2bin_value):\n"
-                f"    if self.{STATE} == 0:\n"
-                f"        if _py2bin_value is not None:\n"
+                f"def send(self, _py2bin_value):\n"
+                f"    if _py2bin_value is not None:\n"
+                f"        if self.{STATE} == 0:\n"
                 f"            raise TypeError("
-                f"'can\\'t send non-None value to a just-started generator')\n"
+                f"'can\\'t send non-None value to a just-started {_BASES[kind][1]}')\n"
+                f"    return self._py2bin_run(_py2bin_value, None)\n"
             ).body,
             *ast.parse(
-                f"def throw(self, _py2bin_exc):\n"
-                f"    self.{THROWN} = _py2bin_exc\n"
-                f"    self.{SENT} = None\n"
-                f"    return self._py2bin_run()\n"
+                f"def throw(self, _py2bin_exc, _py2bin_value=None, _py2bin_tb=None):\n"
+                f"    return self._py2bin_run(None, _py2bin_as_thrown("
+                f"_py2bin_exc, _py2bin_value, _py2bin_tb))\n"
                 f"def close(self):\n"
                 f"    try:\n"
                 f"        self.throw(GeneratorExit())\n"
                 f"    except GeneratorExit:\n"
                 f"        return None\n"
-                f"    except StopIteration:\n"
-                f"        return None\n"
-                f"    raise RuntimeError('generator ignored GeneratorExit')\n"
+                f"    except StopIteration as _py2bin_ended:\n"
+                f"        return _py2bin_ended.value\n"
+                f"    raise RuntimeError("
+                f"'{_BASES[kind][1]} ignored GeneratorExit')\n"
             ).body,
-            ast.FunctionDef(
-                name="send",
-                args=_arguments(["self", "value"]),
-                body=[
-                    ast.Expr(
-                        value=ast.Call(
-                            func=ast.Attribute(
-                                value=ast.Name(id="self", ctx=ast.Load()),
-                                attr="_py2bin_refuse_send",
-                                ctx=ast.Load(),
-                            ),
-                            args=[ast.Name(id="value", ctx=ast.Load())],
-                            keywords=[],
-                        )
-                    ),
-                    ast.Assign(
-                        targets=[
-                            ast.Attribute(
-                                value=ast.Name(id="self", ctx=ast.Load()),
-                                attr=SENT,
-                                ctx=ast.Store(),
-                            )
-                        ],
-                        value=ast.Name(id="value", ctx=ast.Load()),
-                    ),
-                    ast.Return(
-                        value=ast.Call(
-                            func=ast.Attribute(
-                                value=ast.Name(id="self", ctx=ast.Load()),
-                                attr="_py2bin_run",
-                                ctx=ast.Load(),
-                            ),
-                            args=[],
-                            keywords=[],
-                        )
-                    ),
-                ],
-                decorator_list=[],
-                type_params=[],
-                returns=None,
-            ),
         ],
     )
     maker = ast.FunctionDef(
@@ -1804,9 +2285,215 @@ def rewrite(
         # `async def` reported every annotation but `return`.
         returns=node.returns,
     )
+    for inner in made.body:
+        # The machine's own methods stand where the function does, not at the
+        # lines of the text they were read from.
+        if getattr(inner, "name", "") not in ("_py2bin_run", "_py2bin_turn"):
+            for one in ast.walk(inner):
+                if isinstance(one, (ast.stmt, ast.expr)):
+                    ast.copy_location(one, node)
     for tree in (made, maker):
         ast.fix_missing_locations(ast.copy_location(tree, node))
+    for inner in made.body:
+        if isinstance(inner, ast.FunctionDef) and inner.name == "_py2bin_run":
+            # Asked for its `__code__`, this answers with the function's.
+            inner._py2bin_describes = (first_line, called, qualified or called)
     return made, maker
+
+
+def _kind(awaitable: bool, asynchronous: bool) -> str:
+    """What Python calls the object such a function makes."""
+
+    if asynchronous:
+        return "async_generator"
+    return "coroutine" if awaitable else "generator"
+
+
+def machine_named(name: str, qualified: str) -> ast.stmt:
+    """What the function was called, for its machine to answer with."""
+
+    return ast.parse(f"_py2bin_named = ({name!r}, {qualified!r})").body[0]
+
+
+#: For each kind of machine: the class it is made from, what a message calls
+#: it, what its own attributes start with, the name of its type in `types`,
+#: and what it says it is waiting on.
+_BASES = {
+    "generator": (
+        "_py2bin_generator_base", "generator", "gi_", "GeneratorType", "yieldfrom"
+    ),
+    "coroutine": (
+        "_py2bin_coroutine_base", "coroutine", "cr_", "CoroutineType", "await"
+    ),
+    "async_generator": (
+        "_py2bin_async_generator_base", "async generator", "ag_",
+        "AsyncGeneratorType", "await",
+    ),
+}
+
+#: What is the same for every machine, written once. A machine is made from
+#: the class of its kind, and is asked here for whatever it does not have:
+#: a name of the function's that is not bound yet, and what `inspect` reads.
+_SHARED_HELPER = f"""
+def _py2bin_as_thrown(_py2bin_exc, _py2bin_value, _py2bin_tb):
+    if isinstance(_py2bin_exc, type) and issubclass(_py2bin_exc, BaseException):
+        if isinstance(_py2bin_value, _py2bin_exc):
+            _py2bin_exc = _py2bin_value
+        elif _py2bin_value is None:
+            _py2bin_exc = _py2bin_exc()
+        elif isinstance(_py2bin_value, tuple):
+            _py2bin_exc = _py2bin_exc(*_py2bin_value)
+        else:
+            _py2bin_exc = _py2bin_exc(_py2bin_value)
+    if not isinstance(_py2bin_exc, BaseException):
+        raise TypeError(
+            "exceptions must be classes or instances deriving from "
+            "BaseException, not " + type(_py2bin_exc).__name__
+        )
+    if _py2bin_tb is not None:
+        _py2bin_exc = _py2bin_exc.with_traceback(_py2bin_tb)
+    return _py2bin_exc
+
+
+def _py2bin_awaiting(_py2bin_value):
+    _py2bin_ask = getattr(type(_py2bin_value), "__await__", None)
+    if _py2bin_ask is not None:
+        return _py2bin_ask(_py2bin_value)
+    _py2bin_code = getattr(_py2bin_value, "gi_code", None)
+    if _py2bin_code is not None and _py2bin_code.co_flags & 256:
+        return _py2bin_value
+    raise TypeError(
+        "'" + type(_py2bin_value).__name__ + "' object can't be awaited"
+    )
+
+
+def _py2bin_onward(_py2bin_owner, _py2bin_sent, _py2bin_thrown):
+    # One step of what the machine waits on, and its answer once it has one:
+    # what PEP 380 writes `yield from` out as. While a generator delegates it
+    # is the other one that is suspended, so closing it has to close that, or
+    # its `finally` never runs. `close` and `throw` are asked for by name
+    # because a plain iterator has neither, and delegating to one is allowed.
+    _py2bin_on = _py2bin_owner.{WAITS}
+    if isinstance(_py2bin_thrown, GeneratorExit):
+        _py2bin_owner.{WAITS} = None
+        _py2bin_ask = getattr(_py2bin_on, "close", None)
+        if _py2bin_ask is not None:
+            _py2bin_ask()
+        raise _py2bin_thrown
+    try:
+        if _py2bin_thrown is None:
+            if _py2bin_sent is None:
+                return next(_py2bin_on)
+            return _py2bin_on.send(_py2bin_sent)
+        _py2bin_ask = getattr(_py2bin_on, "throw", None)
+        if _py2bin_ask is not None:
+            return _py2bin_ask(_py2bin_thrown)
+    except StopIteration as _py2bin_done:
+        _py2bin_owner.{WAITS} = None
+        return _py2bin_done.value
+    except BaseException:
+        _py2bin_owner.{WAITS} = None
+        raise
+    _py2bin_owner.{WAITS} = None
+    raise _py2bin_thrown
+
+
+class _py2bin_seen_frame:
+
+    def __init__(self, _py2bin_owner, _py2bin_code):
+        self.f_code = _py2bin_code
+        self.f_lineno = _py2bin_code.co_firstlineno
+        self.f_back = None
+        self.f_locals = {{}}
+        for _py2bin_name, _py2bin_value in vars(_py2bin_owner).items():
+            if _py2bin_name.startswith({_HELD!r}):
+                self.f_locals[_py2bin_name[{len(_HELD)}:]] = _py2bin_value
+
+
+def _py2bin_code_of(_py2bin_owner):
+    _py2bin_kind = type(_py2bin_owner)
+    _py2bin_maker = getattr(_py2bin_kind, "_py2bin_maker", None)
+    if _py2bin_maker is not None:
+        return _py2bin_maker.__code__
+    try:
+        return _py2bin_kind._py2bin_run.__code__
+    except AttributeError:
+        return compile("(lambda: (yield))", "<compiled>", "eval").co_consts[
+            0
+        ].replace(co_name=_py2bin_kind._py2bin_named[0])
+
+
+def _py2bin_made_by(_py2bin_kind):
+    def _py2bin_put(_py2bin_function):
+        _py2bin_kind._py2bin_maker = staticmethod(_py2bin_function)
+        return _py2bin_function
+    return _py2bin_put
+
+
+def _py2bin_asked(_py2bin_owner, _py2bin_wanted, _py2bin_called, _py2bin_prefix, _py2bin_waits):
+    if _py2bin_wanted.startswith({_HELD!r}):
+        raise UnboundLocalError(
+            "cannot access local variable '" + _py2bin_wanted[{len(_HELD)}:]
+            + "' where it is not associated with a value"
+        )
+    if _py2bin_wanted == "__name__":
+        return _py2bin_owner._py2bin_named[0]
+    if _py2bin_wanted == "__qualname__":
+        return _py2bin_owner._py2bin_named[1]
+    if _py2bin_wanted.startswith(_py2bin_prefix):
+        _py2bin_asks = _py2bin_wanted[3:]
+        _py2bin_at = _py2bin_owner.{STATE}
+        if _py2bin_asks == "running":
+            return _py2bin_at == {RUNNING}
+        if _py2bin_asks == "suspended":
+            return _py2bin_at > 0
+        if _py2bin_asks == "code":
+            return _py2bin_code_of(_py2bin_owner)
+        if _py2bin_asks == "frame":
+            if _py2bin_at == -1:
+                return None
+            return _py2bin_seen_frame(_py2bin_owner, _py2bin_code_of(_py2bin_owner))
+        if _py2bin_asks == "origin" and _py2bin_prefix == "cr_":
+            return None
+        if _py2bin_asks == _py2bin_waits:
+            if _py2bin_at > 0:
+                return vars(_py2bin_owner).get("{WAITS}")
+            return None
+    if _py2bin_wanted == "__await__" and _py2bin_prefix == "gi_":
+        # A generator marked with `types.coroutine` may be awaited.
+        if getattr(type(_py2bin_owner), "_py2bin_maker", None) is not None:
+            if _py2bin_code_of(_py2bin_owner).co_flags & 256:
+                return lambda: _py2bin_owner
+    raise AttributeError(
+        "'" + _py2bin_called + "' object has no attribute '" + _py2bin_wanted + "'"
+    )
+"""
+
+
+def _base_text(kind: str) -> str:
+    """The class every machine of this kind is made from."""
+
+    name, _called, prefix, of_type, waits = _BASES[kind]
+    return f"""
+class {name}:
+
+    def __getattr__(self, _py2bin_wanted):
+        return _py2bin_asked(self, _py2bin_wanted, {kind!r}, {prefix!r}, {waits!r})
+
+    @property
+    def __class__(self):
+        import types as _py2bin_types
+
+        return _py2bin_types.{of_type}
+
+    def __repr__(self):
+        return (
+            "<{kind} object " + self._py2bin_named[1] + " at " + hex(id(self)) + ">"
+        )
+
+    def __reduce_ex__(self, _py2bin_protocol):
+        raise TypeError("cannot pickle '{kind}' object")
+"""
 
 
 #: The name of the sentinel that tells an async generator's own yields from
@@ -1823,59 +2510,108 @@ _AGEN_HELPER = f"""
 {_AGEN_MARK} = object()
 
 
-class _py2bin_astep:
+def _py2bin_hook(_py2bin_owner):
+    if _py2bin_owner._py2bin_hooked is None:
+        import sys as _py2bin_sys
+
+        _py2bin_first, _py2bin_last = _py2bin_sys.get_asyncgen_hooks()
+        _py2bin_owner._py2bin_hooked = _py2bin_last or False
+        if _py2bin_first is not None:
+            _py2bin_first(_py2bin_owner)
+
+
+class _py2bin_stepper:
+
+    def _py2bin_inner(self):
+        if self.inner is None:
+            self.inner = self.__await__()
+        return self.inner
+
+    def send(self, _py2bin_value):
+        return self._py2bin_inner().send(_py2bin_value)
+
+    def throw(self, _py2bin_exc, _py2bin_value=None, _py2bin_tb=None):
+        return self._py2bin_inner().throw(_py2bin_exc, _py2bin_value, _py2bin_tb)
+
+    def close(self):
+        return self._py2bin_inner().close()
+
+
+class _py2bin_astep(_py2bin_stepper):
 
     def __init__(self, _py2bin_owner, _py2bin_first=None):
         self.owner = _py2bin_owner
         self.first = _py2bin_first
+        self.inner = None
+        _py2bin_hook(_py2bin_owner)
 
     def __await__(self):
         _py2bin_sent = self.first
+        _py2bin_wrong = None
         while True:
             try:
-                _py2bin_item = self.owner.send(_py2bin_sent)
+                if _py2bin_wrong is None:
+                    _py2bin_item = self.owner.send(_py2bin_sent)
+                else:
+                    _py2bin_item = self.owner.throw(_py2bin_wrong)
             except StopIteration:
                 raise StopAsyncIteration
             if type(_py2bin_item) is tuple:
                 if len(_py2bin_item) == 2:
                     if _py2bin_item[0] is {_AGEN_MARK}:
                         return _py2bin_item[1]
-            _py2bin_sent = yield _py2bin_item
+            _py2bin_wrong = None
+            _py2bin_sent = None
+            try:
+                _py2bin_sent = yield _py2bin_item
+            except BaseException as _py2bin_met:
+                _py2bin_wrong = _py2bin_met
 
 
-class _py2bin_athrow:
+class _py2bin_athrow(_py2bin_stepper):
 
     def __init__(self, _py2bin_owner, _py2bin_exc):
         self.owner = _py2bin_owner
         self.exc = _py2bin_exc
+        self.inner = None
 
     def __await__(self):
-        try:
-            _py2bin_item = self.owner.throw(self.exc)
-        except StopIteration:
-            raise StopAsyncIteration
+        _py2bin_sent = None
+        _py2bin_wrong = self.exc
         while True:
+            try:
+                if _py2bin_wrong is None:
+                    _py2bin_item = self.owner.send(_py2bin_sent)
+                else:
+                    _py2bin_item = self.owner.throw(_py2bin_wrong)
+            except StopIteration:
+                raise StopAsyncIteration
             if type(_py2bin_item) is tuple:
                 if len(_py2bin_item) == 2:
                     if _py2bin_item[0] is {_AGEN_MARK}:
                         return _py2bin_item[1]
-            _py2bin_sent = yield _py2bin_item
+            _py2bin_wrong = None
+            _py2bin_sent = None
             try:
-                _py2bin_item = self.owner.send(_py2bin_sent)
-            except StopIteration:
-                raise StopAsyncIteration
+                _py2bin_sent = yield _py2bin_item
+            except BaseException as _py2bin_met:
+                _py2bin_wrong = _py2bin_met
 
 
-class _py2bin_aclose:
+class _py2bin_aclose(_py2bin_stepper):
 
     def __init__(self, _py2bin_owner):
         self.owner = _py2bin_owner
+        self.inner = None
 
     def __await__(self):
-        if False:
-            yield None
-        self.owner.close()
-        return None
+        if self.owner.{STATE} == -1:
+            return None
+        try:
+            yield from _py2bin_athrow(self.owner, GeneratorExit()).__await__()
+        except (GeneratorExit, StopAsyncIteration):
+            return None
+        raise RuntimeError("async generator ignored GeneratorExit")
 """
 
 
@@ -1888,6 +2624,7 @@ class _TagYields(ast.NodeTransformer):
 
     def visit_Yield(self, node: ast.Yield) -> ast.AST:
         self.generic_visit(node)
+        # Marked, and worked out before it is handed over.
         payload = node.value if node.value is not None else ast.Constant(value=None)
         return ast.copy_location(
             ast.Yield(
@@ -1965,18 +2702,28 @@ class _Renamed(ast.NodeTransformer):
 
 
 def _raise_thrown() -> list[ast.stmt]:
-    """`if self.<thrown> is not None: raise it` - the top of a resume block."""
+    """The top of a resume block."""
 
     return ast.parse(
-        f"if self.{THROWN} is not None:\n"
-        f"    _py2bin_e = self.{THROWN}\n"
-        f"    self.{THROWN} = None\n"
+        f"if {THROWN} is not None:\n"
+        f"    _py2bin_e = {THROWN}\n"
+        f"    {THROWN} = None\n"
         f"    raise _py2bin_e\n"
     ).body
 
 
 class _AsWritten(ast.Name):
     """A name read as the plain local it is, not as the machine's attribute."""
+
+
+class _Builtin(_AsWritten):
+    """A builtin the machine calls, whatever the program calls by its name."""
+
+    _py2bin_builtin = True
+
+
+def _builtin(name: str) -> ast.expr:
+    return _Builtin(id=name, ctx=ast.Load())
 
 
 def _keep_what_statements_bind(node: ast.AST) -> None:
@@ -2159,11 +2906,36 @@ class _ThroughTheFrame(ast.NodeTransformer):
         return ast.copy_location(
             ast.Attribute(
                 value=ast.Name(id=self.frame, ctx=ast.Load()),
-                attr=node.id,
+                attr=_slot(node.id),
                 ctx=node.ctx,
             ),
             node,
         )
+
+    def _capture(self, node):
+        """What a pattern binds is kept where the rest of the names are."""
+
+        name = node.rest if isinstance(node, ast.MatchMapping) else node.name
+        self.generic_visit(node)
+        cell = getattr(node, "_py2bin_kept_on", None)
+        if isinstance(cell, ast.AST):
+            node._py2bin_kept_on = self.visit(cell)
+            return node
+        if name in self.held:
+            self.reached = True
+            node._py2bin_kept_on = (self.frame, _slot(name))
+        return node
+
+    visit_MatchAs = _capture
+    visit_MatchStar = _capture
+    visit_MatchMapping = _capture
+
+    def visit_ExceptHandler(self, node):
+        self.generic_visit(node)
+        if node.name not in self.held:
+            return node
+        self.reached = True
+        return _caught_on(node, self.frame)
 
     def _function(self, node):
         # Worked out where the function is made: this scope, these names.
@@ -2202,7 +2974,7 @@ class _ThroughTheFrame(ast.NodeTransformer):
             name.id
             for clause in node.generators
             for name in ast.walk(clause.target)
-            if isinstance(name, ast.Name)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
         }
         inside = self.held - targets
         first = node.generators[0]
@@ -2316,6 +3088,7 @@ def _refuse_closures_over_locals(node: ast.AST, held: set[str]) -> None:
                 for statement in body
                 for name in ast.walk(statement)
                 if isinstance(name, ast.Name)
+                and not isinstance(name, _AsWritten)
                 and isinstance(name.ctx, ast.Load)
                 and name.id in held
                 and name.id not in bound
@@ -2343,7 +3116,7 @@ def _before(entry: int) -> str:
     return f"_py2bin_before{entry}"
 
 
-def _edges() -> list[ast.stmt]:
+def _edges(kind: str) -> list[ast.stmt]:
     """The two states with no block of their own: not started, and finished.
 
     The dispatch below is a chain of `if self.<state> == N`, one arm per
@@ -2363,14 +3136,20 @@ def _edges() -> list[ast.stmt]:
     """
 
     return ast.parse(
-        f"if self.{STATE} == 0 or self.{STATE} == -1:\n"
-        f"    if self.{THROWN} is not None:\n"
-        f"        _py2bin_e = self.{THROWN}\n"
-        f"        self.{THROWN} = None\n"
+        f"{_WHERE} = self.{STATE}\n"
+        f"if {_WHERE} <= 0:\n"
+        f"    if {_WHERE} == {RUNNING}:\n"
+        f"        raise ValueError('{_BASES[kind][1]} already executing')\n"
+        f"    if {THROWN} is not None:\n"
         f"        self.{STATE} = -1\n"
-        f"        raise _py2bin_e\n"
-        f"if self.{STATE} == -1:\n"
-        f"    raise StopIteration\n"
+        f"        raise {THROWN}\n"
+        f"    if {_WHERE} == -1:\n"
+        + (
+            "        raise RuntimeError('cannot reuse already awaited coroutine')\n"
+            if kind == "coroutine"
+            else "        raise StopIteration\n"
+        )
+        + f"self.{STATE} = {RUNNING}\n"
     ).body
 
 
@@ -2728,7 +3507,7 @@ class _Genexps(ast.NodeTransformer):
             name.id
             for clause in node.generators
             for name in ast.walk(clause.target)
-            if isinstance(name, ast.Name)
+            if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
         }
         parts: list[ast.AST] = [node.elt]
         for clause in node.generators:
@@ -2743,7 +3522,7 @@ class _Genexps(ast.NodeTransformer):
                     rebound |= {
                         name.id
                         for name in ast.walk(inner.target)
-                        if isinstance(name, ast.Name)
+                        if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
                     }
                 if not isinstance(inner, ast.GeneratorExp):
                     continue
@@ -2754,7 +3533,7 @@ class _Genexps(ast.NodeTransformer):
                     for below in ast.walk(inner)
                     if isinstance(below, ast.comprehension)
                     for name in ast.walk(below.target)
-                    if isinstance(name, ast.Name)
+                    if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
                 }
                 caught |= {
                     name.id
@@ -2826,7 +3605,7 @@ class _Genexps(ast.NodeTransformer):
                 for below in ast.walk(node)
                 if isinstance(below, ast.comprehension)
                 for name in ast.walk(below.target)
-                if isinstance(name, ast.Name)
+                if isinstance(name, ast.Name) and isinstance(name.ctx, ast.Store)
             }
             handed += sorted(
                 {
@@ -2981,7 +3760,8 @@ def unfold_conditional_awaits(body: list[ast.stmt]) -> list[ast.stmt]:
             rebuilt.append(statement)
             continue
         unfolder = _UnfoldChoices()
-        statement = unfolder.visit(statement)
+        if any(_is_async_comprehension(inner) for inner in ast.walk(statement)):
+            statement = unfolder.visit(statement)
         if unfolder.made:
             for made in unfolder.made:
                 ast.fix_missing_locations(made)
@@ -3022,9 +3802,12 @@ def expand(tree: ast.Module) -> ast.Module:
     tree.body = expand_genexps(tree.body)
     counter = 0
     wants_helper = False
+    kinds: set[str] = set()
 
     def walk(
-        body: list[ast.stmt], hoist: list[ast.stmt] | None = None
+        body: list[ast.stmt],
+        hoist: list[ast.stmt] | None = None,
+        around: str = "",
     ) -> list[ast.stmt]:
         """Rewrite these statements; `hoist` takes the classes made on the way.
 
@@ -3038,6 +3821,29 @@ def expand(tree: ast.Module) -> ast.Module:
         """
 
         nonlocal counter
+
+        def marked(maker: ast.FunctionDef, made: ast.ClassDef, kind: str) -> None:
+            """Note the kind, and let a decorated one find its maker.
+
+            `types.coroutine` says what it has to say by changing the
+            function's `__code__`, and its generators have to answer for it.
+            """
+
+            kinds.add(kind)
+            if kind == "generator" and maker.decorator_list and hoist is None:
+                maker.decorator_list.append(
+                    ast.fix_missing_locations(
+                        ast.copy_location(
+                            ast.Call(
+                                func=ast.Name(id="_py2bin_made_by", ctx=ast.Load()),
+                                args=[ast.Name(id=made.name, ctx=ast.Load())],
+                                keywords=[],
+                            ),
+                            maker,
+                        )
+                    )
+                )
+
         rebuilt: list[ast.stmt] = []
         made_here = rebuilt if hoist is None else hoist
         for statement in body:
@@ -3056,7 +3862,8 @@ def expand(tree: ast.Module) -> ast.Module:
                     body=walk(
                         unfold_async_comprehensions(
                             unfold_conditional_awaits(statement.body)
-                        )
+                        ),
+                        around=f"{around}{statement.name}.<locals>.",
                     ),
                     decorator_list=statement.decorator_list,
                     type_params=[],
@@ -3076,8 +3883,10 @@ def expand(tree: ast.Module) -> ast.Module:
                     nonlocal wants_helper
                     wants_helper = True
                 made, maker = rewrite(
-                    plain, counter, awaitable=not agen, asynchronous=agen
+                    plain, counter, awaitable=not agen, asynchronous=agen,
+                    qualified=around + statement.name,
                 )
+                marked(maker, made, "async_generator" if agen else "coroutine")
                 made_here.extend(
                     _called(made, "async_generator" if agen else "coroutine")
                 )
@@ -3088,14 +3897,26 @@ def expand(tree: ast.Module) -> ast.Module:
                 # Its own body first: a generator written inside a generator
                 # has to become its machine before this one is cut into
                 # blocks, or the blocks would hold a `def` that still yields.
-                statement.body = walk(statement.body)
-                made, maker = rewrite(statement, counter)
+                shown = (
+                    "<genexpr>"
+                    if statement.name.startswith("_py2bin_ge")
+                    else statement.name
+                )
+                statement.body = walk(
+                    statement.body, around=f"{around}{shown}.<locals>."
+                )
+                made, maker = rewrite(
+                    statement, counter, qualified=around + shown,
+                )
+                marked(maker, made, "generator")
                 made_here.extend(_called(made, "generator"))
                 rebuilt.append(maker)
                 continue
             if isinstance(statement, ast.ClassDef):
                 lifted: list[ast.stmt] = []
-                statement.body = walk(statement.body, hoist=lifted)
+                statement.body = walk(
+                    statement.body, hoist=lifted, around=f"{around}{statement.name}."
+                )
                 # In front of the class, not inside it: the maker names the
                 # machine when it *runs*, so the machine only has to exist by
                 # then - but a class body is not somewhere one can be written.
@@ -3103,7 +3924,9 @@ def expand(tree: ast.Module) -> ast.Module:
                 rebuilt.append(statement)
                 continue
             if isinstance(statement, ast.FunctionDef):
-                statement.body = walk(statement.body)
+                statement.body = walk(
+                    statement.body, around=f"{around}{statement.name}.<locals>."
+                )
                 rebuilt.append(statement)
                 continue
             # Every other body a statement holds. Only `def` and `class` were
@@ -3117,9 +3940,11 @@ def expand(tree: ast.Module) -> ast.Module:
                     and held
                     and isinstance(held[0], ast.stmt)
                 ):
-                    setattr(statement, field, walk(held))
+                    setattr(statement, field, walk(held, hoist, around))
             for handler in getattr(statement, "handlers", ()):
-                handler.body = walk(handler.body)
+                handler.body = walk(handler.body, hoist, around)
+            for case in getattr(statement, "cases", ()):
+                case.body = walk(case.body, hoist, around)
             rebuilt.append(statement)
         return rebuilt
 
@@ -3131,4 +3956,7 @@ def expand(tree: ast.Module) -> ast.Module:
         for statement in helper:
             ast.fix_missing_locations(statement)
         tree.body = walk(helper) + tree.body
+    if kinds:
+        shared = _SHARED_HELPER + "".join(_base_text(kind) for kind in sorted(kinds))
+        tree.body = ast.parse(shared).body + tree.body
     return tree
