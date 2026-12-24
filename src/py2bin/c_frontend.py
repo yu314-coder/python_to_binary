@@ -853,6 +853,77 @@ _OWNING_MARKER = "__py2bin_pragma_owning"
 #: Written by the C++ translator for `__py2bin_default_into`.
 _BUILDS_MARKER = "__py2bin_pragma_builds"
 
+#: What `#pragma py2bin moves NAME MOVE ASSIGN SURE PARAMETER` reaches the
+#: parser as: an object of `struct NAME` can be taken from rather than copied.
+#: MOVE builds one out of another and ASSIGN moves one over another, each
+#: taking the two addresses as the copies do. SURE is `sure` where the move
+#: is one that cannot throw, which is what a container growing asks before it
+#: moves what it holds. PARAMETER builds a parameter from what the caller
+#: handed over - see `Lowerer.handed_to_take`.
+_MOVES_MARKER = "__py2bin_pragma_moves"
+
+#: The operations a container builds its elements with: one from another left
+#: as it was, out of another, out of another where that cannot throw, and
+#: over one that is already there.
+_BUILT_FROM_ANOTHER = {
+    "__py2bin_copy_into": "copy",
+    "__py2bin_move_into": "move",
+    "__py2bin_relocate_into": "relocate",
+    "__py2bin_assign_by_move": "move over",
+    # The same, where the class's own copy or move may leave by an exception
+    # and the translator tests for one after: see `cpp_unwinding`.
+    "__py2bin_copy_or_throw": "copy",
+    "__py2bin_move_or_throw": "move",
+    "__py2bin_relocate_or_throw": "relocate",
+}
+
+#: And one from nothing, under both its names.
+_BUILT_FROM_NOTHING = ("__py2bin_default_into", "__py2bin_default_or_throw")
+
+#: How the translator names what it gives a name to itself, and a parameter
+#: whose object the function builds from the address it is handed.
+_A_TEMPORARY = "__py2bin_"
+_HANDED_BY_VALUE = "__by_value_"
+
+#: And the number it makes where a reference is handed one that has no name.
+_BOUND_HERE = "__py2bin_bound_"
+
+#: What ends the name of a function lowered with some of its parameters in
+#: place, before which ones. See `Lowerer.built_in_place`.
+_IN_PLACE = "__py2bin_in_place_"
+
+#: What the headers call a parameter pack that is only handed on, as
+#: `emplace_back(__A... __args)` does to an element's constructor. C++ takes
+#: those by reference and forwards them. So one is never an object of the
+#: function's own: it is what the caller handed over, and copied, moved or
+#: built from according to what that was.
+_HANDED_ON = _HANDED_BY_VALUE + "__args"
+
+#: And one that is only read, which C++ takes as a `const T &`: written by
+#: value there, so that a number stays one, and never an object of the
+#: function's own either.
+_HANDED_TO_READ = _HANDED_BY_VALUE + "__kept"
+
+#: A function named so is the form of it whose every parameter taken by value
+#: is what it is handed. It is what a table of virtual functions holds, whose
+#: caller cannot know which function it calls: what is passed through one is
+#: always an object the caller made for it.
+_ALL_IN_PLACE = "__py2bin_in_place_all"
+
+#: Where `throw held;` puts a local the throw leaves the scope of.
+_RAISED_OUT = "__py2bin_raised_out"
+
+#: And what begins the name of a pointer to such an object.
+_OWNED = "__owned_"
+
+#: What `#pragma py2bin taking NAME PLACE OTHER` reaches the parser as: where
+#: argument PLACE of a call to NAME can be taken from, the call is to OTHER.
+_TAKING_MARKER = "__py2bin_pragma_taking"
+
+#: What `std::move(x)` is by here: a function answering its argument, named
+#: for the class it was written out for. See the translator's `_strip_moves`.
+_TAKEN = "__py2bin_taken"
+
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class Member:
@@ -864,6 +935,33 @@ class Member:
     #: which is the whole of what tells the two apart.
     width: "int | None" = None
     bit: int = 0
+
+
+def _way_to_a_base(held: "StructType", wanted: str) -> "tuple[int, ...] | None":
+    """How the part of a C++ object that is its base `wanted` is reached.
+
+    Read off the members the translator holds bases in: `__base`, `__base1`
+    and on inside the object, and `__vbase_X`, a pointer to a shared one. So
+    an offset, and one more for each such pointer followed. The nearest,
+    where there are several, as the translator's own paths are.
+    """
+
+    pending: "list[tuple[StructType, tuple[int, ...]]]" = [(held, (0,))]
+    while pending:
+        seen, way = pending.pop(0)
+        for one in seen.members or ():
+            inner = one.ctype
+            onward = (*way[:-1], way[-1] + one.offset)
+            if one.name.startswith("__vbase_") and isinstance(inner, PointerType):
+                inner, onward = inner.target, (*onward, 0)
+            elif re.fullmatch(r"__base\d*", one.name) is None:
+                continue
+            if not isinstance(inner, StructType):
+                continue
+            if inner.name == wanted:
+                return onward
+            pending.append((inner, onward))
+    return None
 
 
 @dataclasses.dataclass(slots=True)
@@ -1753,6 +1851,8 @@ class Declaration(Node):
     #: `static int n = 0;` inside a block. One object for the whole program,
     #: named only where it was written.
     stored: bool = False
+    #: Said to be `const`, so an object it declares is not one to take from.
+    fixed: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -1892,6 +1992,16 @@ class TranslationUnit:
     )
     #: Struct tag -> the constructor that builds one from nothing.
     builds: "dict[str, str]" = dataclasses.field(default_factory=dict)
+    #: Struct tag -> what moves one: see `_MOVES_MARKER`.
+    moves: "dict[str, tuple[str, str, bool, str]]" = dataclasses.field(
+        default_factory=dict
+    )
+    #: Function -> which argument may be taken from, and the one that takes.
+    taking: "dict[str, tuple[int, str]]" = dataclasses.field(default_factory=dict)
+    #: Copying function -> the struct it copies, and whether it builds one.
+    copiers: "dict[str, tuple[str, bool]]" = dataclasses.field(default_factory=dict)
+    #: Functions named somewhere in the form `_ALL_IN_PLACE` ends the name of.
+    wholly_placed: "tuple[str, ...]" = ()
 
 
 # --- parser ------------------------------------------------------------------
@@ -2046,6 +2156,9 @@ class Parser:
         self.owning: "dict[str, tuple[str, str]]" = {}
         #: Struct tag -> the constructor that builds one from nothing.
         self.builds: "dict[str, str]" = {}
+        #: Struct tag -> what moves one, and what takes where another copies.
+        self.moves: "dict[str, tuple[str, str, bool, str]]" = {}
+        self.taking: "dict[str, tuple[int, str]]" = {}
         #: Shared libraries the program named, and which symbols each claims.
         self.libraries: "list[tuple[str, frozenset[str]]]" = []
         #: Where each symbol taken from one of them comes from.
@@ -3399,7 +3512,7 @@ class Parser:
             if self.accept(";"):
                 break
             self.take(",")
-        return Declaration(token, entries, stored)
+        return Declaration(token, entries, stored, bool(fixed))
 
     def initializer(self) -> object:
         if self.at("{"):
@@ -3553,6 +3666,21 @@ class Parser:
                 self.builds[named] = str(self.identifier().value)
                 self.take(";")
                 continue
+            if self.token.kind == "identifier" and self.token.value == _MOVES_MARKER:
+                self.index += 1
+                named, move, over, sure, passed = (
+                    str(self.identifier().value) for _each in range(5)
+                )
+                self.moves[named] = (move, over, sure == "sure", passed)
+                self.take(";")
+                continue
+            if self.token.kind == "identifier" and self.token.value == _TAKING_MARKER:
+                self.index += 1
+                named = str(self.identifier().value)
+                place = int(str(self.identifier().value)[2:])
+                self.taking[named] = (place, str(self.identifier().value))
+                self.take(";")
+                continue
             if self.accept("extern"):
                 self.extern_prototype()
                 continue
@@ -3581,6 +3709,23 @@ class Parser:
             extern_parameters=self.extern_parameters,
             owning=dict(self.owning),
             builds=dict(self.builds),
+            moves=dict(self.moves),
+            taking=dict(self.taking),
+            copiers={
+                each: (tag, position == 0)
+                for tag, pair in self.owning.items()
+                for position, each in enumerate(pair)
+            },
+            wholly_placed=tuple(
+                dict.fromkeys(
+                    str(one.value)[: -len(_ALL_IN_PLACE)]
+                    for one in self.tokens
+                    if one.kind == "identifier"
+                    and str(one.value).endswith(_ALL_IN_PLACE)
+                )
+            )
+            if self.owning
+            else (),
         )
 
     def names_called(self) -> "set[str]":
@@ -4058,6 +4203,25 @@ class Parser:
         if name in self.externs or name in self.globals:
             self.error(f"{name!r} is already declared", name_token)
         previous = self.functions.get(name)
+        if (
+            previous is not None
+            and previous.token.origin.startswith("<")
+            and not name_token.origin.startswith("<")
+            and not name.startswith("__py2bin")
+            and (
+                not self.at(";")
+                or previous.result != result
+                or len(previous.parameters) != len(parameters)
+                or not all(
+                    _agree(old, new)
+                    for (old, _), (new, _) in zip(previous.parameters, parameters)
+                )
+            )
+        ):
+            # One of the functions py2bin's own headers carry, and the program
+            # has its own of that name. It is the program's: elsewhere the
+            # library's is only linked where nobody wrote one.
+            previous = None
         if (
             previous is not None
             and name in self.unprototyped
@@ -4766,6 +4930,16 @@ def _folded_arithmetic(expression: object) -> object:
         ):
             return IntConstant(int(inner.value))
         return expression
+    if isinstance(expression, IntBinary):
+        # `(int)2.9`: the conversion above, then the shifts or the mask that
+        # keep what the type can hold.
+        left = _folded_arithmetic(expression.left)
+        right = _folded_arithmetic(expression.right)
+        if isinstance(left, IntConstant) and isinstance(right, IntConstant):
+            value = _fold(expression.operator, left.value, right.value)
+            if value is not None:
+                return IntConstant(value)
+        return expression
     if isinstance(expression, FloatUnary) and expression.operator == "neg":
         inner = _folded_arithmetic(expression.operand)
         if isinstance(inner, FloatConstant):
@@ -4863,6 +5037,19 @@ class Local:
     #: An array whose length varies: the slot holds the address of its room,
     #: which is on the stack below the frame.
     indirect: bool = False
+    #: A pointer of the translator's own, to an object it was told may be
+    #: taken from. See `Lowerer.taken`.
+    taken: bool = False
+    #: A parameter taken by value that *is* what the caller handed over, and
+    #: so neither copied on the way in nor taken apart on the way out. See
+    #: `Lowerer.built_in_place`.
+    in_place: bool = False
+    #: And one that is handed on by what it was handed as: "m" for an object
+    #: to take from, "t" for a temporary, "l" for one that stays as it is.
+    #: See `_HANDED_ON`.
+    handed_on: str = ""
+    #: Declared `const`: returned, it is copied where another would be moved.
+    fixed: bool = False
 
 
 @dataclasses.dataclass(slots=True)
@@ -4921,6 +5108,53 @@ _CONVERSIONS = {
 #: printf's floating conversions. py2bin emits the whole formatter itself, so
 #: each one is a compile-time choice of shape plus a runtime precision.
 _FLOAT_CONVERSIONS = frozenset({"f", "F", "e", "E", "g", "G"})
+
+#: One conversion of a format: flags, width, precision, length, letter.
+_A_CONVERSION = re.compile(
+    rb"%([-+ #0]*)(\*|\d*)(?:\.(\*|\d*))?(hh|h|ll|l|j|z|t|L|)(.)", re.DOTALL
+)
+
+
+def _read_as_it_runs(literal: "StringLiteral", given: int, answered: bool) -> bool:
+    """Whether a literal format is one for the formatter <stdio.h> carries.
+
+    Only where that one does everything the format asks for, and only with an
+    argument for each thing it takes: anything else is left to the laid-out
+    form, which says what is wrong with it.
+    """
+
+    wanted = answered
+    taken = 0
+    data = literal.data
+    at = data.find(b"%")
+    while at >= 0:
+        found = _A_CONVERSION.match(data, at)
+        if found is None:
+            return False
+        flags, width, precision, length, letter = found.groups()
+        at = data.find(b"%", found.end())
+        if letter == b"%":
+            continue
+        if letter not in b"diuxXocspfFeEgG" or length == b"L":
+            return False
+        if length == b"l" and letter in b"sc":
+            return False
+        taken += 1 + (width == b"*") + (precision == b"*")
+        floating = letter in b"fFeEgG"
+        if floating and precision and precision != b"*" and int(precision) > 120:
+            return False
+        if (
+            letter in b"op"
+            or b"#" in flags
+            or length in (b"j", b"t")
+            or (precision is not None and not floating)
+            or (width == b"*" and b"0" in flags)
+        ):
+            if floating and b"#" in flags:
+                return False
+            wanted = True
+    return wanted and taken == given
+
 
 #: A conversion's precision bounds the output, and the output goes into a fixed
 #: frame buffer. 120 leaves room for the 309 integer digits the largest double
@@ -5158,6 +5392,27 @@ class Lowerer:
         self.calls_are_real = target in CALL_CAPABLE_TARGETS
         self.lowered: dict[str, IRFunction] = {}
         self.lowering: set[str] = set()
+        #: Functions in the form that takes a temporary as its parameter.
+        self.placed: "dict[str, Function]" = {}
+        for name in unit.wholly_placed:
+            function = unit.functions.get(name)
+            if function is None:
+                continue
+            places = [
+                str(place)
+                for place, (ctype, spelled) in enumerate(function.parameters)
+                if spelled.startswith(_HANDED_BY_VALUE)
+                and isinstance(ctype, PointerType)
+                and isinstance(ctype.target, StructType)
+                and ctype.target.name in unit.owning
+            ]
+            unit.functions[name + _ALL_IN_PLACE] = (
+                dataclasses.replace(
+                    function, name=f"{name}{_IN_PLACE}{'_'.join(places)}"
+                )
+                if places and function.body is not None
+                else function
+            )
         #: The functions a `setjmp` is in, which keep nothing in a register.
         self.sets_a_jump: set[str] = set()
         #: Whether the program calls `atexit`; None until it is asked.
@@ -5415,6 +5670,17 @@ class Lowerer:
             if isinstance(value.ctype, PointerType) and compatible(target, value.ctype):
                 self.check_convention_kept(value.ctype, target, token, what)
                 return value.expr
+            if (
+                self.cplusplus
+                and isinstance(value.ctype, PointerType)
+                and isinstance(value.ctype.target, StructType)
+                and isinstance(target.target, StructType)
+                and _way_to_a_base(value.ctype.target, str(target.target.name)) is not None
+            ):
+                # A pointer to a class, or a reference to one, handed where
+                # its base is wanted: C++ converts it without being asked.
+                moved = self.moved_to_a_base(value, target)
+                return value.expr if moved is None else moved
             if isinstance(value.ctype, PointerType):
                 self.error(
                     f"{what} needs {target}, but this is {value.ctype}; C requires "
@@ -5592,7 +5858,9 @@ class Lowerer:
         named object would have offered.
         """
 
-        if isinstance(base, Call):
+        # An assignment is the object assigned to in C++, and its value here
+        # is carried the same way: `(a = b).count`.
+        if isinstance(base, (Call, Assignment)):
             value = self.rvalue(base)
             if not isinstance(value.ctype, StructType):
                 self.error(
@@ -6314,6 +6582,17 @@ class Lowerer:
             self.error("a cast cannot name an array type", node.token)
         if isinstance(target, OpaqueType):
             self.error(f"a cast cannot name the incomplete type {target}", node.token)
+        if (
+            self.cplusplus
+            and isinstance(value.ctype, StructType)
+            and isinstance(target, PointerType)
+            and isinstance(target.target, StructType)
+            and _way_to_a_base(value.ctype, str(target.target.name)) is not None
+        ):
+            # An object bound to a reference to its base, which is a pointer
+            # here: no C++ cast makes a pointer of an object, so what is meant
+            # is where it stands.
+            value = Value(PointerType(value.ctype), value.expr)
         if not is_scalar(value.ctype):
             self.error(
                 f"cannot cast a value of type {value.ctype} to {target}", node.token
@@ -6338,7 +6617,50 @@ class Lowerer:
                 node.token,
             )
         self.check_convention_kept(value.ctype, target, node.token, "this cast")
-        return Value(target, value.expr, null=value.null)
+        moved = None if value.null else self.moved_to_a_base(value, target)
+        return Value(target, value.expr if moved is None else moved, null=value.null)
+
+    def moved_to_a_base(self, value: Value, target: PointerType) -> "IntExpression | None":
+        """The address a C++ cast between a class and a base of it answers.
+
+        A first base is where the object is. A later one is a member further
+        along, and a shared one is wherever the object's pointer to it says;
+        taken from the cast alone, the pointer had the right type and named
+        the wrong bytes. A null pointer stays null. None where the two are one
+        address, or are not a class and its base.
+        """
+
+        if not (
+            self.cplusplus
+            and isinstance(value.ctype, PointerType)
+            and isinstance(value.ctype.target, StructType)
+            and isinstance(target.target, StructType)
+        ):
+            return None
+        held, wanted = value.ctype.target, target.target
+        if held is wanted or held.name == wanted.name:
+            return None
+        up = _way_to_a_base(held, str(wanted.name))
+        down = _way_to_a_base(wanted, str(held.name)) if up is None else None
+        way = up or down
+        if way is None or way == (0,) or (up is None and len(way) > 1):
+            # Down from a shared base there is no fixed way, and C++ has no
+            # such cast.
+            return None
+        address = self.materialize(value.expr)
+        slot = self.new_temp()
+        self.emit(Store(slot, IntConstant(0)))
+        end = self.new_label("no_object")
+        self.emit(JumpIfFalse(IntCompare("ne", address, IntConstant(0)), end))
+        reached: IntExpression = address
+        for place, offset in enumerate(way):
+            if place:
+                reached = self.materialize(HeapLoad(reached, 8))
+            if offset:
+                reached = IntBinary("add" if up is not None else "sub", reached, IntConstant(offset))
+        self.emit(Store(slot, reached))
+        self.emit(Label(end))
+        return IntLoad(slot)
 
     def copy_struct(
         self, ctype: "StructType", address: IntExpression, node: Assignment
@@ -6359,7 +6681,8 @@ class Lowerer:
                 node.token,
             )
         if self.copied_by_code(
-            ctype, address, source.expr, node.token, construct=False
+            ctype, address, source.expr, node.token, construct=False,
+            taken=self.takes_from(node.value),
         ):
             return Value(ctype, address)
         return Value(ctype, self.copy_bytes(ctype, address, source.expr))
@@ -6372,6 +6695,7 @@ class Lowerer:
         token: Token,
         *,
         construct: bool,
+        taken: bool = False,
     ) -> bool:
         """Copy an object of a class that copies by its own code, by that code.
 
@@ -6390,6 +6714,8 @@ class Lowerer:
         if not isinstance(ctype, StructType) or ctype.name not in self.unit.owning:
             return False
         copies, assigns = self.unit.owning[ctype.name]
+        if taken and ctype.name in self.unit.moves:
+            copies, assigns = self.unit.moves[ctype.name][:2]
         named = copies if construct else assigns
         function = self.unit.functions.get(named)
         if function is None or function.body is None:
@@ -6401,11 +6727,250 @@ class Lowerer:
             )
         destination = self.materialize(destination)
         source = self.materialize(source)
+        if (
+            taken
+            and ctype.name in self.unit.moves
+            and ctype.alignment > 1
+            and len(function.parameters) == 2
+            and function.parameters[1][1].startswith(_HANDED_BY_VALUE)
+        ):
+            # `T &operator=(T other)`, which builds its parameter itself: see
+            # :meth:`handed_to_take`.
+            source = self.materialize(IntBinary("add", source, IntConstant(1)))
         self.lower_callee(function)
         self.emit(
             Store(self.new_temp(), IRCall(named, (destination, source)))
         )
         return True
+
+    def taken(self, node: "Node | None") -> bool:
+        """Whether this address is of an object that may be taken from.
+
+        One `std::move` was asked for, or a temporary: an object the
+        translator gave a name to because C has no place for one without,
+        which nothing in the program can reach again. The name it gives what
+        a call answers by reference is followed to the call. A pointer the
+        program declared is not, whatever it was made from: `T &&r =
+        std::move(x);` names an object, and a copy of `r` is a copy.
+        """
+
+        while node is not None:
+            if isinstance(node, Cast):
+                node = node.operand
+            elif isinstance(node, Comma):
+                node = node.right
+            elif isinstance(node, Call):
+                return node.name.startswith(_TAKEN)
+            elif isinstance(node, Unary) and node.operator == "&":
+                return self.takes_from(node.operand)
+            elif isinstance(node, Identifier):
+                held = self.lookup(node.name)
+                return held is not None and (
+                    held.taken or held.handed_on in ("m", "t")
+                )
+            else:
+                return False
+        return False
+
+    def takes_from(self, node: "Node | None") -> bool:
+        """The same of an object, where :meth:`taken` is asked of an address."""
+
+        if isinstance(node, Unary) and node.operator == "*":
+            return self.taken(node.operand)
+        if isinstance(node, MemberAccess):
+            # A part of one that may be taken from: its base, which a move
+            # constructor hands to the base's, or a member of it.
+            return (
+                self.taken(node.base) if node.through_pointer else self.takes_from(node.base)
+            )
+        if isinstance(node, Identifier):
+            held = self.lookup(node.name)
+            if held is not None and held.handed_on:
+                return held.handed_on in ("m", "t")
+            return (
+                held is not None
+                and node.name.startswith(_A_TEMPORARY)
+                and not held.static
+                and (
+                    isinstance(held.ctype, StructType)
+                    # A number made for a `const int &` to bind to.
+                    or node.name.startswith(_BOUND_HERE)
+                    and not node.name.startswith(_BOUND_HERE + "kept_")
+                )
+            )
+        return False
+
+    def moving_call(self, node: Call) -> Call:
+        """The call that moves, where `node` is one that would copy.
+
+        A call to what copies a class whose objects can be moved, handed one
+        that may be taken from. A call to a container's member that has
+        another beside it for such an object. And the copy a function makes
+        of a parameter it takes by value, which is made as the caller said:
+        see :meth:`handed_to_take`.
+        """
+
+        beside = self.unit.taking.get(node.name)
+        if beside is not None and beside[0] < len(node.arguments):
+            if self.taken(node.arguments[beside[0]]):
+                return Call(node.token, beside[1], node.arguments)
+            return node
+        copier = self.unit.copiers.get(node.name)
+        if copier is None or len(node.arguments) != 2:
+            return node
+        tag, construct = copier
+        if tag not in self.unit.moves:
+            return node
+        source = node.arguments[1]
+        if (
+            construct
+            and isinstance(source, Identifier)
+            and source.name.startswith(_HANDED_BY_VALUE)
+        ):
+            return Call(node.token, self.unit.moves[tag][3], node.arguments)
+        if self.taken(source):
+            return Call(
+                node.token, self.unit.moves[tag][0 if construct else 1], node.arguments
+            )
+        return node
+
+    def a_temporary(self, node: Node) -> bool:
+        """Whether this address is of a temporary, and not of a moved object."""
+
+        while isinstance(node, Cast):
+            node = node.operand
+        if (
+            isinstance(node, Unary)
+            and node.operator == "&"
+            and isinstance(node.operand, Unary)
+            and node.operand.operator == "*"
+        ):
+            return self.a_temporary(node.operand.operand)
+        if isinstance(node, Identifier):
+            if node.name.startswith(_OWNED):
+                return True
+            if not node.name.startswith(_HANDED_BY_VALUE):
+                return False
+            held = self.lookup(node.name)
+            return held is not None and held.in_place and held.handed_on in ("", "t")
+        if not (
+            isinstance(node, Unary)
+            and node.operator == "&"
+            and isinstance(node.operand, Identifier)
+            and self.takes_from(node.operand)
+        ):
+            return False
+        held = self.lookup(node.operand.name)
+        return held is not None and held.handed_on in ("", "t")
+
+    def built_in_place(self, function: Function, node: Call) -> Function:
+        """`function`, in the form whose parameters are what it is handed.
+
+        A temporary given to a parameter taken by value is that parameter:
+        C++ builds it where the function will use it, makes no copy and no
+        move, and takes it apart at the end of the statement the call is in.
+        A function here is handed an address and builds its parameter from
+        it, which is one object too many - so a call handed a temporary is
+        of a second form of the function, lowered from the same body, where
+        the parameter's name is the temporary itself. The caller, which has
+        it taken apart already, goes on doing that.
+        """
+
+        if function.body is None:
+            return function
+        places = [
+            f"{place}{self.handed_as(name, argument)}"
+            for place, ((ctype, name), argument) in enumerate(
+                zip(function.parameters, node.arguments)
+            )
+            if name.startswith(_HANDED_BY_VALUE)
+            and isinstance(ctype, PointerType)
+            and isinstance(ctype.target, StructType)
+            and ctype.target.name in self.unit.owning
+            and (
+                name.startswith((_HANDED_ON, _HANDED_TO_READ))
+                or self.a_temporary(argument)
+            )
+        ]
+        if not places:
+            return function
+        named = f"{function.name}{_IN_PLACE}{'_'.join(places)}"
+        held = self.placed.get(named)
+        if held is None:
+            held = dataclasses.replace(function, name=named)
+            self.placed[named] = held
+        return held
+
+    def handed_as(self, name: str, argument: Node) -> str:
+        """How a parameter in place was handed over, where it is handed on."""
+
+        if name.startswith(_HANDED_TO_READ):
+            return "l"
+        if not name.startswith(_HANDED_ON):
+            return ""
+        if self.a_temporary(argument):
+            return "t"
+        if isinstance(argument, Identifier) and argument.name.startswith(_HANDED_BY_VALUE):
+            held = self.lookup(argument.name)
+            return held.handed_on or "l" if held is not None else "l"
+        return "m" if self.taken(argument) else "l"
+
+    def note_what_is_in_place(self, function: Function) -> None:
+        """Mark the parameters of a form `built_in_place` made."""
+
+        if _IN_PLACE not in function.name:
+            return
+        for place in function.name.rsplit(_IN_PLACE, 1)[1].split("_"):
+            index = place.rstrip("lmt")
+            held = self.lookup(function.parameters[int(index)][1])
+            assert held is not None
+            held.in_place = True
+            held.handed_on = place[len(index):]
+
+    def already_in_place(self, node: Call) -> bool:
+        """Whether this call builds, or takes apart, a parameter in place."""
+
+        if len(node.arguments) == 1 and node.name.endswith("__dtor"):
+            whole = node.arguments[0]
+            if not (isinstance(whole, Unary) and whole.operator == "&"):
+                return False
+            whole = whole.operand
+            while isinstance(whole, MemberAccess) and not whole.through_pointer:
+                whole = whole.base
+            if not isinstance(whole, Identifier):
+                return False
+            held = self.lookup(whole.name)
+            return held is not None and held.in_place and held.indirect
+        if len(node.arguments) != 2 or not isinstance(node.arguments[1], Identifier):
+            return False
+        if not node.arguments[1].name.startswith(_HANDED_BY_VALUE):
+            return False
+        copier = self.unit.copiers.get(node.name)
+        if node.name not in _BUILT_FROM_ANOTHER and not (copier and copier[1]):
+            return False
+        held = self.lookup(node.arguments[1].name)
+        return held is not None and held.in_place
+
+    def handed_to_take(self, name: str, ctype: CType, argument: Node) -> bool:
+        """Whether an argument is one the function may take from.
+
+        A parameter taken by value is the function's own object, and the
+        function is what builds it - from what it was handed, which is an
+        address. Whether to copy or to move is the caller's to say, and it
+        says it in the address: an object is never at an odd one, so one
+        that is odd is the object below it, to be taken from.
+        """
+
+        return (
+            name.startswith(_HANDED_BY_VALUE)
+            and isinstance(ctype, PointerType)
+            and isinstance(ctype.target, StructType)
+            and ctype.target.name in self.unit.moves
+            and ctype.target.alignment > 1
+            and not name.startswith((_HANDED_ON, _HANDED_TO_READ))
+            and self.taken(argument)
+            and not self.a_temporary(argument)
+        )
 
     def copy_bytes(
         self, ctype: "StructType", address: IntExpression, source: IntExpression
@@ -6595,7 +7160,7 @@ class Lowerer:
             tuple(item for item, _name in function.parameters),
             function.convention,
         )
-        return ctype, FunctionAddress(name)
+        return ctype, FunctionAddress(function.name)
 
 
     def math_of_another_width(self, node: Call) -> "Value | None":
@@ -7017,6 +7582,10 @@ class Lowerer:
 
         if len(node.arguments) != 2:
             self.error(f"{node.name}() takes two addresses", node.token)
+        how = _BUILT_FROM_ANOTHER[node.name]
+        moved = how != "copy" or self.taken(node.arguments[1]) or (
+            self.returned_from_here(node)
+        )
         destination = self.rvalue(node.arguments[0])
         source = self.rvalue(node.arguments[1])
         if not isinstance(destination.ctype, PointerType):
@@ -7060,11 +7629,46 @@ class Lowerer:
                 f"points at, and this is {source.ctype}",
                 node.token,
             )
+        if (
+            isinstance(node.arguments[1], Identifier)
+            and node.arguments[1].name.startswith(_HANDED_BY_VALUE)
+            and held.name in self.unit.moves
+        ):
+            return self.call(
+                Call(node.token, self.unit.moves[held.name][3], node.arguments)
+            )
+        if how == "relocate" and held.name in self.unit.moves:
+            moved = self.unit.moves[held.name][2]
         if not self.copied_by_code(
-            held, destination.expr, source.expr, node.token, construct=True
+            held, destination.expr, source.expr, node.token,
+            construct=how != "move over", taken=moved,
         ):
             self.copy_bytes(held, destination.expr, source.expr)
         return Value(VOID, IntConstant(0))
+
+    def returned_from_here(self, node: Call) -> bool:
+        """Whether this copy is of the function's own object, being returned.
+
+        `return held;` where `held` is about to go out of scope: C++ moves
+        it, asked to or not. And `throw held;` the same.
+        """
+
+        where, source = node.arguments
+        if not (
+            isinstance(where, Identifier)
+            and where.name in ("__ret", _RAISED_OUT)
+            and isinstance(source, Unary)
+            and source.operator == "&"
+            and isinstance(source.operand, Identifier)
+        ):
+            return False
+        held = self.lookup(source.operand.name)
+        return (
+            held is not None
+            and not held.static
+            and not held.fixed
+            and isinstance(held.ctype, StructType)
+        )
 
     def default_into(self, node: Call) -> Value:
         """`__py2bin_default_into(&to)`: build an object where nothing was.
@@ -7123,7 +7727,7 @@ class Lowerer:
         "snprintf": ("__py2bin_snprintf_rt", 2),
     }
 
-    def formatted_as_it_runs(self, node: Call) -> Call:
+    def formatted_as_it_runs(self, node: Call, answered: bool = False) -> Call:
         """`printf(fmt, ...)` where `fmt` is not a literal.
 
         A literal format is laid out here, at compile time, which is why the
@@ -7131,6 +7735,10 @@ class Lowerer:
         and is not rare: a message table, a format chosen by a condition, a
         translated string. Those go to the formatter <stdio.h> carries, which
         reads the format as the program runs.
+
+        So does a literal with something in it the laid-out form does not
+        have - `%.*s`, `%#x`, `%.3d`, `%o`, `%p` - and one whose count of
+        characters is wanted, which is what `answered` says.
         """
 
         entry = self._FORMATTED_AS_IT_RUNS.get(node.name)
@@ -7139,20 +7747,31 @@ class Lowerer:
         reader, at = entry
         if (
             len(node.arguments) <= at
-            or isinstance(node.arguments[at], StringLiteral)
             or reader not in self.unit.functions
+            or (
+                isinstance(node.arguments[at], StringLiteral)
+                and not _read_as_it_runs(
+                    node.arguments[at], len(node.arguments) - at - 1, answered
+                )
+            )
         ):
             return node
         return Call(node.token, reader, list(node.arguments))
 
     def call(self, node: Call) -> Value:
-        node = self.formatted_as_it_runs(node)
+        node = self.formatted_as_it_runs(node, answered=node.name in ("printf", "fprintf"))
         narrower = self.math_of_another_width(node)
         if narrower is not None:
             return narrower
-        if node.name == "__py2bin_copy_into" and node.name not in self.unit.functions:
+        if self.unit.owning and self.already_in_place(node):
+            return Value(VOID, IntConstant(0))
+        if node.name in _BUILT_FROM_ANOTHER and node.name not in self.unit.functions:
             return self.copy_into(node)
-        if node.name == "__py2bin_default_into" and node.name not in self.unit.functions:
+        if node.name.startswith(_TAKEN) and len(node.arguments) == 1:
+            return self.rvalue(node.arguments[0])
+        if self.unit.owning or self.unit.taking:
+            node = self.moving_call(node)
+        if node.name in _BUILT_FROM_NOTHING and node.name not in self.unit.functions:
             return self.default_into(node)
         if node.name == "abs":
             overloaded = self.abs_overload(node)
@@ -7271,6 +7890,8 @@ class Lowerer:
                 "process entry point, and its 'return' exits the process",
                 node.token,
             )
+        if self.unit.owning:
+            function = self.built_in_place(function, node)
         if self.calls_are_real:
             return self.direct_call(function, node)
         return self.inline(function, node)
@@ -7646,7 +8267,7 @@ class Lowerer:
         area: "IntExpression | None" = (
             self.gather_variadic(function, node) if function.variadic else None
         )
-        for position, (argument, (parameter_type, _name)) in enumerate(
+        for position, (argument, (parameter_type, name)) in enumerate(
             zip(node.arguments, function.parameters), 1
         ):
             what = f"argument {position} of {function.name}()"
@@ -7669,6 +8290,15 @@ class Lowerer:
                 argument.token,
                 what,
             )
+            if self.handed_to_take(name, parameter_type, argument):
+                prepared.append(
+                    IntBinary(
+                        "add",
+                        self.stored_bits(converted, parameter_type),
+                        IntConstant(1),
+                    )
+                )
+                continue
             prepared.append(self.stored_bits(converted, parameter_type))
         if area is not None:
             # One more argument than the program wrote: where the extras are.
@@ -8052,6 +8682,7 @@ class Lowerer:
             )
             if self.stack_slots != wanted:
                 raise AssertionError("parameter slots must be slots 0..n-1")
+            self.note_what_is_in_place(function)
             self.copy_aggregates_in(function, copied)
             context = FunctionContext(
                 function,
@@ -8148,6 +8779,7 @@ class Lowerer:
                     SlotAddress(local.slot), expression, size_of(parameter_type)
                 )
             )
+        self.note_what_is_in_place(function)
         room = None
         if isinstance(function.result, StructType):
             # The room for the answer belongs to this frame either way when
@@ -8551,6 +9183,16 @@ class Lowerer:
             if isinstance(ctype, VoidType):
                 self.error(f"{name!r} cannot have type void", node.token)
             if (
+                isinstance(ctype, FunctionType)
+                and initializer is None
+                and self.lookup(name) is None
+                and (name in self.unit.functions or name in self.unit.externs)
+            ):
+                # `int later(int);` inside a block names the function of the
+                # file, which this unit has: nothing is declared here that
+                # was not already.
+                continue
+            if (
                 isinstance(ctype, ArrayType)
                 and isinstance(initializer, tuple)
                 and len(initializer[1]) == 1
@@ -8566,7 +9208,23 @@ class Lowerer:
             self.settle_lengths(ctype, node.token)
             if isinstance(ctype, ArrayType) and ctype.count is None:
                 ctype = self.deduce_array(ctype, initializer, node.token)
+            if initializer is None and isinstance(ctype, StructType):
+                passed = self.lookup(_HANDED_BY_VALUE + name)
+                if passed is not None and passed.in_place and name not in self.scopes[-1]:
+                    # The parameter itself, at the address handed over.
+                    self.scopes[-1][name] = Local(
+                        ctype, passed.slot, indirect=True, in_place=True,
+                        handed_on=passed.handed_on,
+                    )
+                    continue
             local = self.declare(name, ctype, node.token)
+            local.fixed = node.fixed
+            if (
+                name.startswith(_A_TEMPORARY)
+                and isinstance(ctype, PointerType)
+                and isinstance(initializer, Node)
+            ):
+                local.taken = self.taken(initializer)
             if initializer is None:
                 continue
             if isinstance(ctype, ArrayType):
@@ -11123,6 +11781,10 @@ class Lowerer:
         self.emit(Label(onward))
         after = self.new_label("fp_not_zero")
         self.emit(JumpIfFalse(IntCompare("eq", IntLoad(align), IntConstant(2)), after))
+        # `inf` and `nan` are filled with blanks whatever the flag says. Every
+        # number ends in a digit or a point, and those two end in a letter.
+        last = HeapLoad(_binary("add", text, _binary("sub", IntLoad(written), IntConstant(1))), 1)
+        self.emit(JumpIfFalse(IntCompare("lt", last, IntConstant(65)), after))
         self.emit(Jump(zeros))
         self.emit(Label(after))
         # Right-aligned with spaces, which is what a bare width means.

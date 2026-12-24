@@ -2149,9 +2149,13 @@ def encode_windows(
                 call("GetStdHandle")
                 words.extend((0xF94003E1, 0x910043FF))  # ldr x1,[sp]; add sp,#16
                 words.extend((0xF94003E2, 0x910043FF))  # ldr x2,[sp]; add sp,#16
+                # The count WriteFile stores needs room of its own: [sp] is
+                # where a function keeps x29 and x30.
+                words.append(_sub_sp(16))
                 words.append(0x910003E3)  # mov x3, sp
                 words.extend(_mov(4, 0))
                 call("WriteFile")
+                words.append(0x910043FF)  # add sp, sp, #16
                 continue
             if isinstance(operation, AtomicSwap):
                 _expression(words, operation.address, slot_base, refs)
@@ -2194,9 +2198,13 @@ def encode_windows(
                 words.append(0)  # add  x1, x1, #offset-in-page
                 string_references.append((string_index, operation.data))
                 words.extend(_mov(2, len(operation.data)))
+                # The count WriteFile stores needs room of its own: [sp] is
+                # where a function keeps x29 and x30.
+                words.append(_sub_sp(16))
                 words.append(0x910003E3)  # mov x3, sp
                 words.extend(_mov(4, 0))
                 call("WriteFile")
+                words.append(0x910043FF)  # add sp, sp, #16
             elif isinstance(operation, Store):
                 _expression(words, operation.value, slot_base, refs)
                 words.extend(_slot_instruction(False, operation.slot, slot_base))
@@ -2254,9 +2262,15 @@ def encode_windows(
         words.extend(_frame_sub(frame))
         words.append(0xA9007BFD)  # stp x29, x30, [sp]
         words.append(0x910003FD)  # mov x29, sp
-        for index in range(function.parameters):
+        for index in range(min(function.parameters, ARM64_ARGUMENT_REGISTERS)):
             words.extend(_slot_instruction(False, index, 16, index))
+        for index in range(ARM64_ARGUMENT_REGISTERS, function.parameters):
+            incoming = frame + (index - ARM64_ARGUMENT_REGISTERS) * 8
+            words.extend(_frame_reference(incoming, 0xF9400000, 0))
+            words.extend(_slot_instruction(False, index, 16))
+        # E: SP may have moved: an array of run-time length lies below it.
         epilogue = (
+            0x910003BF,  # mov sp, x29
             0xA9407BFD,  # ldp x29, x30, [sp]
             *_frame_add(frame),
             0xD65F03C0,  # ret
@@ -2285,7 +2299,7 @@ def encode_windows(
             code_address + offsets[name] * 4,
         )
     image = bytearray(struct.pack(f"<{len(words)}I", *words))
-    for instruction_index, symbol in function_references:
+    for instruction_index, symbol in (*function_references, *refs.externs):
         instruction_address = code_address + instruction_index * 4
         target = imports[symbol]
         page_delta = (target & ~0xFFF) - (instruction_address & ~0xFFF)
@@ -2309,10 +2323,22 @@ def encode_windows(
             *_adrp_add(1, instruction_address, data_address),
         )
         image.extend(data)
+    for instruction_index, data, register in refs.strings:
+        instruction_address = code_address + instruction_index * 4
+        data_address = code_address + len(image)
+        struct.pack_into(
+            "<II",
+            image,
+            instruction_index * 4,
+            *_adrp_add(register, instruction_address, data_address),
+        )
+        image.extend(data)
     if image_statics:
         # The writer needs the sites as well as the code: it is the only
         # thing that knows where the data section ends up.
-        return bytes(image), refs.statics
+        return bytes(image), [
+            (index * 4, offset) for index, offset in refs.statics
+        ]
     return bytes(image)
 
 
@@ -2389,7 +2415,7 @@ _DARWIN_SYSCALLS = _Syscalls(
 #: differ in arity and in count, not just in numbering.
 _LINUX_SYSCALLS = _Syscalls(
     write_number=64,
-    exit_number=93,
+    exit_number=94,  # exit_group: a program that ends takes its threads along
     mmap_number=222,
     mmap_flags=0x22,
     svc=0xD4000001,

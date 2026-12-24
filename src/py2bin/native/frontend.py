@@ -289,6 +289,9 @@ WINDOWS_API: dict[str, tuple[str, tuple[str, ...], str, str]] = {
     "Sleep": ("Sleep", ("int",), "void", "KERNEL32.dll"),
     "GetTickCount": ("GetTickCount", (), "int", "KERNEL32.dll"),
     "GetTickCount64": ("GetTickCount64", (), "int", "KERNEL32.dll"),
+    "GetSystemTimeAsFileTime": (
+        "GetSystemTimeAsFileTime", ("ptr",), "void", "KERNEL32.dll",
+    ),
     "GetLastError": ("GetLastError", (), "int", "KERNEL32.dll"),
     "SetLastError": ("SetLastError", ("int",), "void", "KERNEL32.dll"),
     "GetCurrentProcessId": ("GetCurrentProcessId", (), "int", "KERNEL32.dll"),
@@ -300,6 +303,7 @@ WINDOWS_API: dict[str, tuple[str, tuple[str, ...], str, str]] = {
     #: Where the platform says scratch files go, which is what
     #: `std::filesystem::temp_directory_path()` answers with.
     "GetTempPathA": ("GetTempPathA", ("int", "ptr"), "int", "KERNEL32.dll"),
+    "GetTempPathW": ("GetTempPathW", ("int", "ptr"), "int", "KERNEL32.dll"),
 
     #: Sockets, which on Windows are a library of the platform's like any
     #: other - `ws2_32.dll` ships with the system and is bound by the loader.
@@ -376,7 +380,14 @@ WINDOWS_API: dict[str, tuple[str, tuple[str, ...], str, str]] = {
         "ptr",
         "KERNEL32.dll",
     ),
+    "CreateFileW": (
+        "CreateFileW",
+        ("ptr", "int", "int", "ptr", "int", "int", "ptr"),
+        "ptr", "KERNEL32.dll",
+    ),
     "DeleteFileA": ("DeleteFileA", ("ptr",), "int", "KERNEL32.dll"),
+    "DeleteFileW": ("DeleteFileW", ("ptr",), "int", "KERNEL32.dll"),
+    "GetFileSizeEx": ("GetFileSizeEx", ("ptr", "ptr"), "int", "KERNEL32.dll"),
     "GetFileSize": ("GetFileSize", ("ptr", "ptr"), "int", "KERNEL32.dll"),
     "SetConsoleOutputCP": ("SetConsoleOutputCP", ("int",), "int", "KERNEL32.dll"),
     "SetConsoleCP": ("SetConsoleCP", ("int",), "int", "KERNEL32.dll"),
@@ -558,13 +569,24 @@ WINDOWS_API: dict[str, tuple[str, tuple[str, ...], str, str]] = {
     "CreateDirectoryA": ("CreateDirectoryA", ("ptr", "ptr"), "int", "KERNEL32.dll"),
     "RemoveDirectoryA": ("RemoveDirectoryA", ("ptr",), "int", "KERNEL32.dll"),
     "MoveFileA": ("MoveFileA", ("ptr", "ptr"), "int", "KERNEL32.dll"),
+    "MoveFileExA": ("MoveFileExA", ("ptr", "ptr", "int"), "int", "KERNEL32.dll"),
     "GetFileAttributesA": ("GetFileAttributesA", ("ptr",), "int", "KERNEL32.dll"),
     "SetFilePointer": (
         "SetFilePointer", ("ptr", "int", "ptr", "int"), "int", "KERNEL32.dll",
     ),
+    "SetFilePointerEx": (
+        "SetFilePointerEx", ("ptr", "int", "ptr", "int"), "int", "KERNEL32.dll",
+    ),
     "GetCurrentDirectoryA": (
         "GetCurrentDirectoryA", ("int", "ptr"), "int", "KERNEL32.dll",
     ),
+    "GetCurrentDirectoryW": (
+        "GetCurrentDirectoryW", ("int", "ptr"), "int", "KERNEL32.dll",
+    ),
+    "CreateDirectoryW": ("CreateDirectoryW", ("ptr", "ptr"), "int", "KERNEL32.dll"),
+    "RemoveDirectoryW": ("RemoveDirectoryW", ("ptr",), "int", "KERNEL32.dll"),
+    "MoveFileExW": ("MoveFileExW", ("ptr", "ptr", "int"), "int", "KERNEL32.dll"),
+    "GetFileAttributesW": ("GetFileAttributesW", ("ptr",), "int", "KERNEL32.dll"),
 }
 
 _CABI_SYMBOLS: dict[str, tuple[str, tuple[str, ...]]] = {

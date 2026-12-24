@@ -270,6 +270,35 @@ _C99_MATH = frozenset(
 )
 
 
+#: What `msvcrt.dll` calls a function the rest of the world has another name
+#: for. Asked for by the usual one, the program would not start.
+_WINDOWS_SPELLS = {
+    "copysign": "_copysign",
+    "getpid": "_getpid",
+    "hypot": "_hypot",
+}
+
+#: What POSIX has and no library of Windows does.
+_POSIX_ONLY = frozenset(
+    {
+        "clock_gettime",
+        "getgid",
+        "getppid",
+        "getuid",
+        "pthread_create",
+        "pthread_join",
+        "pthread_self",
+        "usleep",
+    }
+)
+
+
+def windows_spelling(symbol: str) -> str:
+    """The name a vetted symbol is exported under on Windows."""
+
+    return _WINDOWS_SPELLS.get(symbol, symbol)
+
+
 def windows_symbol_library(symbol: str, python_dll: str) -> str:
     """Which DLL a vetted symbol is imported from.
 
@@ -285,6 +314,11 @@ def windows_symbol_library(symbol: str, python_dll: str) -> str:
         raise ValueError(
             f"{symbol!r} is part of the Objective-C runtime, which exists on "
             "darwin only; there is no Windows import for it"
+        )
+    if symbol in _POSIX_ONLY:
+        raise ValueError(
+            f"{symbol!r} is a POSIX function and no library of Windows has it, "
+            "so a program calling it would not start there"
         )
     api = _windows_api()
     if symbol in api:

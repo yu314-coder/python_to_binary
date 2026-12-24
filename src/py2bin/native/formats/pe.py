@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import struct
 
+from ...cabi_tables import windows_spelling
 from ..ir import Module
 from ..arm64 import _adr, _mov, _sub_sp
 from ..arm64 import encode_windows as encode_windows_arm64
@@ -98,7 +99,7 @@ def _imports_from_libraries(
             name_offsets[(name, symbol)] = len(data)
             # IMAGE_IMPORT_BY_NAME: a 2-byte hint the loader may ignore, then
             # the name.
-            data.extend(b"\0\0" + symbol.encode("ascii") + b"\0")
+            data.extend(b"\0\0" + windows_spelling(symbol).encode("ascii") + b"\0")
             if len(data) & 1:
                 data.append(0)
     addresses: dict[str, int] = {}
@@ -163,16 +164,16 @@ def _pe_image(
     # move the stack pointer down by the whole frame and then write at the new
     # low end, so a frame larger than a page steps clean over the guard page and
     # the write lands in reserved-but-uncommitted memory - an access violation
-    # rather than a stack that grows. Committing enough up front for the largest
-    # frame in the image means every such write lands inside committed memory
-    # and no guard page is ever involved. The alternative, a probe loop in each
-    # prologue touching one byte per page, is what MSVC emits; it is also
-    # machine code for two architectures that cannot be run or tested here,
-    # where this is a header field with exactly this purpose.
+    # rather than a stack that grows. Room for the largest frame was made ready
+    # ahead, which a recursion used up before the large frame was reached; so
+    # all of the stack is, and no guard page is ever involved. Memory made
+    # ready is only set aside: none of it is used before it is written to.
+    # As much of it as the other systems give a program's first thread, for a
+    # recursion that fits there to fit here.
     page = 0x1000
-    guard_slack = 4 * page  # room for the guard pages Windows keeps below it
-    stack_commit = max(page, _align(stack_bytes + guard_slack, page))
-    stack_reserve = max(0x100000, _align(stack_commit + guard_slack, page))
+    guard_slack = 8 * page  # room for the guard pages Windows keeps below it
+    stack_reserve = max(0x800000, _align(stack_bytes + guard_slack, page))
+    stack_commit = stack_reserve
     if stack_reserve > _MAXIMUM_STACK_RESERVE:
         raise ValueError(
             f"a frame of {stack_bytes} bytes would need a "

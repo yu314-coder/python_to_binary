@@ -41,8 +41,10 @@ import sys
 import zlib
 from dataclasses import dataclass, field, replace as _a_copy_with
 from pathlib import Path
+from typing import NamedTuple
 
-from . import patterns as re
+from . import cpp_parts
+from . import cpp_braced_members, patterns as re
 
 
 class CppTranslationError(ValueError):
@@ -168,6 +170,10 @@ class Member:
     #: as an ordinary member the name came out as `&slot`, so nothing matched
     #: a use of it and the struct itself was not C.
     reference: bool = False
+    #: One of an anonymous union's, or an anonymous struct's: the whole of it
+    #: as it was written. C has them too and reaches into one as C++ does, so
+    #: the struct holds it once, where the first of its members stands.
+    within: str = ""
 
 
 @dataclass
@@ -661,15 +667,19 @@ def _matching(text: str, opening: int) -> int:
     )
 
 
-def _line_of(text: str, index: int) -> int:
-    return text.count("\n", 0, index) + 1
-
-
 #: `final` after the name says nothing may derive from it, which C++ checks
 #: and C has no way to state - so it is read and dropped, the way `override`
 #: is on a member.
+#: What a template's name may have after it: `Base<int>`, `Base<Pair<int, T>>`,
+#: as a class's head and an initialiser name one.
+_NAMED_WITH_ARGUMENTS = (
+    r"(?:\s*<(?:[^<>;{}()=]|<(?:[^<>;{}()=]|<[^<>;{}()=]*>)*>)*>)?"
+)
 #: A base, with the words C++ lets stand in front of it.
-_ONE_BASE = r"(?:public|private|protected)?\s*(?:virtual\s+)?[A-Za-z_]\w*\s*"
+_ONE_BASE = (
+    r"(?:public|private|protected)?\s*(?:virtual\s+)?[A-Za-z_]\w*"
+    rf"{_NAMED_WITH_ARGUMENTS}\s*"
+)
 _CLASS_HEAD = re.compile(
     r"\b(class|struct)\s+([A-Za-z_]\w*)\s*(?:final\s*)?"
     # Every base, not only the first. `struct C : A, B` is one class with two,
@@ -1044,7 +1054,15 @@ def _bases_of(head: "re.Match[str]") -> "list[str]":
     if not spelled:
         return []
     found: "list[str]" = []
-    for part in spelled.split(","):
+    parts = _split_template_arguments(spelled) if "<" in spelled else spelled.split(",")
+    for part in parts:
+        if "<" in part:
+            # Named by the template, until its copies are written out.
+            opened = part.index("<")
+            words = part[:opened].split()
+            if words:
+                found.append(f"{words[-1]}{part[opened:].strip()}")
+            continue
         words = [
             word
             for word in part.split()
@@ -1336,7 +1354,7 @@ def _split_members(body: str, name: str, filename: str, at: int) -> Class:
                 # member is declared, which is how a program says "one of
                 # these, whichever is live". The brace is a body and not a
                 # method's, and reading it as one asked what `union` returns.
-                found.members.append(
+                found.members.extend(
                     _tagged_member(body, brace, close, head, filename, at + index)
                 )
                 index = bare.find(";", close) + 1
@@ -1381,7 +1399,11 @@ def _split_members(body: str, name: str, filename: str, at: int) -> Class:
             # member, and read as a method it made the struct a class - which
             # was lifted away, leaving `typedef ALIASES;` behind.
             undecorated = _without_bounds(_without_decorations(declaration))
-            if "(" in undecorated and not _DECLARATOR_SHAPED.match(undecorated):
+            if (
+                "(" in undecorated
+                and not _DECLARATOR_SHAPED.match(undecorated)
+                and not _A_VALUE_FIRST.match(_without_literals(undecorated))
+            ):
                 # A member function declared here and defined outside. Told
                 # apart from `int (*op)(int);` by what follows the first
                 # parenthesis: a method's holds its parameters, a declarator's
@@ -1398,6 +1420,24 @@ def _split_members(body: str, name: str, filename: str, at: int) -> Class:
                 # `int n = 7;` on the member itself. C has no such thing, so
                 # the value is taken off the declaration and put into every
                 # constructor, which is where C++ says it happens.
+                apart = (
+                    _values_apart(declaration)
+                    if "=" in declaration and "," in declaration
+                    else []
+                )
+                if len(apart) > 1:
+                    # `int data = 3, size = 4;` - a value to each. Read as
+                    # one, the first was given `3, size = 4`, an assignment
+                    # to whatever `size` was where the constructor ran.
+                    for one in apart:
+                        one, given = _member_value(one)
+                        if given is not None:
+                            found.member_values.append(given)
+                        found.members.extend(
+                            _members_from(one, filename, at + index)
+                        )
+                    index = statement_end + 1
+                    continue
                 declaration, given = _member_value(declaration)
                 if given is not None:
                     found.member_values.append(given)
@@ -1412,6 +1452,23 @@ def _split_members(body: str, name: str, filename: str, at: int) -> Class:
         index = statement_end + 1
     return found
 
+
+def _values_apart(declaration: str) -> "list[str]":
+    """`int a = 1, *b = 0` as `int a = 1` and `int *b = 0`."""
+
+    code = _without_literals(declaration)
+    named = _first_name_declared(code)
+    if named < 0:
+        return []
+    return [
+        one.rstrip().rstrip(";")
+        for one in _declarators_apart(declaration, code, 0, named, len(code))
+    ]
+
+
+#: `string n = string("xy", 2)`: the parentheses are in the value the member is
+#: given, and not a method's. Only an operator's name holds an `=` of its own.
+_A_VALUE_FIRST = re.compile(r"^(?![^(]*\boperator\b)[^(=]*[\w\]>]\s*=(?!=)")
 
 #: `int (*op)(int)` - a member that is a pointer to a function. The name is
 #: inside the parentheses, which is the whole reason this needs its own read.
@@ -1491,8 +1548,11 @@ def _braced_member(head: str) -> "str | None":
 
 def _tagged_member(
     body: str, brace: int, close: int, head: str, filename: str, at: int
-) -> Member:
-    """`union { ... } value;` as one member, with the type carried whole."""
+) -> "list[Member]":
+    """`union { ... } value;` as one member, with the type carried whole.
+
+    And `union { ... };` as the members it holds, which are the class's own.
+    """
 
     rest = body[close:]
     named = re.match(r"\s*(\*?)\s*([A-Za-z_]\w*)?\s*(\[[^\]]*\])?\s*;", rest)
@@ -1502,18 +1562,55 @@ def _tagged_member(
         )
     spelled = f"{head} {body[brace:close]}".strip()
     if not named.group(2):
-        raise CppTranslationError(
-            filename,
-            at,
-            f"an anonymous {head.split()[0]} member has no name, so C++ reaches "
-            f"its fields directly; py2bin does not do that yet - give it a "
-            f"name and reach them through it",
-        )
-    return Member(
+        if head.startswith("enum"):
+            raise CppTranslationError(
+                filename, at, f"cannot read the member {head!r} written here"
+            )
+        return [
+            _a_copy_with(one, within=spelled)
+            for one in _members_within(body[brace + 1: close - 1], filename, at)
+        ]
+    return [Member(
         name=named.group(2),
         ctype=f"{spelled}{' ' + named.group(1) if named.group(1) else ''}",
         array=named.group(3) or "",
-    )
+    )]
+
+
+def _members_within(inside: str, filename: str, at: int) -> "list[Member]":
+    """What an anonymous union or struct declares, nested ones included."""
+
+    bare = _without_literals(inside)
+    found: "list[Member]" = []
+    index = 0
+    while index < len(bare):
+        if bare[index].isspace() or bare[index] == ";":
+            index += 1
+            continue
+        ends = bare.find(";", index)
+        brace = bare.find("{", index)
+        if brace >= 0 and (ends < 0 or brace < ends):
+            head = inside[index:brace].strip()
+            if not _TAGGED_MEMBER.match(head):
+                raise CppTranslationError(
+                    filename, at,
+                    f"an anonymous union holding `{head} {{`, which is more than "
+                    f"data; give the union a name, or what it holds one",
+                )
+            close = _matching(bare, brace)
+            found.extend(_tagged_member(inside, brace, close, head, filename, at))
+            index = bare.find(";", close) + 1
+            continue
+        declared = inside[index: ends if ends >= 0 else len(inside)].strip()
+        if "=" in bare[index: ends if ends >= 0 else len(inside)]:
+            raise CppTranslationError(
+                filename, at,
+                f"an anonymous union whose member `{declared}` is given a value "
+                f"where it is declared; give it in the constructor",
+            )
+        found.extend(_members_from(declared, filename, at))
+        index = ends + 1 if ends >= 0 else len(bare)
+    return found
 
 def _members_from(
     declaration: str, filename: str, at: int
@@ -1747,12 +1844,8 @@ def _method_from(head: str, body: str, filename: str, at: int) -> Method:
             )
         # `*x` and `x * y` are written the same and are not the same member.
         # The parameter list is what says which: a unary operator takes none.
-        named = _OPERATOR_NAMES[symbol]
-        if not parameters.strip():
-            named = {
-                "*": _DEREFERENCE, "-": _NEGATE, "&": _ADDRESS_OF
-            }.get(symbol, named)
-        elif named in _POSTFIX:
+        named = _operator_method_name(symbol, not parameters.strip())
+        if parameters.strip() and named in _POSTFIX:
             # The parameter of `operator++(int)` is never given a value; it is
             # there so the two spellings can be told apart.
             named = _POSTFIX[named]
@@ -1766,6 +1859,18 @@ def _method_from(head: str, body: str, filename: str, at: int) -> Method:
         return decorated(Method("", "void", parameters, body, at))
     return decorated(Method(words[-1], " ".join(words[:-1]), parameters, body, at))
 
+
+
+def _operator_method_name(symbol: str, alone: bool) -> str:
+    """What the method an operator is written as is called.
+
+    `alone` where it takes no operand but the object it is used on.
+    """
+
+    named = _OPERATOR_NAMES[symbol]
+    if not alone:
+        return named
+    return {"*": _DEREFERENCE, "-": _NEGATE, "&": _ADDRESS_OF}.get(symbol, named)
 
 
 #: Whether the file throws at all.
@@ -2065,7 +2170,7 @@ class _Plainer:
             elif _answers_a_class(typed, classes) is not None:
                 self.kinds.append("object")
                 bare = typed if re.search(r"\bconst\b", typed) else f"const {typed}"
-                self.plain.append(f"{bare} *{name}")
+                self.plain.append(f"{bare} *{_OWNED}{name}")
             else:
                 self.kinds.append("")
                 self.plain.append(part)
@@ -2408,16 +2513,23 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
                 continue
             writer = f"plainer__py2bin_{name}"
             if name not in made:
+                # An object was made for the call by whoever makes it, and is
+                # the parameter of the function called.
                 given = ", ".join(
-                    f"*{one_name}" if kind else one_name
+                    f"*{_OWNED if kind == 'object' else ''}{one_name}"
+                    if kind else one_name
                     for one_name, kind in zip(shape.names, shape.kinds)
                 )
                 head = f"static {shape.plain_answer} {writer}({', '.join(shape.plain)})"
                 if shape.held is not None:
                     body = (
                         f"{{ {shape.held} __py2bin_made = {name}({given}); "
-                        f"{shape.held} *__py2bin_where = new {shape.held}(__py2bin_made); "
-                        f"return __py2bin_where; }}"
+                        # Its bytes handed on, and not a copy of it: there is
+                        # one object, which is built here and lands there.
+                        f"{shape.held} *__py2bin_where = ({shape.held} *)"
+                        f"malloc(sizeof({shape.held})); "
+                        f"{cpp_parts.moved_whole('__py2bin_where', '&__py2bin_made', shape.held)} "
+                        f"{cpp_parts.gone('__py2bin_made')} return __py2bin_where; }}"
                     )
                 elif shape.answers.strip() == "void":
                     body = f"{{ {name}({given}); }}"
@@ -2453,8 +2565,9 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
         if shape.held is not None:
             body = (
                 f"{{ {addresses}{shape.held} *__py2bin_where = __py2bin_called({given}); "
-                f"{shape.held} __py2bin_what = *__py2bin_where; "
-                f"delete __py2bin_where; return __py2bin_what; }}"
+                f"{shape.held} __py2bin_what; {_FILLED_MARK}(__py2bin_what); "
+                f"{cpp_parts.moved_whole('&__py2bin_what', '__py2bin_where', shape.held)} "
+                f"free((void *)__py2bin_where); return __py2bin_what; }}"
             )
         elif shape.answers.strip() == "void":
             body = f"{{ {addresses}__py2bin_called({given}); }}"
@@ -2491,6 +2604,813 @@ def _pointers_to_functions_answering_objects(text: str) -> str:
     for _index, (start, end, fresh) in order:
         out = out[:start] + fresh + out[end:]
     return out
+
+
+# --- lambdas standing where a pointer to a function goes ----------------------
+#
+# A lambda that captures nothing converts to a pointer to a function, and one
+# written where such a pointer goes is only ever that pointer. So it is written
+# as the function it is, at the top of the file, and named where it stood:
+# everything below already knows what a function's name is as a value - in a
+# table, handed to `qsort`, kept in a map. A closure of a class of its own is
+# an object there, and no object is a pointer.
+
+#: `typedef int (*Op)(int, int);`, `using Op = int (*)(int, int);`, and the
+#: function types a pointer is made to: `using Fn = int(int); Fn *f;`.
+_NAMES_A_FUNCTION_POINTER = re.compile(
+    r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;{}()]+?)\(\s*(?:\*\s*)?\)\s*\(([^;{}]*)\)\s*(?:noexcept\s*)?;"
+    r"|\btypedef\s+([^;{}()]+?)\(\s*\*\s*([A-Za-z_]\w*)\s*\)\s*\(([^;{}]*)\)\s*;"
+)
+
+#: What each function a lambda became is called.
+_A_PLAIN_FUNCTION = "__py2bin_plain_"
+
+
+class _PointedAt(NamedTuple):
+    """The function a pointer is to: what it answers and what it takes.
+
+    Both None where a pointer is wanted and nothing here says to what.
+    """
+
+    answers: "str | None"
+    listed: "str | None"
+
+
+class _PointersWanted:
+    """Where in a text a pointer to a function is what a value is for."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.code = _without_literals(text)
+        self.aliases: "dict[str, _PointedAt]" = {}
+        for one in _NAMES_A_FUNCTION_POINTER.finditer(self.code):
+            named = one.group(1) or one.group(5)
+            self.aliases[named] = _PointedAt(
+                (one.group(2) or one.group(4)).strip(),
+                (one.group(3) if one.group(1) else one.group(6)).strip(),
+            )
+
+    # A type, as it is spelled.
+    def in_a_type(self, spelled: str) -> "_PointedAt | None":
+        """What a value of this type points at, or None if it is no pointer."""
+
+        words = [
+            word for word in spelled.replace("*", " * ").replace("&", " ").split()
+            if word not in _HOW_IT_IS_STORED and word not in ("const", "volatile")
+        ]
+        return self.aliases.get(words[0]) if len(words) == 1 else None
+
+    def held_by(self, spelled: str) -> "_PointedAt | None":
+        """The same, of what a container of this type holds: `map<char, Op>`."""
+
+        opening = spelled.find("<")
+        if opening < 0:
+            return None
+        shut = spelled.rfind(">")
+        for part in _split_template_arguments(spelled[opening + 1: shut]):
+            found = self.in_a_type(part) or self.held_by(part)
+            if found is not None:
+                return found
+            written = re.fullmatch(
+                r"\s*([^()]+?)\(\s*\*\s*\)\s*\((.*)\)\s*", part, re.S
+            )
+            if written is not None:
+                return _PointedAt(written.group(1).strip(), written.group(2).strip())
+        return None
+
+    def of_a_parameter(self, part: str) -> "_PointedAt | None":
+        written = _A_FUNCTION_POINTER_HEAD.search(part)
+        if written is not None:
+            shut = _closing_paren(part, written.end() - 1)
+            return _PointedAt(
+                part[: written.start()].strip(), part[written.end(): shut].strip()
+            )
+        part = re.split(r"(?<![=!<>])=(?!=)", part, maxsplit=1)[0].strip()
+        named = re.sub(r"(?<=[\w>*&\s])\b[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)*$", "", part)
+        return self.in_a_type(part) or self.in_a_type(named)
+
+    def named(self, name: str, at: int, member: bool = False) -> "tuple[str, _PointedAt | None] | None":
+        """What `name` was declared as, read at `at`: its type, and what it
+        points at where that is a function.
+
+        The nearest declaration above; a member may be declared below what
+        uses it, and is any object's.
+        """
+
+        word = re.escape(name)
+        declared = re.compile(
+            rf"\(\s*\*\s*(?:const\s+)?{word}\s*(?:\[[^\]]*\]\s*)*\)\s*\("
+            rf"|(?<=[\w>*&])[ \t\n]*(?<![.\w]){word}\s*(?:\[[^\]]*\]\s*)*(?=[;={{(,)]|:[^:])"
+        )
+        nearest = None
+        for one in declared.finditer(self.code):
+            if one.start() >= at and (nearest is not None or not member):
+                break
+            if one.group().startswith("("):
+                start, spelled = _the_type_before(self.code, one.start())
+                if not spelled or spelled.split()[-1] in ("return", "else"):
+                    continue
+                shut = _closing_paren(self.code, one.end() - 1)
+                if shut < 0:
+                    continue
+                nearest = "", _PointedAt(
+                    " ".join(w for w in spelled.split() if w not in _HOW_IT_IS_STORED),
+                    self.text[one.end(): shut].strip(),
+                )
+                continue
+            ahead = one.start() + len(one.group()) - len(one.group().lstrip())
+            _start, spelled = _the_type_before(self.code, ahead)
+            words = re.findall(r"[A-Za-z_]\w*", spelled)
+            if not words or words[-1] in _NOT_DECLARING or words[0] in (
+                "return", "else", "throw", "delete", "new", "goto", "case", "typename", "class",
+            ):
+                continue
+            nearest = spelled, self.in_a_type(spelled)
+        return nearest
+
+    # A place, as what is written in front of it says.
+    def at(self, start: int) -> "_PointedAt | None":
+        """What a value written at `start` is for, if a pointer is."""
+
+        code = self.code
+        before = code[:start].rstrip()
+        if not before:
+            return None
+        last = before[-1]
+        if last == "+" and re.search(r"(?:[=(,?:{]|\breturn)\s*\+$", before):
+            return _PointedAt(None, None)
+        if last == ")":
+            opening = _opening_paren(before, len(before) - 1)
+            return self.in_a_type(before[opening + 1: -1]) if opening >= 0 else None
+        if last in "?:":
+            return self._of_a_conditional(len(before) - 1)
+        if last == "=":
+            if before[-2:-1] and before[-2] in "=!<>+-*/%&|^":
+                return None
+            return self._assigned(len(before) - 1)
+        if re.search(r"(?<![.\w>])return$", before):
+            return self._answered(len(before))
+        if last in "(,{":
+            return self._listed(len(before) - 1)
+        return None
+
+    def _of_a_conditional(self, at: int) -> "_PointedAt | None":
+        # `c ? <one> : <the other>`: back to where the whole of it starts.
+        depth = 0
+        index = at
+        asked = self.code[at] == "?"
+        while index > 0:
+            char = self.code[index - 1]
+            if char in ")]}":
+                depth += 1
+            elif char in "([{":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0:
+                if char == "?":
+                    asked = True
+                elif char in ";,":
+                    break
+                elif char == "=" and self.code[index - 2] not in "=!<>" and self.code[index] != "=":
+                    break
+            index -= 1
+            if depth == 0 and re.match(r"return\b", self.code[index:]) and not (
+                self.code[index - 1].isalnum() or self.code[index - 1] == "_"
+            ):
+                index += len("return")
+                break
+        return self.at(index) if asked else None
+
+    def _assigned(self, at: int) -> "_PointedAt | None":
+        """The left side of the `=` at `at`."""
+
+        code = self.code
+        left = code[:at].rstrip()
+        while left.endswith("]"):
+            depth = 0
+            for index in range(len(left) - 1, -1, -1):
+                depth += (left[index] == "]") - (left[index] == "[")
+                if depth == 0:
+                    break
+            left = left[:index].rstrip()
+        if left.endswith(")"):
+            # `int (*f)(int) = `, and `f(int (*g)(int) = <default>`.
+            opening = _opening_paren(left, len(left) - 1)
+            if opening <= 0:
+                return None
+            head = re.before(
+                r"\(\s*\*\s*(?:const\s+)?[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)*\)\s*$", code, opening
+            )
+            if head is None:
+                return None
+            _start, spelled = _the_type_before(code, head.start())
+            return _PointedAt(
+                " ".join(w for w in spelled.split() if w not in _HOW_IT_IS_STORED),
+                self.text[opening + 1: len(left) - 1].strip(),
+            ) if spelled else None
+        named = re.before(r"([A-Za-z_]\w*)$", left, len(left))
+        if named is None:
+            return None
+        member = left[: named.start()].rstrip().endswith((".", "->"))
+        held = self.named(named.group(1), len(left) + 1, member)
+        if held is None:
+            held = self.named(named.group(1), len(left) + 1, True)
+        if held is None:
+            return None
+        return held[1] or (self.held_by(held[0]) if left != code[:at].rstrip() else None)
+
+    def _gives_a_member_its_value(self, at: int) -> bool:
+        """Whether `name(` at `at` is one of `Button(Handler h) : name(h)`."""
+
+        depth = 0
+        index = at
+        while index > 0:
+            index -= 1
+            char = self.code[index]
+            if char in ")]}":
+                depth += 1
+            elif char in "([{":
+                if depth == 0:
+                    return False
+                depth -= 1
+            elif depth == 0 and char == ":":
+                return self.code[:index].rstrip()[-1:] == ")"
+            elif depth == 0 and char == ";":
+                return False
+        return False
+
+    def _answered(self, at: int) -> "_PointedAt | None":
+        """What the function around a `return` answers."""
+
+        code = self.code
+        for brace in reversed(list(_braces_open_at(code, at))):
+            head = re.before(r"\)\s*(?:const\s*)?(?:noexcept\s*)?(?:->\s*([^;{}()]+?)\s*)?$", code, brace)
+            if head is None:
+                continue
+            if head.group(1):
+                return self.in_a_type(head.group(1))
+            opening = _opening_paren(code[: head.start() + 1], head.start())
+            named = re.before(r"([~\w]+)\s*$", code, opening) if opening > 0 else None
+            if named is None:
+                if re.before(r"\]\s*$", code, opening):
+                    return None  # a lambda, which says what it answers itself
+                continue
+            if named.group(1) in ("if", "for", "while", "switch", "catch"):
+                continue
+            _start, spelled = _the_type_before(code, named.start())
+            return self.in_a_type(re.sub(r"[A-Za-z_]\w*\s*::\s*$", "", spelled))
+        return None
+
+    def _listed(self, at: int) -> "_PointedAt | None":
+        """One of a list: a call's arguments, or the values between braces."""
+
+        code = self.code
+        place = 0
+        depth = 0
+        index = at + 1
+        while index > 0:
+            index -= 1
+            char = code[index]
+            if char in ")]}":
+                depth += 1
+            elif char in "([{":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif char == "," and depth == 0:
+                place += 1
+            elif char == ";" and depth == 0:
+                return None
+        if code[index] == "(":
+            return self._handed(index, place)
+        if code[index] != "{":
+            return None
+        ahead = code[:index].rstrip()
+        if ahead.endswith(("{", ",")):
+            # An entry of a list: what the list is of, by its place in it.
+            return self._inside_an_entry(index, place)
+        spelled, wanted = self._braced(index)
+        if wanted is not None:
+            return wanted
+        return self._member_of(spelled, place) or self.held_by(spelled or "")
+
+    def _braced(self, index: int) -> "tuple[str | None, _PointedAt | None]":
+        """What the braces at `index` give a value to: its type, and what
+        each value points at where the braces hold pointers themselves."""
+
+        code = self.code
+        ahead = code[:index].rstrip()
+        if ahead.endswith("="):
+            ahead = ahead[:-1].rstrip()
+        wanted = self._assigned(len(ahead))
+        if wanted is not None:
+            return None, wanted
+        while ahead.endswith("]"):
+            ahead = ahead[: ahead.rfind("[")].rstrip()
+        named = re.before(r"([A-Za-z_]\w*)$", ahead, len(ahead))
+        if named is None:
+            return (ahead[_the_type_before(ahead, len(ahead))[0]:], None) if ahead.endswith(">") else (None, None)
+        held = self.named(named.group(1), len(ahead) + 1) if not _class_body_of(code, named.group(1)) else None
+        return (held[0] if held is not None else named.group(1)), None
+
+    def _inside_an_entry(self, index: int, place: int) -> "_PointedAt | None":
+        depth = 0
+        outer = index
+        while outer > 0:
+            outer -= 1
+            char = self.code[outer]
+            if char in ")]}":
+                depth += 1
+            elif char in "([{":
+                if depth == 0:
+                    break
+                depth -= 1
+        if self.code[outer] != "{":
+            return None
+        if self.code[:outer].rstrip().endswith(("{", ",")):
+            return self._inside_an_entry(outer, place)
+        spelled, _wanted = self._braced(outer)
+        return self._member_of(spelled, place) or self.held_by(spelled or "")
+
+    def _member_of(self, spelled: "str | None", place: int) -> "_PointedAt | None":
+        """The member at `place` of a plain struct, or of an array of them."""
+
+        named = re.search(r"([A-Za-z_]\w*)\s*[*&]*\s*(?:<.*>)?\s*$", re.sub(r"<.*>", "", spelled or "", flags=re.S))
+        within = re.search(r"<\s*([A-Za-z_]\w*)\s*>", spelled or "")
+        for name in [one.group(1) for one in (within, named) if one is not None]:
+            head = _class_body_of(self.code, name)
+            if head is None:
+                continue
+            body = self.code[head.end(): _matching(self.code, head.end() - 1) - 1]
+            built = [one for one in self._parameters_of(name, name) if len(one) > place]
+            if built:
+                kinds = [self.of_a_parameter(one[place]) for one in built]
+                return kinds[0] if all(one is not None for one in kinds) else None
+            members = [
+                one.strip() for one in _bodies_blanked(body).split(";")
+                if one.strip() and not re.match(r"(?:using|typedef|static|friend)\b", one.strip())
+                and ("(" not in one or _A_FUNCTION_POINTER_HEAD.search(one))
+            ]
+            spread: "list[str]" = []
+            for one in members:
+                one = re.sub(r"^(?:(?:public|private|protected)\s*:\s*)+", "", one)
+                if _A_FUNCTION_POINTER_HEAD.search(one):
+                    spread.append(one)
+                    continue
+                parts = _split_template_arguments(one)
+                kind = re.sub(r"\b[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)*(?:=.*)?$", "", parts[0], flags=re.S)
+                spread.extend([parts[0]] + [f"{kind} {two}" for two in parts[1:]])
+            if place < len(spread):
+                return self.of_a_parameter(spread[place])
+        return None
+
+    def _parameters_of(self, name: str, owner: "str | None" = None) -> "list[list[str]]":
+        """The parameters of each function `name` is declared as, or of each
+        of that class's members of the name."""
+
+        code = self.code
+        spans = [(0, len(code))]
+        if owner is not None:
+            spans = []
+            for head in _CLASS_HEAD.finditer(code):
+                if head.group(2) == owner:
+                    spans.append((head.end(), _matching(code, head.end() - 1)))
+        found = []
+        for begin, end in spans:
+            for one in re.finditer(rf"(?<![.\w>~]){re.escape(name)}\s*\(", code[begin:end]):
+                at = begin + one.start()
+                opening = begin + one.end() - 1
+                if name != owner:
+                    ahead = _just_before(code, at)
+                    word = re.search(r"([A-Za-z_]\w*)$", ahead)
+                    if not ahead or not (ahead[-1].isalnum() or ahead[-1] in "_*&>:") or (
+                        word is not None and word.group(1) in _NOT_DECLARING
+                    ) or (ahead[-1] == ":" and not ahead.endswith("::")):
+                        continue
+                shut = _closing_paren(code, opening)
+                if shut < 0 or not re.match(
+                    r"\s*(?:const\b\s*|noexcept\b\s*|override\b\s*|->[^;{}]*)*(?:[;{]|:(?!:)|=\s*(?:0|default|delete))",
+                    code[shut + 1:],
+                ):
+                    continue
+                listed = self.text[opening + 1: shut]
+                if not listed.strip():
+                    found.append([])
+                elif name == owner or _LAMBDA.search(listed) is None or "=" in listed:
+                    found.append([part.strip() for part in _split_template_arguments(listed)])
+        return found
+
+    def _handed(self, opening: int, place: int) -> "_PointedAt | None":
+        """The parameter at `place` of what is called at `opening`."""
+
+        code = self.code
+        named = re.before(r"(?<![\w])([A-Za-z_]\w*)\s*(<[^;{}()]*>)?\s*$", code, opening)
+        if named is None or named.group(1) in _NOT_A_TYPE | _NOT_DECLARING | {"defined"}:
+            if named is not None and named.group(1) in ("return",):
+                return self.at(opening)
+            if re.before(r"[=(,?:{+]\s*$", code, opening):
+                return self.at(opening)  # parentheses around it and nothing more
+            return None
+        name = named.group(1)
+        if name in ("static_cast", "reinterpret_cast") and named.group(2):
+            return self.in_a_type(named.group(2)[1:-1])
+        if name in self.aliases:
+            return self.aliases[name]
+        ahead = _just_before(code, named.start())
+        candidates: "list[list[str]] | None" = None
+        if ahead.endswith((".", "->")):
+            lead = code[: named.start()].rstrip()
+            lead = lead[: -2 if lead.endswith("->") else -1].rstrip()
+            receiver = re.before(r"(?<![\w.>\])])([A-Za-z_]\w*)$", lead, len(lead))
+            if receiver is not None and receiver.group(1) != "this":
+                held = self.named(receiver.group(1), opening) or self.named(receiver.group(1), opening, True)
+                if held is not None:
+                    held_in = self.held_by(held[0])
+                    if held_in is not None:
+                        return held_in
+                    kind = re.match(r"\s*(?:const\s+)?([A-Za-z_]\w*)", held[0])
+                    if kind is not None and "<" not in held[0]:
+                        candidates = self._parameters_of(name, kind.group(1)) or None
+        elif _class_body_of(code, name) is not None:
+            candidates = self._parameters_of(name, name)
+        else:
+            # `Button b(<lambda>)`: an object, and its class's constructor. A
+            # member being given its first value is the same, by its name.
+            first = self._gives_a_member_its_value(named.start())
+            typed = re.search(r"[\w>*&]$", ahead) and not re.search(r"\b(?:return|else|throw)$", ahead)
+            held = self.named(name, named.end(1) + 1, first) if first or typed else None
+            if held is not None:
+                if held[1] is not None:
+                    return held[1]
+                kind = re.search(r"([A-Za-z_]\w*)\s*$", held[0])
+                if kind is not None and _class_body_of(code, kind.group(1)) is not None:
+                    candidates = self._parameters_of(kind.group(1), kind.group(1))
+        if candidates is None:
+            candidates = self._parameters_of(name)
+        if not candidates:
+            # A function no C++ here declares is one of C's, and what C takes
+            # there can only be a pointer.
+            if (
+                not ahead.endswith((".", "->", "::"))
+                and named.group(2) is None
+                and not re.search(rf"(?m)^[ \t]*#\s*define\s+{re.escape(name)}\b", self.text)
+                and not re.search(rf"[\w>*&]\s+[*&]*{re.escape(name)}\b(?!\s*\()", re.sub(
+                    r"\b(?:return|else|throw|case)\b", ";", code))
+                and self.named(name, opening) is None
+            ):
+                return _PointedAt(None, None)
+            return None
+        fits = [one for one in candidates if len(one) > place]
+        kinds = [self.of_a_parameter(one[place]) for one in fits]
+        if not kinds or any(one is None for one in kinds):
+            return None
+        patterned = re.search(rf"\btemplate\s*<[^;{{}}]*>[^;{{}}()]*\b{re.escape(name)}\s*\(", code)
+        same = {(one.answers, one.listed) for one in kinds}
+        return kinds[0] if len(same) == 1 and patterned is None else _PointedAt(None, None)
+
+
+def _lambdas_as_functions(text: str) -> str:
+    """Each lambda that captures nothing and stands where a pointer to a
+    function goes, written as that function: see the comment above."""
+
+    if _LAMBDA.search(text) is None:
+        return text
+    numbered = 0
+    at = 0
+    #: The closures held in `auto`, and the function each was written as.
+    held: "dict[tuple[str, int], str]" = {}
+    while True:
+        wanted = _PointersWanted(text)
+        changed = False
+        for found in _LAMBDA.finditer(text, at):
+            if found.group(1).strip() or _looks_like_an_index(text, found):
+                continue
+            pointed = wanted.at(found.start())
+            named = None
+            if pointed is None:
+                named = re.before(r"\bauto\s+([A-Za-z_]\w*)\s*=\s*$", wanted.code, found.start())
+                if named is None:
+                    continue
+                pointed = wanted.at  # asked at each use of the name
+            shut = _matching(text, found.end() - 1)
+            uses: "list[tuple[int, int]]" = [(found.start(), shut)]
+            shape = pointed if named is None else None
+            if named is not None:
+                uses = []
+                for one in re.finditer(
+                    rf"(?<![\w.>:]){re.escape(named.group(1))}(?=\s*[,;)}}?:])",
+                    wanted.code[shut: _end_of_the_block_around(wanted.code, shut)],
+                ):
+                    asked = wanted.at(shut + one.start())
+                    if asked is not None:
+                        uses.append((shut + one.start(), shut + one.end()))
+                        shape = asked if shape is None or shape.answers is None else shape
+                if not uses:
+                    continue
+            written = _a_lambda_as_a_function(
+                text, wanted.code, found, shut, shape, f"{_A_PLAIN_FUNCTION}{numbered + 1}",
+                shared=named is not None,
+            )
+            if written is None:
+                continue
+            numbered += 1
+            for start, end in reversed(uses):
+                # `+` in front has said all it had to.
+                sign = re.before(r"\+\s*$", wanted.code, start)
+                if sign is not None and re.before(r"(?:[=(,?:{]|\breturn)\s*$", wanted.code, sign.start()):
+                    start = sign.start()
+                text = f"{text[:start]}{_A_PLAIN_FUNCTION}{numbered}{text[end:]}"
+            top = _bodies_blanked(wanted.code)
+            anchor = _start_of_the_top_level_item(top, found.start())
+            text = f"{text[:anchor]}{written}\n{text[anchor:]}"
+            at = anchor + len(written) + 1
+            changed = True
+            break
+        if not changed:
+            return text
+
+
+def _a_lambda_as_a_function(
+    text: str,
+    code: str,
+    found: "re.Match[str]",
+    shut: int,
+    pointed: "_PointedAt | None",
+    name: str,
+    shared: bool,
+) -> "str | None":
+    """The function a lambda is, or None where it cannot stand on its own."""
+
+    listed = [one.strip() for one in _split_template_arguments(found.group(2) or "") if one.strip()]
+    body = text[found.end() - 1: shut]
+    bare = code[found.end() - 1: shut]
+    said = f"{found.group(2) or ''} {found.group(3) or ''} {bare}"
+    words = set(re.findall(r"(?<![.\w])(?<!->)[A-Za-z_]\w*", said))
+    if words & set(_in_force_at(text, found.start()).parameters):
+        return None  # a function of its own for each copy of the template
+    if shared and "static" in words:
+        return None  # what it keeps is kept once, for both spellings of it
+    # What the function around it declares is out of sight at the top of the
+    # file. What needs no capture is a constant, which can be said again.
+    again = ""
+    own = {
+        one.group(1)
+        for part in listed
+        for one in [re.search(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$", part)]
+        if one is not None
+    } | set(_declared_here(re.sub(r"\breturn\b[^;]*;", ";", bare)))
+    for brace in _braces_open_at(code, found.start()):
+        head = code[_statement_start(code, brace): brace]
+        if _OPENS_DECLARATIONS.match(head) or not head.strip():
+            continue
+        scope = code[brace + 1: found.start()]
+        for kind in re.findall(r"\b(?:struct|class|enum|using|typedef)\b[^;{}]*", scope):
+            if set(re.findall(r"[A-Za-z_]\w*", kind)) & words - own - _NOT_A_TYPE and "namespace" not in kind:
+                return None
+        for one in sorted((set(_declared_here(scope)) & words) - own):
+            constant = re.search(
+                rf"(?<![\w])(?:static\s+)?(?:constexpr|const)\s[\w\s]*?\b{re.escape(one)}\s*=\s*([-\w.+*/ ]+);",
+                scope,
+            )
+            if constant is None or re.search(r"[A-Za-z_]\w*", re.sub(r"\b\d[\w.]*", "", constant.group(1))):
+                return None
+            again += f" {constant.group()}"
+    answers = (found.group(3) or "").strip()
+    given = None
+    if pointed is not None and pointed.listed is not None:
+        given = [one.strip() for one in _split_template_arguments(pointed.listed) if one.strip()]
+        if given == ["void"]:
+            given = []
+        if len(given) != len(listed):
+            return None
+        answers = answers or (pointed.answers or "").strip()
+    for index, part in enumerate(listed):
+        if re.search(r"(?<![.\w>])auto\b", part) is None:
+            continue
+        if given is None:
+            return None  # which copy is meant, nothing here says
+        called = re.search(r"([A-Za-z_]\w*)\s*$", part).group(1)
+        typed = _unnamed_given_names(given[index], set(re.findall(r"\b(?:class|struct)\s+([A-Za-z_]\w*)", code)))
+        written, names = typed
+        listed[index] = re.sub(rf"\b{re.escape(names[0])}\s*$", called, written[0])
+    if not answers:
+        answers = _lambda_result(body, ", ".join(listed), text, found.start())
+    owner = _enclosing_class(text, found.start())
+    if owner is not None:
+        body = _qualified_shared_names(body, owner, text)
+    return re.sub(
+        r"\n\s*", " ",
+        f"static {answers} {name}({', '.join(listed)}) {{{again}{body[1:]}",
+    ) if "#" not in bare and "//" not in bare else f"static {answers} {name}({', '.join(listed)}) {{{again}{body[1:]}"
+
+
+#: `mem_fn(&Row::wide)`, its qualifier gone by the time it is read.
+_A_MEMBER_AS_A_FUNCTION = re.compile(
+    r"(?<![.\w>])mem_fn\s*\(\s*&\s*([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*\)"
+)
+
+
+def _members_as_functions(text: str) -> str:
+    """`mem_fn(&Row::wide)` as an object of a class whose call is that member's.
+
+    The object the member is asked of is the first argument, as itself or by
+    its address; the rest are the member's own.
+    """
+
+    made: "dict[tuple[str, str], str]" = {}
+    while True:
+        code = _without_literals(text)
+        found = _A_MEMBER_AS_A_FUNCTION.search(code)
+        if found is None:
+            return text
+        owner, name = found.groups()
+        kind = made.get((owner, name))
+        written = ""
+        if kind is None:
+            read = _a_member_declared(text, owner, name)
+            if read is None:
+                return text
+            answers, listed, fixed = read
+            kind = f"__py2bin_member_{len(made) + 1}"
+            made[(owner, name)] = kind
+            held = f"const {owner}" if fixed else owner
+            named, names = _unnamed_given_names(listed or "", set())
+            takes = "".join(f", {one}" for one in named)
+            given = f"({', '.join(names)})" if listed is not None else ""
+            says = "" if answers.split()[-1:] == ["void"] else "return "
+            written = (
+                f"class {kind} {{ public: {kind}() {{ }} "
+                f"{answers} operator()({held} &__object{takes}) {{ {says}__object.{name}{given}; }} "
+                f"{answers} operator()({held} *__object{takes}) {{ {says}__object->{name}{given}; }} }};\n"
+            )
+        at = _start_of_the_top_level_item(_bodies_blanked(code), found.start())
+        text = f"{text[:at]}{written}{text[at: found.start()]}{kind}(){text[found.end():]}"
+
+
+def _a_member_declared(
+    text: str, owner: str, name: str
+) -> "tuple[str, str | None, bool] | None":
+    """What a class's member answers or holds, its parameters - None for one
+    that holds a value - and whether a const object has it."""
+
+    waiting, seen = [owner], set()
+    while waiting:
+        asked = waiting.pop(0)
+        head = _class_body_of(text, asked) if asked not in seen else None
+        seen.add(asked)
+        if head is None:
+            continue
+        inside = text[head.end(): _matching(text, head.end() - 1) - 1]
+        body = _bodies_blanked(_without_literals(inside))
+        declared = [
+            one for one in re.finditer(rf"(?<![\w.>~]){re.escape(name)}\s*(?=[(;={{\[,])", body)
+            if re.before(r"[\w>*&,]\s*$", body, one.start())
+        ]
+        if len(declared) > 1:
+            return None  # one of several, which the address alone does not say
+        for one in declared:
+            start = max(body.rfind(char, 0, one.start()) for char in ";}") + 1
+            spelled = re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", body[start: one.start()])
+            words = [w for w in spelled.split() if w not in _HOW_IT_IS_STORED | {"virtual", "explicit"}]
+            if not words or "," in _outside_angles(spelled) or "static" in spelled.split():
+                return None
+            answers = " ".join(words)
+            if body[one.end()] != "(":
+                return (answers, None, True) if body[one.end()] != "[" else None
+            shut = _closing_paren(body, one.end())
+            return (
+                answers,
+                body[one.end() + 1: shut].strip(),
+                re.match(r"\s*const\b", body[shut + 1:]) is not None,
+            )
+        waiting.extend(_bases_of(head))
+    return None
+
+
+# --- a reference to an array -------------------------------------------------
+#
+# `int (&a)[4]` as a parameter is, in the C, the pointer `int a[4]` is there:
+# what is handed over is the address of the first element. All that is lost
+# is how large the array is, which the body asks for with `sizeof` and is
+# written down in the parameter. A template deduces from the reference, so
+# its own is left until a copy of it is written.
+
+_A_REFERENCE_TO_AN_ARRAY = re.compile(
+    r"(\(\s*&\s*([A-Za-z_]\w*)?\s*\)\s*)((?:\[[^\[\]]*\]\s*)+)(?=[,)])"
+)
+
+
+def _array_references_as_arrays(text: str) -> str:
+    """`int sum(int (&a)[4])` as `int sum(int a[4])`, and its `sizeof a`."""
+
+    code = _without_literals(text)
+    if _A_REFERENCE_TO_AN_ARRAY.search(code) is None:
+        return text
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _A_REFERENCE_TO_AN_ARRAY.finditer(code):
+        opened = _paren_opening(code, _closing_paren_around(code, found.start()))
+        if opened < 0:
+            continue
+        shut = _closing_paren(code, opened)
+        begins = opened + 1
+        for part in _split_at_the_top(code[opened + 1: shut]):
+            if begins + len(part) >= found.start():
+                break
+            begins += len(part) + 1
+        element = text[begins: found.start()].strip()
+        plain = re.sub(r"\b(?:const|volatile|struct|class|enum|typename)\b", " ", element)
+        words = re.sub(r"<.*>", " ", plain.replace("*", " ").replace("::", " ")).split()
+        if not words or any(
+            not word.isidentifier() or word in _NOT_A_TYPE for word in words
+        ):
+            continue
+        after = re.match(
+            r"(?:\s*\b(?:const|noexcept|override|final|mutable)\b)*\s*"
+            r"(?:->[^;{}()]*)?(?::(?!:)[^;{}]*)?([{;])",
+            code[shut + 1:],
+        )
+        if after is None:
+            continue
+        if after.group(1) == ";" and not _declares_what_it_names(
+            code, len(re.sub(r"[A-Za-z_]\w*\s*$", "", code[:opened]))
+        ):
+            continue
+        name = found.group(2) or f"__py2bin_unnamed_{found.start()}"
+        bounds = re.sub(r"\s+", "", text[found.start(3): found.end(3)])
+        if after.group(1) == "{":
+            opens = shut + 1 + after.end() - 1
+            try:
+                closes = _matching(code, opens)
+            except ValueError:
+                continue
+            counted = " * ".join(
+                [f"sizeof({element})"]
+                + [f"({one})" for one in re.findall(r"\[([^\[\]]*)\]", bounds)]
+            )
+            for asked in re.finditer(
+                rf"(?<![.\w>])sizeof\s*(?:\(\s*{re.escape(name)}\s*\)"
+                rf"|{re.escape(name)}\b(?!\s*[\[.]))",
+                code[opens:closes],
+            ):
+                edits.append((opens + asked.start(), opens + asked.end(), f"({counted})"))
+        own = re.before(r"\btemplate\s*<([^;{}()]*)>[^;{}()]*$", code, opened)
+        if own is not None and any(
+            re.search(rf"\b{re.escape(one)}\b", element + bounds)
+            for one, _type, _pack in _template_parameters(own.group(1))
+        ):
+            if found.group(2) is None:
+                edits.append(
+                    (found.start(), found.start(3), f"(&{name})")
+                )
+            continue
+        edits.append((found.start(), found.end(), f"{name}{bounds}"))
+    for start, end, new in sorted(edits, reverse=True):
+        text = text[:start] + new + text[end:]
+    return text
+
+
+def _closing_paren_around(code: str, at: int) -> int:
+    """The `)` closing the parentheses `at` stands in, or -1."""
+
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] == "(":
+            depth += 1
+        elif code[index] == ")":
+            depth -= 1
+            if depth < 0:
+                return index
+        elif code[index] in ";{}" and depth == 0:
+            return -1
+    return -1
+
+
+def _bound_of_an_array_parameter(code: str, name: str, at: int) -> "str | None":
+    """How many elements the parameter `T (&name)[N]` in sight at `at` has.
+
+    As it is written: `N` is a number only in a copy of the template.
+    """
+
+    found = None
+    for found in re.finditer(
+        rf"(?<![.\w>])(?:[A-Za-z_]\w*|[*>])\s*\(\s*&\s*{re.escape(name)}\s*\)"
+        r"\s*\[([^\[\]]*)\]",
+        code[:at],
+    ):
+        pass
+    if found is None:
+        return None
+    shut = _enclosing_parameter_list(code, found.start())
+    if shut is None:
+        return None
+    opens = code.find("{", shut)
+    if opens < 0 or ";" in code[shut:opens]:
+        return None
+    try:
+        return found.group(1) if opens < at < _matching(code, opens) else None
+    except ValueError:
+        return None
 
 
 def _enclosing_parameter_list(code: str, at: int) -> "int | None":
@@ -2887,7 +3807,7 @@ def _function_around(code: str, at: int):
 _DECLARES_A_NAME = (
     r"((?:(?:const|static|constexpr|volatile|mutable|unsigned|signed|struct|"
     r"typename|long|short)\s+)*[A-Za-z_][\w:]*"
-    r"(?:\s*<(?:[^<>;{{}}]|<(?:[^<>;{{}}]|<[^<>;{{}}]*>)*>)*>(?:\s*::\s*\w+)*)?"
+    r"(?:\s*<(?:[^<>;{{}}]|<(?:[^<>;{{}}]|<[^<>;{{}}]*>)*>)*(?<!-)>(?:\s*::\s*\w+)*)?"
     r"(?:\s+const\b)?\s*(?:[*&]+\s*(?:const\s+)?)*)"
     r"(?<![\w])\b{name}\b\s*((?:\[[^\]]*\]\s*)*)(?=[;=({{,\[:)])"
 )
@@ -3384,24 +4304,25 @@ def _const_twins_told_apart(text: str, filename: str) -> str:
 # --- a copy and a move, of one class ----------------------------------------
 #
 # `Buf(const Buf &)` beside `Buf(Buf &&)`, and the two `operator=` like
-# them. Which is meant is said where an object is handed over: by
-# `std::move`, or by the object being a temporary. `std::move` is taken out
-# further down, since for every other class a move is the copy it would have
-# been - so it is read here first, while it still says what it says. The
-# move constructor is given a second parameter, which makes it a constructor
-# no copy can be mistaken for, and the move assignment a name; each place an
-# object of such a class is moved is written as a call to one of them.
+# them. In C the four are two functions of the same name twice over, so the
+# moving ones are told apart here: the constructor is given a second
+# parameter, which makes it one no copy can be mistaken for, and the
+# assignment a name of its own.
 #
-# A place that cannot be read is refused where it is written. Left to the
-# copy, it would run the body the program did not ask for.
+# Which of the two is meant is not asked here. It turns on what an object is
+# made from - one `std::move` was asked for, a temporary, a local being
+# returned - and every object made from another is made in one place in the C
+# stage, where that can be read exactly. See `_strip_moves`, and
+# `Lowerer.taken` there.
 
 #: The second parameter of a move constructor, and what is handed to it.
 _MOVING = "__py2bin_moving"
 
+#: What its name ends with where the constructor is declared `noexcept`.
+_SURELY = "_surely"
+
 #: What `operator=(T &&)` is called.
 _MOVE_ASSIGN = "__py2bin_move_assign"
-
-_A_MOVE_CALL = r"(?<![.\w>])std\s*::\s*move\s*\("
 
 
 def _class_definitions(code: str):
@@ -3452,287 +4373,70 @@ def _classes_shipped() -> "frozenset[str]":
     )
 
 
-def _has_a_copy_and_a_move(name: str, flat: str) -> "tuple[bool, bool]":
-    """Whether that class writes both constructors, and both assignments."""
+def _what_takes_beside_what_copies(
+    name: str, code: str, flat: str, base: int, outside: str
+) -> "list[tuple[int, int, str]]":
+    """`push(const T &)` beside `push(T &&)`: the second, named as what takes.
 
-    own = re.escape(name)
-
-    def both(head: str) -> bool:
-        return all(
-            re.search(rf"{head}\s*\(\s*{taken}\s*\w*\s*\)(?!\s*(?:noexcept\s*)?=)", flat)
-            for taken in (rf"const\s+{own}\s*&", rf"{own}\s*&&")
-        )
-
-    return both(rf"(?<![\w~:]){own}"), both(r"\boperator\s*=")
-
-
-def _data_members(flat: str) -> "list[tuple[str, str]] | None":
-    """(type, name) of each object a class body declares, in order.
-
-    `flat` has its methods' bodies emptied. None where one is written in a
-    way this does not read: an array, a nested type, a function pointer.
+    The two are one function once a reference is a pointer. The containers
+    say which of theirs is which by the name, and the C stage calls that one
+    where what is handed over may be taken from - see `_TAKING`.
     """
 
-    found: "list[tuple[str, str]]" = []
-    bare = re.sub(r"\{\s*\}", ";", re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", flat))
-    for statement in bare.split(";"):
-        statement = statement.strip()
-        if not statement or statement[0] in ":,":
-            continue
-        if re.match(r"(?:static|friend|using)\b", statement):
-            continue
-        if re.match(r"(?:class|struct|union|enum|typedef|template)\b", statement):
-            return None
-        written = re.sub(r"=.*$", "", statement, flags=re.S)
-        if re.search(r"\boperator\b", statement) or "(" in _outside_angles(written):
-            if re.search(r"\(\s*\*", written):
-                return None
-            continue
-        if any(one in statement for one in "[]{}&") or statement.startswith("const "):
-            return None
-        parts = _split_at_the_top(statement)
-        first = re.match(
-            r"(.+?[\s*>])([A-Za-z_]\w*)\s*(?:=.*)?$", parts[0].strip(), re.S
-        )
-        if first is None:
-            return None
-        found.append((first.group(1).strip(), first.group(2)))
-        for part in parts[1:]:
-            more = re.match(r"(\**)\s*([A-Za-z_]\w*)\s*(?:=.*)?$", part.strip(), re.S)
-            if more is None:
-                return None
-            found.append((first.group(1).replace("*", " ").strip() + more.group(1), more.group(2)))
-    return found
-
-
-def _moves_written_out(text: str) -> str:
-    """The moves C++ makes and nobody writes, written.
-
-    A class that declares no copy, move or destructor of its own is moved a
-    member at a time, so one that holds an object with both a copy and a
-    move has both itself. And `std::swap(a, b)` is three moves, in a body
-    written for a type it does not know.
-    """
-
-    code = _without_literals(text)
-    bodies: "dict[str, tuple[int, int, str, str]]" = {}
-    built: "set[str]" = set()
-    assigned: "set[str]" = set()
-    for name, opens, closes, inherits in _class_definitions(code):
-        if name in bodies or re.search(r"\btemplate\s*<[^;{}]*>\s*$", code[: code.rfind(name, 0, opens)][:-7].rstrip() + " "):
-            continue
-        flat = _bodies_blanked(code[opens + 1: closes - 1])
-        bodies[name] = (opens, closes, flat, inherits)
-        constructs, assigns = _has_a_copy_and_a_move(name, flat)
-        if constructs:
-            built.add(name)
-        if assigns:
-            assigned.add(name)
-    if not built:
-        return text
-    additions: "dict[str, str]" = {}
-    grew = True
-    while grew:
-        grew = False
-        for name, (opens, closes, flat, inherits) in bodies.items():
-            if name in built:
-                continue
-            own = re.escape(name)
-            if re.search(
-                rf"~\s*{own}\s*\(|\boperator\s*=\s*\(|(?<![\w~:]){own}\s*\(\s*(?:const\s+)?{own}\s*&",
-                flat,
-            ):
-                continue
-            parents = [
-                one.strip()
-                for one in _split_at_the_top(inherits.lstrip(":"))
-                if one.strip()
-            ]
-            if any(re.search(r"\bvirtual\b|<|::", one) for one in parents):
-                continue
-            parents = [one.split()[-1] for one in parents]
-            members = _data_members(flat)
-            if members is None:
-                continue
-            held = [*parents, *(_base_name(spelled) for spelled, _name in members)]
-            if not any(one in built for one in held):
-                continue
-            # An inner class that will have both, but has not been reached.
-            if any(
-                one in bodies and one not in built and one != name
-                and any(other in built for other in re.findall(r"[A-Za-z_]\w*", bodies[one][2]))
-                for one in held
-                if one is not None
-            ):
-                continue
-            if not re.search(rf"(?<![\w~:]){own}\s*\(", flat):
-                # Nothing builds it but what C++ writes, which a constructor
-                # written here takes away; and `{a, b}` fills no such class.
-                if re.search(
-                    rf"(?<![\w:]){own}\b\s*(?:[A-Za-z_]\w*\s*)?(?:=\s*)?\{{",
-                    code[:max(opens - len(inherits) - len(name) - 16, 0)] + code[closes:],
-                ):
-                    continue
-                starts = f"{name}() {{}} "
-            else:
-                starts = ""
-            taken = [*((one, "") for one in parents), *((name_, name_) for _t, name_ in members)]
-
-            kinds = {name_: _base_name(spelled) for spelled, name_ in members}
-
-            # Written the way the pass below writes a move, since what each
-            # of these is is known here and nowhere near where it is read.
-            def listed(moved: bool) -> str:
-                said = []
-                for target, member in taken:
-                    source = f"__py2bin_o.{member}" if member else "__py2bin_o"
-                    if moved and (kinds[member] if member else target) in built:
-                        source += ", 0"
-                    said.append(f"{target}({source})")
-                return ", ".join(said)
-
-            def each(moved: bool) -> str:
-                return " ".join(
-                    f"{member}.{_MOVE_ASSIGN}(__py2bin_o.{member});"
-                    if moved and kinds[member] in assigned
-                    else f"{member} = __py2bin_o.{member};"
-                    for _target, member in taken
-                )
-
-            wrote = (
-                f"\npublic: {starts}{name}(const {name} &__py2bin_o) : {listed(False)} {{}} "
-                f"{name}({name} &&__py2bin_o) : {listed(True)} {{}} "
-            )
-            built.add(name)
-            if not parents and all(
-                one in assigned for one in held if one in bodies and one in built
-            ):
-                wrote += (
-                    f"{name} &operator=(const {name} &__py2bin_o) {{ {each(False)} return *this; }} "
-                    f"{name} &operator=({name} &&__py2bin_o) {{ {each(True)} return *this; }} "
-                )
-                assigned.add(name)
-            additions[name] = wrote
-            grew = True
-    edits = [(bodies[name][1] - 1, bodies[name][1] - 1, wrote) for name, wrote in additions.items()]
-    for found in re.finditer(r"(?<![\w.>:])(std\s*::\s*)?swap\s*\(", code):
-        around = _function_around(code, found.start())
-        if around is None:
-            continue
-        shut = _closing_paren(code, found.end() - 1)
-        lead = code[: found.start()].rstrip()
-        if shut < 0 or not code[shut + 1:].lstrip().startswith(";") or not (
-            lead[-1:] in ";{})" or lead.endswith("else")
-        ):
-            continue
-        given = [one.strip() for one in _split_at_the_top(text[found.end(): shut])]
-        if len(given) != 2 or not all(
-            re.fullmatch(r"[A-Za-z_*][\w.\s]*(?:(?:->|\.|\[\w+\])[\w.\s]*)*", one) for one in given
-        ):
-            continue
-        kinds = {
-            _base_name(_how_it_is_held(one, code, found.start())[2]) for one in given
-        }
-        if len(kinds) != 1:
-            continue
-        (held,) = kinds
-        if held not in built or held not in assigned:
-            continue
-        if found.group(1) is None and (
-            re.search(rf"\bswap\s*\(\s*{held}\s*&", code)
-            or not re.search(r"\busing\s+(?:namespace\s+std|std\s*::\s*swap)\s*;", code)
-        ):
-            continue
-        end = shut + 1 + code[shut + 1:].index(";") + 1
-        one, other = given
-        edits.append(
-            (
-                found.start(),
-                end,
-                f"{{ {held} __py2bin_swapped(std::move({one})); "
-                f"{one} = std::move({other}); {other} = std::move(__py2bin_swapped); }}",
-            )
-        )
-    for start, end, new in sorted(edits, reverse=True):
-        text = text[:start] + new + text[end:]
-    return text
-
-
-def _makes_no_values(
-    template: str, given: str, name: str, code: str, asked: "tuple[str, ...]" = ()
-) -> bool:
-    """Whether a class template only ever points at what it is given.
-
-    `unique_ptr<T>` keeps a `T *` and hands out a `T &`. `vector<T>` keeps a
-    `T *` too and fills it, which its `new T[n]` or a `T` of its own says.
-    Asked of the parameters `name` is given for: a deleter kept by value
-    says nothing of what it deletes.
-    """
-
-    found = False
-    places = [
-        index
-        for index, one in enumerate(_split_at_the_top(given))
-        if re.search(rf"\b{re.escape(name)}\b", one)
-    ]
-    for head in re.finditer(
-        rf"\btemplate\s*<([^{{}};()]*)>\s*(?:class|struct)\s+{re.escape(template)}\b[^;{{}}()]*\{{",
-        code,
+    heads: "list[tuple[str, int, int, int, str]]" = []
+    for one in re.finditer(r"(?<![\w~.>:])([A-Za-z_]\w*)\s*\(", flat):
+        heads.append((one.group(1), base + one.start(1), base + one.end(), 0, "in"))
+    for one in re.finditer(
+        rf"\b{re.escape(name)}(?:\s*<[^<>]*>)?\s*::\s*([A-Za-z_]\w*)\s*\(", outside
     ):
-        found = True
-        try:
-            body = code[head.end(): _matching(code, head.end() - 1)]
-        except ValueError:
-            return False
-        body = re.sub(r"\b(?:typedef|using)\b[^;{}]*;", ";", body)
-        declared = _split_at_the_top(head.group(1))
-        for index, one in enumerate(declared):
-            named = re.search(r"([A-Za-z_]\w*)\s*(?:=.*)?$", one.strip(), re.S)
-            if named is None or (index not in places and "..." not in one):
-                continue
-            taken = re.escape(named.group(1))
-            if re.search(
-                rf"(?<![\w.>]){taken}\s+[A-Za-z_]|(?<![\w.>]){taken}\s*\(|\bnew\b[^;]*\b{taken}\b",
-                body,
-            ):
-                return False
-            # A `stack<T>` makes none itself, and the container it keeps
-            # does - named in its head, as what it is left to be.
-            for held in re.finditer(
-                rf"(?<![\w.>])([A-Za-z_]\w*)\s*<([^<>;{{}}()]*\b{taken}\b[^<>;{{}}()]*)>",
-                f"{head.group(1)};{body}",
-            ):
-                if held.group(1) in (template, *asked):
-                    continue
-                if re.search(
-                    rf"\btemplate\s*<[^{{}};()]*>\s*(?:class|struct)\s+{held.group(1)}\b[^;{{}}()]*\{{",
-                    code,
-                ) and not _makes_no_values(
-                    held.group(1), held.group(2), named.group(1), code, (*asked, template)
-                ):
-                    return False
-    return found
+        heads.append((one.group(1), one.start(1), one.end(), 0, "out"))
+    copies: "set[tuple[str, tuple[str, ...]]]" = set()
+    takes: "list[tuple[str, tuple[str, ...], int, int, int]]" = []
+    for called, start, opened, _shut, _where in heads:
+        shut = _closing_paren(code, opened - 1)
+        if called == name or called in _NOT_A_TYPE or shut < 0:
+            continue
+        if re.match(r"\s*(?:const\b\s*)?(?:noexcept\b\s*)?[;{]", code[shut + 1:]) is None:
+            continue
+        if re.search(r"\bvirtual\b[^;{}]*$", code[max(0, start - 200): start]):
+            continue
+        parts = _split_at_the_top(code[opened:shut])
+        kinds = [_how_it_is_taken(one) for one in parts]
+        shape = tuple(one.replace("&&", "&") for one in _shape_of(code[opened:shut]))
+        if len([kind for kind, _fixed in kinds if kind == "r"]) == 1:
+            place = [kind for kind, _fixed in kinds].index("r")
+            takes.append((called, shape, start, opened + sum(len(one) + 1 for one in parts[:place]), place))
+        elif ("l", True) in kinds:
+            for place, kind in enumerate(kinds):
+                if kind == ("l", True):
+                    copies.add((called, shape + (str(place),)))
+    edits: "list[tuple[int, int, str]]" = []
+    for called, shape, start, parameter, place in takes:
+        if (called, shape + (str(place),)) not in copies:
+            continue
+        both = code.index("&&", parameter)
+        edits.append((start, start + len(called), _TAKING + called))
+        edits.append((both, both + 2, "&"))
+    return edits
 
 
-def _copies_and_moves_told_apart(text: str, filename: str) -> str:
-    """Each move of an object whose class declares a copy and a move."""
+def _copies_and_moves_told_apart(text: str) -> str:
+    """`T(T &&o)` and `operator=(T &&o)`, each under a name of its own.
+
+    A class with a copy and a move has two constructors taking its own kind,
+    and with references read as pointers the two are the same function
+    twice. So the move takes a number beside the object, and the move
+    assignment is a method of another name. Nothing in the text calls
+    either: which one a copy is, is asked where the copy is made, of what it
+    is made from - see `_strip_moves` and the C stage's `Lowerer.taken`.
+    """
 
     code = _without_literals(text)
     if "&&" not in code and all(
         one.group(1) in _classes_shipped() for one in _TAKES_ITS_OWN_KIND.finditer(code)
     ):
         return text
-    if "&&" in code:
-        text = _moves_written_out(text)
-        code = _without_literals(text)
     edits: "list[tuple[int, int, str]]" = []
-    #: class -> the bases it names
-    bases: "dict[str, str]" = {}
-    #: class -> what its body declares, with every method's body emptied
-    bodies: "dict[str, str]" = {}
-    moving: "set[str]" = set()       # a copy and a move constructor
-    assigning: "set[str]" = set()    # a copy and a move assignment
-    copying: "set[str]" = set()      # a copy constructor written, and no move
     outside = _bodies_blanked(code)
 
     def heads(name: str, flat: str, base: int, what: str):
@@ -3755,14 +4459,12 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
                 settled.group(1) if settled is not None else ""
             )
 
-    for name, opens, closes, inherits in _class_definitions(code):
-        bases[name] = inherits
+    for name, opens, closes, _inherits in _class_definitions(code):
         flat = _bodies_blanked(code[opens + 1: closes - 1])
-        bodies[name] = flat
         own = re.escape(name)
-        for what, into, written in (
-            (rf"(?<![\w~:]){own}\s*\(", moving, "constructor"),
-            (r"\boperator\s*=\s*\(", assigning, "assignment"),
+        for what, written in (
+            (rf"(?<![\w~:]){own}\s*\(", "constructor"),
+            (r"\boperator\s*=\s*\(", "assignment"),
         ):
             found = list(heads(name, flat, opens + 1, what))
             elsewhere = (
@@ -3772,729 +4474,31 @@ def _copies_and_moves_told_apart(text: str, filename: str) -> str:
             )
             found.extend(heads(name, outside, 0, elsewhere))
             kinds = {kind for kind, *_rest in found}
-            if (
-                into is moving
-                and kinds == {"copy"}
-                and not any(one[4] for one in found)
-                and name not in _classes_shipped()
+            # A copy that is `= default` is still one beside the move: C++
+            # writes it, and what it does is not what the move does.
+            if kinds != {"copy", "move"} or any(
+                one[4] == "delete" or (one[4] and one[0] == "move") for one in found
             ):
-                copying.add(name)
-            if kinds != {"copy", "move"} or any(one[4] for one in found):
                 continue
-            into.add(name)
             for kind, start, end, shut, _settled in found:
                 if kind != "move":
                     continue
                 named = re.search(r"(\w*)\s*$", code[end:shut]).group(1)
                 taken = re.sub(r"&&\s*\w*\s*$", "", code[end:shut]).strip()
                 if written == "constructor":
-                    edits.append((end, shut, f"{taken} &{named}, int {_MOVING}"))
+                    surely = _SURELY if re.match(
+                        r"\s*noexcept\b(?!\s*\(\s*false\s*\))", code[shut + 1:]
+                    ) else ""
+                    edits.append((end, shut, f"{taken} &{named}, int {_MOVING}{surely}"))
                 else:
                     edits.append((end, shut, f"{taken} &{named}"))
                     spelled = re.search(r"operator\s*=\s*\($", code[start:end])
                     edits.append(
                         (start + spelled.start(), end - 1, _MOVE_ASSIGN)
                     )
-    either = moving | assigning
-    if not either and not copying:
-        return text
-
-    def refuse(at: int, what: str):
-        raise CppTranslationError(
-            filename,
-            _line_of(text, at),
-            f"{what}. A class that declares both a copy and a move is moved "
-            f"only where py2bin can read that it is: an object declared or "
-            f"assigned from `std::move(x)` or from a temporary, a member "
-            f"initialised from one, one returned, and one handed to a "
-            f"function that takes the class itself",
-        )
-
-    def holds_one(name: str, seen: "tuple[str, ...]" = ()) -> "str | None":
-        """A class with both that `name` holds or is built on, if any."""
-
-        if name in seen or name not in bodies:
-            return None
-        declared = bodies[name] + " " + bases.get(name, "")
-        for word in set(re.findall(r"[A-Za-z_]\w*", declared)):
-            if word == name:
-                continue
-            if word in either:
-                return word
-            if word in bodies:
-                inner = holds_one(word, (*seen, name))
-                if inner is not None:
-                    return inner
-        return None
-
-    def derives(name: str, base: str) -> bool:
-        return name == base or re.search(rf"\b{re.escape(base)}\b", bases.get(name, "")) is not None
-
-    def typed(spelled: str) -> str:
-        """A type as it is written to construct one: no `const`, no `&`."""
-
-        return re.sub(r"\s+", " ", re.sub(r"\bconst\b", " ", spelled.replace("&", " "))).strip()
-
-    def answer_of(around) -> "str | None":
-        """What the function around answers, spelled; None for a lambda."""
-
-        before = code[: around[0]].rstrip()
-        word = re.search(r"([A-Za-z_]\w*)$", before)
-        if word is None:
-            return None
-        _start, spelled = _the_type_before(code, word.start())
-        spelled = re.sub(r"(?:[A-Za-z_]\w*(?:\s*<[^<>]*>)?\s*::\s*)+$", "", spelled.strip())
-        words = [
-            one for one in spelled.split()
-            if one not in ("static", "inline", "virtual", "constexpr", "friend")
-        ]
-        return " ".join(words) or None
-
-    def taken_by(callee: str, place: int, count: int) -> "list[str]":
-        """What each function of that name takes in that place, spelled."""
-
-        found: "list[str]" = []
-        for head in re.finditer(rf"(?<![\w.>~]){re.escape(callee)}\s*\(", code):
-            shut = _closing_paren(code, head.end() - 1)
-            if shut < 0:
-                continue
-            if not re.match(
-                r"\s*(?:const\b\s*)?(?:noexcept\b\s*)?(?:(?:override|final)\b\s*)*"
-                r"(?::(?!:)[^;{]*)?[;{]",
-                code[shut + 1:],
-            ):
-                continue
-            lead = code[: head.start()].rstrip()
-            if not (
-                re.search(r"[\w>*&]$", lead)
-                and not re.search(r"\b(?:return|else|throw|case|new)$", lead)
-            ) and not (callee in bodies and re.search(r"(?:[;{}:]|\bexplicit)$", lead or ";")):
-                continue
-            parts = [
-                re.sub(r"=.*$", "", part, flags=re.S).strip()
-                for part in _split_at_the_top(code[head.end(): shut])
-                if part.strip()
-            ]
-            if len(parts) != count:
-                continue
-            part = parts[place]
-            named = re.match(r"(.*[\s*&])([A-Za-z_]\w*)$", part, re.S)
-            if named is not None and named.group(1).strip() and named.group(2) not in either | set(bodies):
-                part = named.group(1).strip()
-            found.append(part)
-        return found
-
-    def the_call_around(at: int) -> "tuple[int, int, int] | None":
-        """(where the list `at` is an argument in opens, its place, how many)."""
-
-        depth = 0
-        index = at
-        while index > 0:
-            index -= 1
-            char = code[index]
-            if char in ")]}":
-                depth += 1
-            elif char in "([{":
-                if depth == 0:
-                    if char != "(":
-                        return None
-                    spans = _argument_spans(code, index)
-                    place = sum(1 for start, _end in spans if start <= at) - 1
-                    return index, max(place, 0), len(spans)
-                depth -= 1
-            elif char == ";" and depth == 0:
-                return None
-        return None
-
-    def heads_named(callee: str):
-        """Each declaration or definition of a function of that name.
-
-        As (where the name starts, where its parameters open and close, each
-        parameter's span, where its body opens or -1).
-        """
-
-        for head in re.finditer(rf"(?<![\w.>~]){re.escape(callee)}\s*\(", code):
-            shut = _closing_paren(code, head.end() - 1)
-            if shut < 0:
-                continue
-            after = re.match(
-                r"\s*(?:const\b\s*)?(?:noexcept\b\s*)?(?:(?:override|final)\b\s*)*"
-                r"(?:(;)|(\{))",
-                code[shut + 1:],
-            )
-            if after is None:
-                continue
-            lead = code[: head.start()].rstrip()
-            if not re.search(r"[\w>*&]$", lead) or re.search(
-                r"\b(?:return|else|throw|case|new)$", lead
-            ):
-                continue
-            yield (
-                head.start(),
-                head.end() - 1,
-                shut,
-                _argument_spans(code, head.end() - 1),
-                shut + after.end() if after.group(2) else -1,
-            )
-
-    def handed_over() -> "list[tuple[int, int, str]]":
-        """A temporary handed to a parameter taken by value *is* the parameter.
-
-        C++ builds it where the function will use it, and no copy is made.
-        Here a parameter taken by value is copied on entry, which is right
-        for an object that goes on living in the caller and one copy too
-        many for a temporary - so such a call goes to a second form of the
-        function, written beside the first, that takes the temporary itself.
-        """
-
-        fresh: "list[tuple[int, int, str]]" = []
-        written: "set[str]" = set()
-
-        def by_value(span: "tuple[int, int]") -> "str | None":
-            part = re.sub(r"=.*$", "", code[span[0]: span[1]], flags=re.S).strip()
-            named = re.match(r"(.*\s)([A-Za-z_]\w*)$", part, re.S)
-            if named is None or "&" in part or "*" in _outside_angles(part):
-                return None
-            return (
-                named.group(1).strip()
-                if _base_name(named.group(1)) in moving | copying
-                else None
-            )
-
-        names = set()
-        for name in moving | copying:
-            for one in re.finditer(
-                rf"([A-Za-z_]\w*)\s*\((?:[^()]|\([^()]*\))*(?<![\w:&*]){re.escape(name)}"
-                rf"(?:\s*<[^<>]*>)?\s+[A-Za-z_]\w*\s*[,)=]",
-                code,
-            ):
-                names.add(one.group(1))
-        for callee in names - set(bodies) - _NOT_A_TYPE - _NOT_A_FUNCTION:
-            heads = list(heads_named(callee))
-            for call in re.finditer(rf"(?<![\w~]){re.escape(callee)}\s*\(", code):
-                if any(call.start() == head[0] for head in heads):
-                    continue
-                given = _argument_spans(code, call.end() - 1)
-                fitting = [
-                    head
-                    for head in heads
-                    if len(head[3]) == len(given)
-                    or (
-                        # What is left out has a default.
-                        len(head[3]) > len(given)
-                        and all(
-                            "=" in code[start:end]
-                            for start, end in head[3][len(given):]
-                        )
-                    )
-                ]
-                places: "dict[int, str]" = {}
-                asked: "dict[int, str | None]" = {}
-                for head in fitting:
-                    for place, span in enumerate(head[3][: len(given)]):
-                        taken = by_value(span)
-                        if taken is None:
-                            continue
-                        start, end = given[place]
-                        argument = code[start:end].strip()
-                        lead = len(code[start:end]) - len(code[start:end].lstrip())
-                        moved = re.match(_A_MOVE_CALL, argument)
-                        if moved is not None and _base_name(taken) in copying:
-                            continue  # nothing to move by: the copy it says
-                        if moved is not None:
-                            shut = _closing_paren(argument, moved.end() - 1)
-                            if shut != len(argument) - 1:
-                                continue
-                            inner = argument[moved.end(): shut]
-                            constant, _reached, how = _how_it_is_held(
-                                inner, code, call.start()
-                            )
-                            held = _base_name(how)
-                            if held is None or not derives(held, _base_name(taken)):
-                                continue
-                            if constant is not False:
-                                continue  # a copy, or refused below
-                            asked[place] = _base_name(taken)
-                            places[place] = (
-                                f"{typed(taken)}("
-                                f"{text[start + lead + moved.end(): start + lead + shut].strip()}, 0)"
-                            )
-                            continue
-                        built = re.match(
-                            rf"(?:[A-Za-z_]\w*\s*::\s*)*{re.escape(_base_name(taken))}"
-                            rf"\s*(?:<[^<>]*>\s*)?[({{]",
-                            argument,
-                        )
-                        if built is not None and (
-                            _closing_paren(argument, built.end() - 1) == len(argument) - 1
-                            or (argument[built.end() - 1] == "{" and argument.endswith("}"))
-                        ):
-                            asked[place] = _base_name(taken)
-                            places[place] = text[start:end].strip()
-                            continue
-                        if argument.endswith(")"):
-                            opened = _paren_opening(argument, len(argument) - 1)
-                            answering = re.search(r"([A-Za-z_]\w*)\s*$", argument[: max(opened, 0)])
-                            if opened > 0 and answering is not None:
-                                answers = _answers_spelled(answering.group(1), code)
-                                if answers and all(
-                                    "&" not in one and _base_name(one) == _base_name(taken)
-                                    for one in answers
-                                ):
-                                    asked[place] = _base_name(taken)
-                                    places[place] = text[start:end].strip()
-                if not places:
-                    continue
-                # An overload taking something else there is not the one meant:
-                # the temporary is exactly what the others ask for.
-                fitting = [
-                    head
-                    for head in fitting
-                    if all(
-                        place < len(head[3])
-                        and _base_name(by_value(head[3][place]) or "") == asked[place]
-                        for place in places
-                    )
-                ]
-                # With no move to run instead, the worst that comes of
-                # leaving a call as it is written is one copy more.
-                only_copied = all(
-                    _base_name(by_value(head[3][place]) or "") not in moving
-                    for head in fitting
-                    for place in places
-                )
-                if only_copied and (len(fitting) != 1 or fitting[0][4] < 0):
-                    continue
-                if len(fitting) != 1 or fitting[0][4] < 0:
-                    refuse(
-                        call.start(),
-                        f"a temporary is handed to {callee}(), which takes it "
-                        f"by value, and py2bin found "
-                        f"{'no definition' if len(fitting) <= 1 else 'more than one'} "
-                        f"of {callee}() taking {len(given)} to write the form "
-                        f"of it that is handed a temporary",
-                    )
-                at, opened, shut, spans, body = fitting[0]
-                begins, spelled = _the_type_before(code, at)
-                closes = _matching(code, body - 1)
-                if re.search(r"\b(?:virtual|template)\b|::\s*$", spelled) or re.search(
-                    r"\b(?:override|final)\b", code[shut:body]
-                ) or re.search(r"\btemplate\s*<[^;{}]*>\s*$", code[:begins]):
-                    if only_copied:
-                        continue
-                    refuse(
-                        call.start(),
-                        f"a temporary is handed to {callee}(), which takes it "
-                        f"by value and is virtual, a template, or defined "
-                        f"outside its class; py2bin writes the form handed a "
-                        f"temporary only for a function defined where it is "
-                        f"declared",
-                    )
-                # Named for what it is handed and how many it takes, so that two
-                # overloads each get a form of their own.
-                variant = f"{callee}__py2bin_handed_{len(spans)}_" + "_".join(
-                    f"{one}_{asked[one]}" for one in sorted(places)
-                )
-                if variant not in written and not re.search(
-                    rf"\b{re.escape(variant)}\s*\(", code
-                ):
-                    written.add(variant)
-                    copy = text[begins:closes]
-                    changes = [(at - begins, at - begins + len(callee), variant)]
-                    for place in places:
-                        start, end = spans[place]
-                        part = text[start:end]
-                        named = re.search(r"([A-Za-z_]\w*)\s*(?:=.*)?$", part, re.S)
-                        changes.append(
-                            (
-                                start - begins + named.start(1),
-                                start - begins + named.start(1),
-                                "&",
-                            )
-                        )
-                    for start, end, new in sorted(changes, reverse=True):
-                        copy = copy[:start] + new + copy[end:]
-                    fresh.append((closes, closes, "\n" + copy.lstrip() + "\n"))
-                fresh.append((call.start(), call.start() + len(callee), variant))
-                for place, new in places.items():
-                    start, end = given[place]
-                    fresh.append((start, end, new))
-        return fresh
-
-    handed = handed_over()
-    if handed:
-        out = text
-        for start, end, new in sorted(set(handed), reverse=True):
-            out = out[:start] + new + out[end:]
-        return _copies_and_moves_told_apart(out, filename)
-    if not either:
-        return text
-
-    for found in re.finditer(_A_MOVE_CALL, code):
-        opens = found.end() - 1
-        shut = _closing_paren(code, opens)
-        if shut < 0:
-            continue
-        moved = text[opens + 1: shut].strip()
-        fixed, _reached, spelled = _how_it_is_held(
-            code[opens + 1: shut], code, found.start()
-        )
-        if spelled is None:
-            refuse(
-                found.start(),
-                f"cannot read what `{moved}` is, to say whether moving it is "
-                f"a move or a copy",
-            )
-        if "*" in _outside_angles(spelled):
-            continue
-        name = _base_name(spelled)
-        if name is None or name not in bodies:
-            continue  # not a class of this unit's: a copy, as it always was
-        if fixed and (name in either or holds_one(name) is not None):
-            # A const object cannot be taken from: moving one is the copy,
-            # in C++ as here, which is what taking `std::move` out leaves.
-            continue
-        if fixed is None and name in either:
-            refuse(
-                found.start(),
-                f"cannot read whether `{moved}` is const, and a const "
-                f"object is copied where another is moved",
-            )
-        if name not in either:
-            inner = holds_one(name)
-            if inner is not None and re.search(
-                rf"~\s*{re.escape(name)}\s*\(|(?<![\w~:]){re.escape(name)}\s*\(\s*const\s+{re.escape(name)}\s*&",
-                bodies[name],
-            ) and not re.search(
-                rf"(?<![\w~:]){re.escape(name)}\s*\(\s*{re.escape(name)}\s*&&", bodies[name]
-            ):
-                # Its own destructor or copy, and no move: C++ writes it no
-                # move either, and moving one is the copy.
-                continue
-            if inner is not None:
-                refuse(
-                    found.start(),
-                    f"`{moved}` is a {name}, which holds a {inner} and "
-                    f"declares no move of its own, so moving it moves the "
-                    f"{inner} inside it - which py2bin does not write out",
-                )
-            continue
-        before = code[: found.start()].rstrip()
-        after = code[shut + 1:].lstrip()
-        # `T c(std::move(a));`, `T c = std::move(a);`, `auto c = ...`
-        declared = re.search(
-            rf"(?<![\w.>])((?:const\s+)?(?:auto|(?:[A-Za-z_]\w*\s*::\s*)*{re.escape(name)}"
-            rf"(?:\s*<[^<>;{{}}]*>)?))\s+([A-Za-z_]\w*)\s*(=|\(|\{{)$",
-            before,
-        )
-        if declared is not None:
-            closing = {"=": "", "(": ")", "{": "}"}[declared.group(3)]
-            rest = after[len(closing):].lstrip() if after.startswith(closing) else None
-            if rest is not None and rest.startswith(";"):
-                if name in moving:
-                    kept = declared.group(1)
-                    if "auto" in kept.split():
-                        kept = kept.replace("auto", typed(spelled))
-                    end = shut + 1 + (len(code[shut + 1:]) - len(after)) + len(closing)
-                    edits.append(
-                        (
-                            declared.start(1),
-                            end,
-                            f"{kept} {declared.group(2)}({moved}, 0)",
-                        )
-                    )
-                continue
-        # `a = std::move(b);`
-        if before.endswith("=") and not re.search(r"[=!<>+\-*/%&|^]=$", before):
-            if not after.startswith(";"):
-                refuse(found.start(), f"`{moved}` is moved inside a larger expression")
-            equals = len(before) - 1
-            target_end = len(code[:equals].rstrip())
-            start = _start_of_the_operand(code, target_end)
-            lead = code[:start].rstrip()
-            if lead and lead[-1] not in ";{})" and not lead.endswith("else"):
-                refuse(found.start(), f"`{moved}` is moved inside a larger expression")
-            if name in assigning:
-                edits.append(
-                    (
-                        start,
-                        shut + 1,
-                        f"{text[start:target_end]}.{_MOVE_ASSIGN}({moved})",
-                    )
-                )
-            continue
-        # `return std::move(a);`
-        if re.search(r"\breturn$", before) and after.startswith(";"):
-            around = _function_around(code, found.start())
-            answers = answer_of(around) if around is not None else None
-            if answers is None:
-                refuse(found.start(), f"cannot read what the function returning `{moved}` answers")
-            if "&" in answers or "*" in _outside_angles(answers):
-                continue
-            if name in moving and derives(name, _base_name(answers) or ""):
-                edits.append((found.start(), shut + 1, f"{typed(answers)}({moved}, 0)"))
-            continue
-        call = the_call_around(found.start())
-        if call is not None and (after.startswith(",") or after.startswith(")")):
-            opened, place, count = call
-            callee = re.search(r"([A-Za-z_]\w*)\s*(?:<[^<>;{}]*>\s*)?$", code[:opened])
-            if callee is None:
-                refuse(found.start(), f"`{moved}` is moved into something py2bin cannot read")
-            spelled_callee = callee.group(1)
-            if _function_around(code, found.start()) is None:
-                # A member initialiser: `buf(std::move(o.buf))`, or a base's.
-                target = (
-                    spelled_callee
-                    if spelled_callee in bodies
-                    else next(
-                        (
-                            one
-                            for one in map(_base_name, _members_spelled(spelled_callee, code))
-                            if one in bodies
-                        ),
-                        None,
-                    )
-                )
-                if target is None:
-                    refuse(found.start(), f"cannot read what `{spelled_callee}`, initialised from `{moved}`, is")
-                if target in moving and derives(name, target) and count == 1:
-                    edits.append((found.start(), shut + 1, f"{moved}, 0"))
-                continue
-            if spelled_callee in moving and derives(name, spelled_callee) and count == 1:
-                # `T(std::move(a))`: a temporary, built by the move.
-                edits.append((found.start(), shut + 1, f"{moved}, 0"))
-                continue
-            takes = taken_by(spelled_callee, place, count)
-            kinds = set()
-            for one in takes:
-                if _base_name(one) is None or not derives(name, _base_name(one)):
-                    kinds.add("other")
-                elif "&" in one:
-                    kinds.add("reference")
-                else:
-                    kinds.add("value")
-            if kinds == {"reference"}:
-                continue
-            if kinds == {"value"} and name not in moving:
-                continue
-            refuse(
-                found.start(),
-                f"`{moved}`, a {name}, is moved into {spelled_callee}(), "
-                f"which is not a function written to take a {name}",
-            )
-        refuse(found.start(), f"`{moved}`, a {name}, is moved somewhere py2bin does not read a move")
-
-    # A temporary assigned: `a = make(7);` and `a = T(9);` are the move
-    # assignment too.
-    for name in assigning:
-        for found in re.finditer(r"(?<![=!<>+\-*/%&|^])=(?!=)", code):
-            ends = _end_of_the_statement(code, found.end())
-            given = code[found.end(): ends].strip()
-            if not given.endswith(")") and not given.endswith("}"):
-                continue
-            if given.endswith(")"):
-                opened = _paren_opening(given, len(given) - 1)
-                callee = re.search(
-                    r"([A-Za-z_]\w*)\s*(?:<[^<>;{}]*>\s*)?$", given[: max(opened, 0)]
-                )
-                if opened <= 0 or callee is None:
-                    continue
-                front = given[: callee.start()].rstrip()
-                if front and not (front.endswith(".") or front.endswith("->") or front.endswith("::")):
-                    continue
-                if callee.group(1) != name:
-                    answers = {
-                        re.sub(r"\s+", " ", one) for one in _answers_spelled(callee.group(1), code)
-                    }
-                    by_value = {
-                        one for one in answers
-                        if "&" not in one and _base_name(one) == name
-                    }
-                    if not by_value:
-                        continue
-                    if by_value != answers:
-                        refuse(found.start(), f"cannot read whether {callee.group(1)}() answers a {name} here")
-                elif front:
-                    continue
-            else:
-                if not re.match(rf"{re.escape(name)}\s*(?:<[^<>;{{}}]*>\s*)?\{{", given):
-                    continue
-            if _function_around(code, found.start()) is None:
-                continue
-            target_end = len(code[: found.start()].rstrip())
-            start = _start_of_the_operand(code, target_end)
-            lead = code[:start].rstrip()
-            if lead and lead[-1] not in ";{})" and not lead.endswith("else"):
-                continue  # a declaration, built in place
-            held = _how_it_is_held(code[start:target_end], code, found.start())[2]
-            if held is None:
-                refuse(found.start(), f"cannot read what `{text[start:target_end].strip()}`, assigned a {name}, is")
-            if _base_name(held) != name:
-                continue
-            edits.append(
-                (
-                    start,
-                    ends,
-                    f"{text[start:target_end]}.{_MOVE_ASSIGN}({text[found.end(): ends].strip()})",
-                )
-            )
-    # A parameter taken by value and returned is moved out, not copied.
-    for name in moving:
-        for found in re.finditer(r"\breturn\s+([A-Za-z_]\w*)\s*;", code):
-            around = _function_around(code, found.start())
-            if around is None:
-                continue
-            taken = code[around[0] + 1: around[1]]
-            # In the form of a function that is handed a temporary, the
-            # parameter is spelled as a reference to it and is as much the
-            # function's own to move out of.
-            handed = re.before(r"__py2bin_handed_\w+\s*$", code, around[0]) is not None
-            if not re.search(
-                rf"(?<![\w:]){re.escape(name)}(?:\s*<[^<>]*>)?\s{'*&?' if handed else '+'}\s*"
-                rf"{re.escape(found.group(1))}\s*(?:,|=|$)",
-                taken,
-            ):
-                continue
-            answers = answer_of(around)
-            if answers is None or "&" in answers or _base_name(answers) != name:
-                continue
-            edits.append(
-                (
-                    found.start(1),
-                    found.end(1),
-                    f"{typed(answers)}({found.group(1)}, 0)",
-                )
-            )
-    # So is a local, where it is not itself the room the answer is built
-    # in. Every `return` naming the one local is that case and makes no
-    # object at all; with more than one thing returned C++ moves, and a copy
-    # here would run the wrong constructor.
-    for name in moving:
-        for found in re.finditer(r"\breturn\s+([A-Za-z_]\w*)\s*;", code):
-            around = _function_around(code, found.start())
-            if around is None:
-                continue
-            local = found.group(1)
-            try:
-                shut = _matching(code, around[2])
-            except ValueError:
-                continue
-            body = code[around[2]: shut]
-            if "[" in body and re.search(r"\]\s*(?:\(|\{)", body):
-                continue  # a lambda's returns are not this function's
-            returned = {one.strip() for one in re.findall(r"\breturn\b\s*([^;]*);", body)}
-            if returned == {local}:
-                continue
-            if re.search(rf"(?<![\w.>]){re.escape(local)}\b", code[around[0] + 1: around[1]]):
-                continue  # a parameter, seen to above
-            declared = re.search(
-                rf"(?<![\w.>:]){re.escape(name)}\b(?:\s*<[^<>]*>)?\s[^;{{}}&*]*?"
-                rf"(?<![\w.>&*]){re.escape(local)}\s*[;=({{,]",
-                code[around[2]: found.start()],
-            )
-            if declared is None or re.search(
-                r"\b(?:static|const|thread_local)\s*$",
-                code[around[2]: around[2] + declared.start()].rstrip() + " ",
-            ) or re.search(
-                r"\b(?:static|const|thread_local)\b[^;{}]*$",
-                code[around[2]: around[2] + declared.start()],
-            ):
-                continue
-            constant, _reached, how = _how_it_is_held(local, code, found.start())
-            if constant is not False or how is None or "&" in how or "*" in how:
-                continue
-            if _base_name(how) != name:
-                continue
-            answers = answer_of(around)
-            if answers is None or "&" in answers or _base_name(answers) != name:
-                continue
-            edits.append(
-                (found.start(1), found.end(1), f"{typed(answers)}({local}, 0)")
-            )
-    # Inside a template the type is a parameter, and what is moved there is
-    # not written as a move of this class - so the class is kept out of one
-    # that makes values of it. A holder of pointers makes none.
-    for name in either:
-        for used in re.finditer(
-            rf"(?<![\w.>])([A-Za-z_]\w*)\s*<[^<>;{{}}()]*(?<![\w])\b{re.escape(name)}\b[^<>;{{}}()]*>",
-            code,
-        ):
-            if used.group(1) in (name, "operator", "template"):
-                continue
-            inside = used.group(0)[used.group(0).index("<") + 1: -1]
-            if _makes_no_values(used.group(1), inside, name, code):
-                continue
-            called = re.match(r"\s*\(", code[used.end():])
-            if called is not None and used.group(1) not in bodies:
-                # A function: `make_shared<Buf>(3)` builds one from what it is
-                # handed, which is a copy or a move only where that is one.
-                shut = _closing_paren(code, used.end() + called.end() - 1)
-                handed = code[used.end() + called.end(): shut] if shut > 0 else name
-                words = set(re.findall(r"[A-Za-z_]\w*", handed))
-                if not words & {name, "move", "forward"} and not any(
-                    _base_name(_how_it_is_held(word, code, used.start())[2]) in either
-                    for word in words
-                ):
-                    continue
-            refuse(
-                used.start(),
-                f"{name} declares both a copy and a move, and is used here "
-                f"in {used.group(1)}<...>, a template: what a template does "
-                f"with what it holds is written for a type it does not "
-                f"know, where py2bin cannot yet tell a move from a copy",
-            )
-    # And a function template handed one: `std::swap(a, b)` moves what it
-    # is given, in a body written for a type it does not know.
-    patterns = set(
-        re.findall(
-            r"\btemplate\s*<[^;{}()]*>\s*[\w:<>,*&\s]+?(?<![\w:])([A-Za-z_]\w*)\s*\(",
-            code,
-        )
-    ) - set(bodies)
-    if patterns:
-        for name in either:
-            declared = set(
-                re.findall(
-                    rf"(?<![\w:]){re.escape(name)}(?:\s*<[^<>]*>)?[\s*&]+([A-Za-z_]\w*)\s*[;=,)({{\[]",
-                    code,
-                )
-            )
-            for variable in declared:
-                for used in re.finditer(rf"[(,]\s*({re.escape(variable)})\s*(?=[,)])", code):
-                    call = the_call_around(used.start(1))
-                    if call is None:
-                        continue
-                    callee = re.search(
-                        r"([A-Za-z_]\w*)\s*(?:<[^<>;{}]*>\s*)?$", code[: call[0]]
-                    )
-                    if callee is None or callee.group(1) not in patterns:
-                        continue
-                    if _function_around(code, used.start(1)) is None:
-                        continue
-                    if any(
-                        re.search(rf"\b{re.escape(name)}\b", code[one[1]: one[2]])
-                        for one in heads_named(callee.group(1))
-                        if not re.search(r"\btemplate\s*<[^;{}]*>[^;{}]*$", code[: one[0]])
-                    ):
-                        continue  # a function of that name written for it
-                    held = _base_name(
-                        _how_it_is_held(variable, code, used.start(1))[2]
-                    )
-                    if held in either:
-                        refuse(
-                            used.start(1),
-                            f"`{variable}`, a {held}, is handed to "
-                            f"{callee.group(1)}(), a template: what a "
-                            f"template does with what it is handed is "
-                            f"written for a type it does not know, where "
-                            f"py2bin cannot yet tell a move from a copy",
-                        )
+        edits.extend(_what_takes_beside_what_copies(name, code, flat, opens + 1, outside))
     out = text
-    spans: "list[tuple[int, int]]" = []
     for start, end, fresh in sorted(set(edits), reverse=True):
-        if any(start < other_end and other_start < end for other_start, other_end in spans):
-            continue
-        spans.append((start, end))
         out = out[:start] + fresh + out[end:]
     return out
 
@@ -4704,6 +4708,42 @@ def _closing_angle(text: str, opening: int) -> int:
     return -1
 
 
+#: What stands for `(`, `)` and `,` inside a type's own arguments.
+_IN_A_SIGNATURE = str.maketrans("(),", "\x02\x03\x04")
+_OUT_OF_A_SIGNATURE = str.maketrans("\x02\x03\x04", "(),")
+
+
+def _signatures_set_aside(text: str) -> str:
+    """`text` with the punctuation inside a type's arguments kept out of sight.
+
+    `vector<function<void(int)>> on;` declares a member, and the parenthesis
+    in it is no method's: what is read for a class's members tells the two
+    apart by whether there is one. Nor does the comma of `map<int, int> m;`
+    part one name from another. Every place stays where it was.
+    """
+
+    if "<" not in text or not ("(" in text or "," in text):
+        return text
+    out: "list[str]" = []
+    at = 0
+    for opened in re.finditer(r"(?<![.\w])(?!operator\b)[A-Za-z_]\w*\s*<", text):
+        if opened.start() < at:
+            continue
+        closing = _closing_angle(text, opened.end() - 1)
+        inside = text[opened.end(): closing] if closing > 0 else ""
+        if (
+            not ("(" in inside or "," in inside)
+            or inside.count("(") != inside.count(")")
+            or not re.fullmatch(r"[\w\s:<>,*&()\[\].]*", inside)
+        ):
+            continue
+        out.append(text[at: opened.end()])
+        out.append(inside.translate(_IN_A_SIGNATURE))
+        at = closing
+    out.append(text[at:])
+    return "".join(out)
+
+
 def _as_a_number(argument: str, text: str) -> str:
     """A non-type template argument as the number it is, where it is one.
 
@@ -4730,6 +4770,35 @@ _FUNDAMENTAL_WORDS = frozenset("unsigned signed short long int char double".spli
 #: standard typedefs are: `size_t` is not `unsigned long` on Windows.
 _UNIT_TARGET = "darwin-arm64"
 
+
+def _as_wide_as_a_pointer() -> str:
+    """The signed integer a pointer fits in, on the target being built for.
+
+    What one pointer taken from another is, and what holds an answer nothing
+    here can read: `long`, but for Windows, where a `long` has four bytes.
+    """
+
+    return "long long" if _UNIT_TARGET.startswith("windows") else "long"
+
+
+#: A line of one of py2bin's own headers that means `unsigned long` by it.
+_ABOUT_A_LONG = re.compile(
+    r"operator(?:<<|>>)\s*\(|to_w?string|to_ulong|stoul|<unsigned long>"
+)
+
+#: How many characters a stream was asked for or gave, in py2bin's own
+#: headers: a `streamsize`, which is eight bytes on Windows as well.
+_A_STREAM_COUNT = re.compile(
+    r"(?<!long )(?<!unsigned )\blong "
+    r"(?=streamsize;|gcount\(|__count\b|__n[,)]|__at = 0;|count\))"
+)
+
+#: Of py2bin's own headers, those where every signed `long` is a distance, a
+#: count or a limit, and none is about the type `long` itself.
+_COUNTS_IN_LONGS = frozenset({"algorithm", "iterator", "random"})
+_A_SIGNED_LONG = re.compile(r"(?<!long )(?<!unsigned )\blong\b(?! long| double)")
+_THE_LARGEST_STREAM_COUNT = "(sizeof(long) == 4 ? 2147483647L : 9223372036854775807L)"
+
 #: The names this unit's own typedefs give a fundamental type - `typedef long
 #: streamsize;`, `typedef long long ll;` - read once a unit is put together.
 _UNIT_TYPEDEFS: "dict[str, str]" = {}
@@ -4738,6 +4807,21 @@ _UNIT_TYPEDEFS: "dict[str, str]" = {}
 _A_FUNDAMENTAL_TYPEDEF = re.compile(
     r"\btypedef\s+((?:(?:unsigned|signed|short|long|int|char|double|float|_Bool)\s+)*"
     r"(?:unsigned|signed|short|long|int|char|double|float|_Bool))\s+([A-Za-z_]\w*)\s*;"
+)
+
+
+#: `using small = short;`: the same, said the other way.
+_A_FUNDAMENTAL_USING = re.compile(
+    r"\busing\s+([A-Za-z_]\w*)\s*=\s*"
+    r"((?:(?:unsigned|signed|short|long|int|char|double|float|bool|_Bool)\s+)*"
+    r"(?:unsigned|signed|short|long|int|char|double|float|bool|_Bool))\s*;"
+)
+
+
+#: Any alias at all, by either spelling: what else a name is given to mean.
+_ANY_ALIAS = re.compile(
+    r"\busing\s+([A-Za-z_]\w*)\s*=\s*([^;{}]+);"
+    r"|\btypedef\s+(?=[^;{}()]*?([A-Za-z_]\w*)\s*;)([^;{}()]*?)\s*\b[A-Za-z_]\w*\s*;"
 )
 
 
@@ -5189,15 +5273,17 @@ _LITERAL_TYPES = (
     # `1.5f` is a float, which is the overload it chooses.
     (re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?[fF]$"), "float"),
     (re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$"), "double"),
-    (re.compile(r'^".*"$', re.S), "const char *"),
-    (re.compile(r"^'.*'$", re.S), "char"),
+    # One literal, or several side by side: `"a" + name + "b"` also begins and
+    # ends with a quote, and `'a' + 'b'` is an int.
+    (re.compile(r'^"(?:[^"\\]|\\.)*"(?:\s*"(?:[^"\\]|\\.)*")*$', re.S), "const char *"),
+    (re.compile(r"^'(?:[^'\\]|\\.)*'$", re.S), "char"),
     # `L"..."` is as ordinary as `"..."` in a program that talks to Windows,
     # where every entry point that takes a string takes a wide one.
-    (re.compile(r'^L".*"$', re.S), "const wchar_t *"),
-    (re.compile(r"^L'.*'$", re.S), "wchar_t"),
-    (re.compile(r'^u8".*"$', re.S), "const char *"),
-    (re.compile(r'^u".*"$', re.S), "const char16_t *"),
-    (re.compile(r'^U".*"$', re.S), "const char32_t *"),
+    (re.compile(r'^L"(?:[^"\\]|\\.)*"(?:\s*L?"(?:[^"\\]|\\.)*")*$', re.S), "const wchar_t *"),
+    (re.compile(r"^L'(?:[^'\\]|\\.)*'$", re.S), "wchar_t"),
+    (re.compile(r'^u8"(?:[^"\\]|\\.)*"(?:\s*(?:u8)?"(?:[^"\\]|\\.)*")*$', re.S), "const char *"),
+    (re.compile(r'^u"(?:[^"\\]|\\.)*"(?:\s*u?"(?:[^"\\]|\\.)*")*$', re.S), "const char16_t *"),
+    (re.compile(r'^U"(?:[^"\\]|\\.)*"(?:\s*U?"(?:[^"\\]|\\.)*")*$', re.S), "const char32_t *"),
     (re.compile(r"^(true|false)$"), "int"),
 )
 
@@ -5348,8 +5434,12 @@ _COPY_THROUGH_A_CAST = re.compile(
 _FUNCTION_TYPE = "__py2bin_fn_"
 
 
+@functools.lru_cache(maxsize=16)
 def _function_definitions(text: str) -> "dict[str, tuple[str, str]]":
-    """Each function defined at the top level, as name -> (returns, parameters)."""
+    """Each function defined at the top level, as name -> (returns, parameters).
+
+    Remembered for the last texts, and so not to be changed by who asks.
+    """
 
     found: "dict[str, tuple[str, str]]" = {}
     # Over a copy with the literals blanked - and a preprocessing directive
@@ -5700,6 +5790,9 @@ def _deduced_type(expression: str, text: str, before: int = -1) -> "str | None":
         # is an `int`, which is what it promotes to wherever it is used.
         if spelled.isidentifier() and spelled in (_ENUMERATORS or {}):
             return _ENUMERATORS[spelled] or "int"
+    elif "auto" in found and re.search(r"\bauto\b", found):
+        # What a function declared so answers, before anything has read it.
+        return None
     return found
 
 
@@ -5775,6 +5868,245 @@ def _still_in_scope(code: str, at: int, before: int) -> bool:
     return True
 
 
+def _a_variable_first(name: str, text: str, before: int) -> bool:
+    """Whether `name`, which is a function's, is a nearer variable's here.
+
+    `const T &b` in a header's `max` is `b` there whatever the program calls
+    its own functions. A declaration in scope above `before`, or one in what
+    was put in front of the unit - a body and its parameters are - ahead of
+    the function itself.
+    """
+
+    code = _without_literals(text)
+    if re.search(rf"[\w>*&]\s*\b{re.escape(name)}\s*[;,)=]", code) is None:
+        return False
+    pattern = re.compile(
+        rf"\b((?:const\s+)?[A-Za-z_]\w*(?:\s*<(?![=<])(?:[^<>;{{}}()=!?|]|<(?:[^<>;{{}}()=!?|]|<(?:[^<>;{{}}()=!?|]|<[^<>;{{}}()=!?|]*>)*>)*>)*>)?)\s*((?:[*&]\s*)*)"
+        rf"\b{re.escape(name)}\b\s*([=;,)\[{{]|:(?!:))"
+    )
+    places = [
+        one.start()
+        for one in _around_the_name(pattern, name, code)
+        if one.group(1) not in _NOT_A_TYPE and _could_start_a_declaration(code, one.start())
+    ]
+    if not places:
+        return False
+    defined = re.search(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*(?:const\s*)?\{{", code)
+    if before < 0:
+        # Read with no place given: what is asked about is a body, put in
+        # front of the unit with what it was handed.
+        return (
+            defined is not None
+            and places[0] < defined.start()
+            and _still_in_scope(code, places[0], defined.start())
+        )
+    if any(at < before and _still_in_scope(code, at, before) for at in places[-_SCOPES_ASKED:]):
+        return True
+    return (
+        before <= places[0] < (defined.start() if defined else 0)
+        and "{" not in code[before: places[0]]
+    )
+
+
+#: Each class of a text and where its body is, for the last few texts asked.
+_NAMED_CLASS_SPANS: "dict[str, tuple[tuple[int, int, str], ...]]" = {}
+
+#: What each class of a text holds, by (the text's hash, the class).
+_MEMBERS_IN_SIGHT: "dict[tuple[int, str], tuple[dict[str, str], tuple[str, ...], str, str]]" = {}
+
+#: Each text as its own level reads, every bracket's inside blanked.
+_FILE_LEVELS: "dict[int, str]" = {}
+
+
+def _class_holding(text: str, at: int) -> "str | None":
+    """The class whose body holds `at`, the innermost of them."""
+
+    spans = _NAMED_CLASS_SPANS.get(text)
+    if spans is None:
+        read = []
+        for head in _CLASS_HEAD.finditer(text):
+            try:
+                read.append((head.end(), _matching(text, head.end() - 1), head.group(2)))
+            except ValueError:
+                continue
+        if len(_NAMED_CLASS_SPANS) >= 8:
+            _NAMED_CLASS_SPANS.clear()
+        spans = _NAMED_CLASS_SPANS[text] = tuple(read)
+    found = None
+    for begins, ends, name in spans:
+        if begins > at:
+            break
+        if at < ends:
+            found = name
+    return found
+
+
+def _member_in_sight(text: str, owner: str, name: str) -> "tuple[str | None] | None":
+    """What a class, or one it derives from, declares its member `name` as.
+
+    A 1-tuple; holding None where a base is a template whose copy is not
+    written yet, so that whether it has such a member cannot be said.
+    """
+
+    from . import cpp_scopes
+
+    waiting = [owner]
+    seen: "set[str]" = set()
+    unsure = False
+    while waiting:
+        one = waiting.pop(0)
+        if one in seen:
+            continue
+        seen.add(one)
+        key = (hash(text), one)
+        read = _MEMBERS_IN_SIGHT.get(key)
+        if read is None:
+            head = next(_heads_of(text, one), None)
+            body = level = ""
+            if head is None:
+                rows = _CLASS_MEMBERS.get(one)
+                if rows is None:
+                    unsure = True
+                    continue
+                bases = tuple(_BASES_OF.get(one, ()))
+            else:
+                try:
+                    body = text[head.end(): _matching(text, head.end() - 1) - 1]
+                except ValueError:
+                    unsure = True
+                    continue
+                rows = _members_declared(body)
+                # What an access label heads is a statement of its own.
+                body = re.sub(
+                    r"\b(?:public|private|protected)(\s*):(?!:)",
+                    lambda label: " " * (len(label.group()) - 1) + ";",
+                    _without_literals(body),
+                )
+                level = cpp_scopes.file_level(body)
+                bases = tuple(_bases_of(head))
+            if len(_MEMBERS_IN_SIGHT) >= 4096:
+                _MEMBERS_IN_SIGHT.clear()
+            held = {}
+            for member, spelled in rows:
+                held.setdefault(member, spelled)
+            read = _MEMBERS_IN_SIGHT[key] = (held, bases, body, level)
+        members, bases, body, level = read
+        if level and name in level:
+            declared = cpp_scopes.at_file_level(name, body, level, len(body))
+            if declared is not None and not re.search(r"\bauto\b", declared.spelled):
+                return (
+                    _read_as(
+                        declared.spelled, "*" * declared.stars,
+                        declared.dimensions, declared.referenced,
+                    ),
+                )
+        if name in members:
+            answer = _ReadType(_named_as_its_copy(members[name]))
+            answer.array = 1 if "*" in answer else 0
+            return (answer,)
+        for base in bases:
+            shaped = re.fullmatch(r"([A-Za-z_]\w*)\s*<(.*)>", base.strip(), re.S)
+            waiting.append(
+                base.strip()
+                if shaped is None
+                else _instantiated_name(
+                    shaped.group(1),
+                    [a.strip() for a in _split_template_arguments(shaped.group(2)) if a.strip()],
+                )
+            )
+    return (None,) if unsure else None
+
+
+def _in_sight(name: str, text: str, before: int) -> "tuple[str | None] | None":
+    """What the declaration `name` means at `before` says it is.
+
+    C++ looks from where the name stands: the statements ahead of it, the
+    blocks around it, what the function was given, the members of the class
+    the function is one of, and the file. A 1-tuple, holding None where the
+    declaration is in sight and its type is not known yet; None where none is
+    in sight, and the text has to be searched.
+    """
+
+    from . import cpp_scopes
+
+    code = _without_literals(text)
+    if before < len(code) and re.search(
+        rf"(?<!\w){re.escape(name)}(?!\w)", code[before: before + 4000]
+    ) is None:
+        # A place in some other text than this one.
+        return None
+    seen, ended = cpp_scopes.in_sight(name, code, cpp_scopes.within(code, before))
+    if seen is None and ended is not None and ended[0] != "file":
+        owner = ended[1]
+        if ended[0] == "function":
+            qualified = re.search(
+                r"([A-Za-z_]\w*)\s*(?:<[^;{}()]*>)?\s*::\s*~?(?:operator\b[^;{}]*|[A-Za-z_]\w*)\s*$",
+                code[max(0, ended[1] - 200): ended[1]],
+            )
+            owner = (
+                qualified.group(1) if qualified is not None
+                else _class_holding(text, before)
+            )
+        if owner:
+            held = _member_in_sight(text, owner, name)
+            if held is not None:
+                return held
+    if seen is None:
+        if name in _function_definitions(text):
+            return None
+        level = _FILE_LEVELS.get(hash(text))
+        if level is None:
+            if len(_FILE_LEVELS) >= 8:
+                _FILE_LEVELS.clear()
+            level = _FILE_LEVELS[hash(text)] = cpp_scopes.file_level(code)
+        seen = cpp_scopes.at_file_level(name, code, level, before)
+        if seen is None:
+            return None
+    if re.search(r"\bauto\b", seen.spelled):
+        if seen.value is None:
+            return (None,)
+        value = text[seen.value[0]: seen.value[1]].strip()
+        if not value or re.search(rf"(?<![.\w>]){re.escape(name)}\b", value):
+            return (None,)
+        return (
+            _what_a_template_call_answers(value, text)
+            or _deduced_type(value, text, seen.value[0]),
+        )
+    return (_read_as(seen.spelled, "*" * seen.stars, seen.dimensions, seen.referenced),)
+
+
+def _read_as(
+    named: str, stars: str, dimensions: int, referenced: bool
+) -> "_ReadType":
+    """A declaration's parts as the type this reader answers with."""
+
+    named = _without_storage(named)
+    named = re.sub(r"\b(?:extern|typename)\b", " ", named).strip()
+    named = re.sub(r"^((?:const\s+|volatile\s+)*)(?:struct|class|union|enum)\s+", r"\1", named)
+    shaped = re.fullmatch(r"((?:const\s+|volatile\s+)*)([A-Za-z_]\w*)\s*<(.*)>(\s*const)?", named, re.S)
+    # `function<int(int)>` has no copy of its own to be named after: the class
+    # each signature becomes is written out later, and takes the place of the
+    # spelling wherever that stands.
+    if shaped is not None and "(" not in shaped.group(3):
+        named = (shaped.group(1) or "") + _instantiated_name(
+            shaped.group(2),
+            [one.strip() for one in _split_template_arguments(shaped.group(3)) if one.strip()],
+        )
+    words = named.split()
+    qualifiers = [word for word in ("const", "volatile") if word in words]
+    rest = [word for word in words if word not in ("const", "volatile")]
+    if rest and rest[-1] in _FUNDAMENTAL_WORDS:
+        rest = [_canonical_builtin(" ".join(rest))]
+    named = " ".join(qualifiers + rest)
+    stars += "*" * dimensions
+    held = (named + " " + stars).strip()
+    bare = " ".join(re.sub(r"\b(?:const|volatile)\b", " ", held).split())
+    answer = _ReadType(bare if bare.replace("*", "").strip() in _CLASS_NAMES else held)
+    answer.array = dimensions
+    answer.reference = referenced and not stars
+    return answer
+
+
 def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | None":
     """What type an argument has, as far as this can tell without a type system.
 
@@ -5806,14 +6138,41 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
     for pattern, named in _LITERAL_TYPES:
         if pattern.match(spelled):
             return named
+    if spelled.startswith(_TAKEN) and re.match(
+        rf"{_TAKEN}\s*\(", spelled
+    ) and _closing_paren(spelled, spelled.index("(")) == len(spelled) - 1:
+        # `std::move(x)`, which is `x` said to be free to take from.
+        held = _deduced_type(
+            spelled[spelled.index("(") + 1: -1].strip(), text, before
+        )
+        if held is None or getattr(held, "answers_a_reference", False):
+            return held
+        if getattr(held, "reference", False) and held.endswith("*"):
+            held = held[:-1].strip()
+        answer = _ReadType(f"{held} *")
+        answer.answers_a_reference = True
+        return answer
     if not spelled.isidentifier():
+        # `int()` and `double(n)`: the type written in front, which is what a
+        # template's `T()` is once `T` is a number's.
+        made = re.match(r"([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*\(", spelled)
+        if (
+            made is not None
+            and all(word in _TYPE_WORDS for word in made.group(1).split())
+            and _closing_paren(spelled, made.end() - 1) == len(spelled) - 1
+        ):
+            return " ".join(made.group(1).split())
         return _deduced_from_expression(spelled, text, before)
+    if before >= 0 and spelled != "this":
+        seen = _in_sight(spelled, text, before)
+        if seen is not None:
+            return seen[0]
     # A function's own name, passed as a value: `sort(first, last, bigger)`.
     # It has a type - a pointer to a function - and C cannot spell one in the
     # place a template argument goes, so it is given a name of its own and
     # `_name_function_types` writes the typedef that says what it means.
     named = _function_type_name(spelled, text)
-    if named is not None:
+    if named is not None and not _a_variable_first(spelled, text, before):
         return named
     # Bounded on both sides: without it, `main(void)` reads as a declaration
     # of `d` with type `voi`, and the copy was written out under that name.
@@ -5844,8 +6203,9 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
         # over the vector walked characters.
         # Arguments, not a comparison: nothing in them assigns, negates or
         # asks, and the first is not `=` or a second `<` - `w <= x > other`
-        # is an expression that happens to have both brackets in it.
-        rf"\b((?:const\s+)?[A-Za-z_]\w*(?:\s*<(?![=<])[^;{{}}()=!?|]*>)?)\s*((?:[*&]\s*)*)"
+        # is an expression that happens to have both brackets in it. Nor is
+        # the `>` that ends them an arrow's: `k < x->k` declares no `k`.
+        rf"\b((?:const\s+)?[A-Za-z_]\w*(?:\s*<(?![=<])(?:[^<>;{{}}()=!?|]|<(?:[^<>;{{}}()=!?|]|<(?:[^<>;{{}}()=!?|]|<[^<>;{{}}()=!?|]*>)*>)*>)*(?<!-)>)?)\s*((?:[*&]\s*)*)"
         # And a `:` that is not half of `::` - `for (char c : text)` declares
         # `c` as surely as `char c = ...` does. Passed over, the type read for
         # the loop's variable was whatever the nearest other `c` above was,
@@ -5898,6 +6258,13 @@ def _deduced_type_read(expression: str, text: str, before: int = -1) -> "str | N
             settled = _what_auto_holds(spelled, code, text, before)
             if settled is not None:
                 return settled
+            if before >= 0 and _still_in_scope(code, nearest[0], before):
+                # Not known yet, rather than known to be what some name
+                # further away is: `auto p = make_unique<B>(3)` before the
+                # copy of `make_unique` is written out is not the `B *p` a
+                # header's method takes, and `std::move(p)` read so was
+                # taken for the copy of a pointer.
+                return None
     # `int a = -1, b = -1, c = -1;` declares `c` with no type in front of it,
     # so the pattern above never sees it - and saw instead whatever other `c`
     # the unit holds, a `char c;` in a header's function among them. Nearer
@@ -6010,6 +6377,39 @@ class _ReadType(str):
     #: Declared as a reference - `int &x` - which C carries as a pointer, so
     #: `(*x)` is how the translator writes the object and reads as it.
     reference = False
+    #: What a function declared `T &f()` answers, spelled `T *` as its C is:
+    #: a declaration that copies from the call copies a `T`.
+    answers_a_reference = False
+
+
+def _as_an_answer(spelled: str) -> str:
+    """The type a function's head gives, a reference spelled as its pointer."""
+
+    if "&" not in _outside_angles(spelled):
+        return spelled
+    answer = _ReadType(spelled.replace("&", "*").strip())
+    answer.answers_a_reference = True
+    return answer
+
+
+#: What `std::move(x)` of an object is written as: a function that answers
+#: its argument by reference. What asks for it is where a copy is made - see
+#: `_strip_moves` and the C stage's `Lowerer.taken`.
+_TAKEN = "__py2bin_taken"
+
+_TAKEN_TEMPLATE = (
+    f"template<typename __Taken> __Taken &{_TAKEN}(__Taken &__taken) "
+    "{ return __taken; } "
+)
+
+
+def _what_is_copied(held: str) -> str:
+    """The type of the object a value read as `held` is, for a copy of it."""
+
+    if not getattr(held, "answers_a_reference", False):
+        return held
+    plain = held.rstrip()[:-1].strip()
+    return plain if "*" in plain else re.sub(r"^\s*const\b\s*", "", plain)
 
 
 
@@ -6204,8 +6604,8 @@ def _members_declared(inside: str) -> "list[tuple[str, str]]":
     # not a blank: a method defined in the class ends with `}` and no `;`, so
     # blanked to nothing its head ran into the member declared after it -
     # `int get()   string s` - and that member was skipped with the head.
-    inside = _bodies_as_separators(inside)
-    for piece in _without_literals(inside).split(";"):
+    inside = _signatures_set_aside(_without_literals(_bodies_as_separators(inside)))
+    for piece in inside.split(";"):
         # The braces of the body come with it, and a nested block's do too.
         spelled = piece.strip().lstrip("{").rstrip("}").strip()
         # An access label shares its piece with the member written after it,
@@ -6245,10 +6645,14 @@ def _members_declared(inside: str) -> "list[tuple[str, str]]":
         # one - so `Bag b{{4, 5, 6}, "bag"}` gave the list to the string
         # after it and the string to the number after that. Spelled as
         # written, since before the copies exist that is its only name.
+        # And the star may stand against the type, `Node* next;`, as readily
+        # as against the name.
         head = re.match(
             r"^((?:const\s+|volatile\s+|unsigned\s+|signed\s+|static\s+"
             r"|struct\s+|mutable\s+|long\s+|short\s+)*[A-Za-z_]\w*"
-            r"(?:\s*<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?)\s*(?<=[>\s])(.+)$",
+            r"(?:\s*<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)?)\s*"
+            # `Node*next;` has no space to end the type at, only its star.
+            r"(?:(?<=[>\s])|(?=[*&]))(.+)$",
             spelled,
             re.S,
         )
@@ -6278,7 +6682,9 @@ def _members_declared(inside: str) -> "list[tuple[str, str]]":
                 one.split("=", 1)[0].count("[") if named.group(3) else 0
             )
             stars = named.group(1) + "*" * dimensions
-            spelled = _ReadType((held + " " + stars).strip())
+            spelled = _ReadType(
+                (held + " " + stars).strip().translate(_OUT_OF_A_SIGNATURE)
+            )
             spelled.array = dimensions
             found.append((named.group(2), spelled))
     return found
@@ -6384,6 +6790,26 @@ def _heads_of(text: str, owner: str):
 
 
 def _member_result(text: str, owner: str, spelled: str) -> "str | None":
+    """What the member matching `spelled` is declared to answer, in that class
+    or in one it derives from."""
+
+    answered = _own_member_result(text, owner, spelled)
+    if answered is not None:
+        return answered
+    above = _BASES_OF.get(owner)
+    if above is None:
+        # Before the classes are read, the head says so itself.
+        head = next(_heads_of(text, owner), None)
+        above = _bases_of(head) if head is not None else []
+    for base in above:
+        if base != owner:
+            answered = _member_result(text, base, spelled)
+            if answered is not None:
+                return answered
+    return None
+
+
+def _own_member_result(text: str, owner: str, spelled: str) -> "str | None":
     """What the member matching `spelled` on that class is declared to answer.
 
     From the text where the class body is still in it, and from what was read
@@ -6404,6 +6830,9 @@ def _member_result(text: str, owner: str, spelled: str) -> "str | None":
         bases = list((_BASES or {}).get(owner, ()))
         index = int(through.group(1) or 0)
         return f"struct {bases[index]}" if index < len(bases) else None
+    if plain is not None and plain.group(1).startswith("__vbase_"):
+        # Where a shared base is reached: a pointer each object holds to it.
+        return f"struct {plain.group(1)[len('__vbase_'):]} *"
     if plain is not None and next(_heads_of(text, owner), None) is None:
         for member, held in _CLASS_MEMBERS.get(owner, ()):
             if member == plain.group(1):
@@ -6454,7 +6883,7 @@ def _named_as_its_copy(held: str) -> str:
     shaped = re.fullmatch(
         r"((?:const\s+)?)([A-Za-z_]\w*)\s*<(.*)>(\s*[*&]*)", held.strip(), re.S
     )
-    if shaped is None:
+    if shaped is None or "(" in shaped.group(3):
         return held
     named = _ReadType(
         shaped.group(1)
@@ -6535,6 +6964,12 @@ def _a_truth_value(spelled: str) -> bool:
     return angles == 1
 
 
+#: `static_cast<int>(`, `get<1>(`: a name with its template arguments, called.
+_A_NAME_WITH_ARGUMENTS = re.compile(
+    r"(?<![.\w])[A-Za-z_]\w*\s*<(?:[\w\s:,*]|<[\w\s:,*]*>)+>(?=\s*\()"
+)
+
+
 def _arithmetic_sides(spelled: str) -> "tuple[str, str] | None":
     """The two operands of the last binary arithmetic operator at the top level.
 
@@ -6545,7 +6980,10 @@ def _arithmetic_sides(spelled: str) -> "tuple[str, str] | None":
     conditional - stands at the top level instead.
     """
 
-    bare = _without_literals(spelled)
+    # `get<1>(t) + 1`: the angles belong to the name, and compare nothing.
+    bare = _A_NAME_WITH_ARGUMENTS.sub(
+        lambda one: "x" * len(one.group()), _without_literals(spelled)
+    )
     depth = 0
     found: "dict[str, list[int]]" = {"+-": [], "*/%": []}
     index = 0
@@ -6566,8 +7004,10 @@ def _arithmetic_sides(spelled: str) -> "tuple[str, str] | None":
                 return None
             if char in "+-*/%":
                 ahead = bare[:index].rstrip()
+                # `'a' + 1`: a literal is blank in what is read here.
+                literal = spelled[:index].rstrip()[-1:] in ("'", '"')
                 cast = False
-                if ahead.endswith(")"):
+                if ahead.endswith(")") and not literal:
                     # `(short)-2` is a cast of a negative number, not a
                     # subtraction: what the parentheses hold is a type, and
                     # nothing names them as a call - `sizeof(int) - 1` is.
@@ -6583,7 +7023,9 @@ def _arithmetic_sides(spelled: str) -> "tuple[str, str] | None":
                         ) is not None and _names_a_type(held) and not (
                             before_group and (before_group[-1].isalnum() or before_group[-1] == "_")
                         )
-                if ahead and not cast and (ahead[-1].isalnum() or ahead[-1] in "_)]'\".") :
+                if literal or (
+                    ahead and not cast and (ahead[-1].isalnum() or ahead[-1] in "_)].")
+                ):
                     found["+-" if char in "+-" else "*/%"].append(index)
         index += 1
     for group in ("+-", "*/%"):
@@ -6593,6 +7035,33 @@ def _arithmetic_sides(spelled: str) -> "tuple[str, str] | None":
             if left and right:
                 return left, right
     return None
+
+
+#: `static_cast<double>(`, and the other three.
+_A_CPP_CAST = re.compile(
+    r"(?:static|const|reinterpret|dynamic)_cast\s*<([^;(){}]*)>\s*\("
+)
+
+#: `=`, `+=`, `<<=`: an assignment, and no comparison.
+_ASSIGNS = re.compile(r"(?<![=!<>])(<<|>>|[-+*/%&|^])?=(?!=)|(?<=[<>]{2})=(?!=)")
+
+
+def _sides_of_an_assignment(spelled: str) -> "tuple[str, str] | None":
+    """What an assignment assigns to, and with what: (`d`, `+=`)."""
+
+    if "=" not in spelled:
+        return None
+    outside = _outside_brackets(_without_literals(spelled))
+    if len(outside) != len(spelled):
+        return None
+    found = _ASSIGNS.search(outside)
+    if found is None:
+        return None
+    target = spelled[: found.start()].strip()
+    # `a ? b : c = d` assigns inside the last arm: not this shape.
+    if not target or "?" in outside[: found.start()]:
+        return None
+    return target, spelled[found.start(): found.end()].strip()
 
 
 def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | None":
@@ -6606,13 +7075,26 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
 
     while spelled.startswith("(") and _closing_paren(spelled, 0) == len(spelled) - 1:
         spelled = spelled[1:-1].strip()
+    assigned = _sides_of_an_assignment(spelled)
+    if assigned is not None:
+        # `d = k + 0.5` and `total += k` are what was assigned to - for an
+        # object, what its class's own operator answers.
+        held = _deduced_type(assigned[0], text, before)
+        if held is None:
+            return None
+        owner = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", held).strip()
+        answered = _CLASS_OPERATORS.get(owner, {}).get(assigned[1])
+        return answered if answered is not None else held
     if _a_truth_value(spelled):
         return "_Bool"
-    # `P{a, b}`: an object of the class, built from the list.
+    # `P{a, b}`: an object of the class, built from the list. A copy of a
+    # class template is one as soon as it is written: `mean(vector<int>{1,
+    # 2})` asks which `mean` while the templates are being written out, when
+    # no list of the classes has the vector in it yet.
     braced = re.fullmatch(r"([A-Za-z_]\w*)\s*\{.*\}", spelled, re.S)
-    if braced is not None and braced.group(1) in _CLASS_NAMES and (
-        _matching(spelled, spelled.index("{")) == len(spelled)
-    ):
+    if braced is not None and (
+        braced.group(1) in _CLASS_NAMES or braced.group(1) in _INSTANTIATED
+    ) and _matching(spelled, spelled.index("{")) == len(spelled):
         return braced.group(1)
     # `new D(7)` and `new int[n]`: a pointer to what was made.
     made = re.match(
@@ -6645,8 +7127,13 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
         return "size_t"
     if spelled.startswith("&"):
         held = _deduced_type(spelled[1:].strip(), text, before)
+        if held is not None and held.startswith(_FUNCTION_TYPE) and "*" not in held:
+            return held  # `&odd` and `odd` are the same pointer
         return None if held is None else f"{held} *".replace("  ", " ")
-    if spelled.startswith("*"):
+    if spelled.startswith("*") and not re.search(
+        # `*p + "z"` is a sum, whose left side is `*p`.
+        r"[\w)\]]\s*(?:\+(?!\+)|-(?![->])|[*/%&|^?<>]|[=!]=)", _outside_brackets(spelled)[1:]
+    ):
         held = _deduced_type(spelled[1:].strip(), text, before)
         # `(*x)` where `x` is a reference: the translator's own spelling of
         # the object the reference names, which is what it reads as. Asked
@@ -6693,8 +7180,20 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
                 for one in typed
             ]
             if not any("*" in one for one in plain):
+                enumerations = set(_ENUMERATORS.values())
                 common = _usual_arithmetic(
-                    *("int" if one in ("_Bool", "bool") else one for one in plain)
+                    *(
+                        "int"
+                        if one in ("_Bool", "bool")
+                        # `Red + 1` is a number, unless the program says what
+                        # adding to one of these is.
+                        or one in enumerations
+                        and not re.search(
+                            rf"\boperator\s*[-+*/%]\s*\([^(){{}}]*\b{re.escape(one)}\b", text
+                        )
+                        else one
+                        for one in plain
+                    )
                 )
                 if common is not None:
                     return common
@@ -6723,8 +7222,21 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
             and _deduced_type(right, text, before) is None
         ):
             return None
-        for side in (walked, right):
-            typed = _deduced_type(side, text, before) if side else None
+        both = [_deduced_type(side, text, before) if side else None for side in (walked, right)]
+        if all(one is not None and "*" in one for one in both):
+            # Two pointers are never added, so one of them is a reference to
+            # an object: `"no " + name` on a `const string &name`, which
+            # this reads as the pointer it is carried by. Read as a pointer
+            # moved along, `throw runtime_error("no " + name)` went to the
+            # constructor taking characters.
+            both = [
+                re.sub(r"\*\s*$", "", one).strip()
+                if re.sub(r"\b(?:const|volatile|struct|class)\b|\*\s*$", " ", one).strip()
+                in _CLASS_NAMES
+                else one
+                for one in both
+            ]
+        for typed in both:
             if typed is None or "*" in typed or "&" in typed:
                 continue
             bare = re.sub(r"\b(?:const|volatile|struct|class)\b", " ", typed).strip()
@@ -6738,7 +7250,7 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
             if spelled[len(walked):].lstrip().startswith("-") and right:
                 other = _deduced_type(right, text, before)
                 if other is not None and "*" in other:
-                    return "long"
+                    return _as_wide_as_a_pointer()
             return held
     dispatched = _DISPATCHED.match(spelled)
     if dispatched is not None:
@@ -6794,6 +7306,9 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
                 )
                 if promoted is not None:
                     return promoted
+    named = _A_CPP_CAST.match(spelled)
+    if named is not None and _closing_paren(spelled, named.end() - 1) == len(spelled) - 1:
+        return _read_as(re.sub(r"[*&]", " ", named.group(1)), "*" * named.group(1).count("*"), 0, False)
     cast = _CAST.match(spelled)
     if cast is not None and _names_a_type(cast.group(1)):
         # `(int)x` is an int, whatever x was. This is also the escape hatch
@@ -6817,7 +7332,11 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
                 emitted = _declared_return(text, plain, "op_index")
                 if emitted is not None and emitted.endswith("*"):
                     through = emitted[:-1].strip()
-            return through
+            answered = through or _CLASS_OPERATORS.get(plain, {}).get("[]")
+            # `public: V &operator[](...)`: the label is no part of the type.
+            return answered and re.sub(
+                r"^\s*(?:(?:public|private|protected)\s*:\s*)+", "", answered
+            )
         if held is not None and "*" in held and (
             getattr(held, "array", False)
             or _a_pointer_the_program_declared(indexed.group(1).strip())
@@ -6863,6 +7382,12 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
                 emitted = _declared_return(text, plain, "op_index")
                 if emitted is not None and emitted.endswith("*"):
                     through = emitted[:-1].strip()
+            if through is None:
+                # Or the text is one body and holds neither: asked of it
+                # alone, `names[0]` on a `vector<string> &names` was a
+                # vector, and a string copied from it was built as though
+                # from something else.
+                through = _CLASS_OPERATORS.get(plain, {}).get("[]")
             if through is not None:
                 return through
             return held[::-1].replace("*", "", 1)[::-1].strip()
@@ -6872,11 +7397,17 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
     # operator it knows and the whole expression had no type at all.
     chosen = _conditional_arms(spelled)
     if chosen is not None:
-        for arm in chosen:
-            held = _deduced_type(arm, text, before)
-            if held is not None:
-                return held
-        return None
+        common = _a_conditionals_type(list(chosen), text, before)
+        if common is not None:
+            return common
+        both = [_deduced_type(arm, text, before) for arm in chosen]
+        if all(one is not None for one in both) and all(
+            _usual_arithmetic(*[_resolved_spelling(one, text)] * 2) is not None
+            for one in both
+        ):
+            # Two numbers of types whose common one the target decides.
+            return None
+        return next((one for one in both if one is not None), None)
     # `p->v` and `n.v` - a member read, whose type is what the class declares
     # that member to be. Before the arithmetic below, which otherwise reads
     # the `-` of an arrow as a subtraction and answers with the type of the
@@ -6906,6 +7437,13 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
             owner = re.sub(
                 r"\b(?:const|struct|union)\b", " ", holder.replace("*", " ")
             ).strip()
+            shaped = re.fullmatch(r"([A-Za-z_]\w*)\s*<(.*)>", owner, re.S)
+            if shaped is not None:
+                # `Box<int>` as a method's own declaration spells it: the
+                # copy written for it is what has the member.
+                owner = _instantiated_name(
+                    shaped.group(1), _split_template_arguments(shaped.group(2))
+                )
             held = _member_result(
                 text, owner, rf"{re.escape(reached.group(2))}\s*[;=\[]"
             )
@@ -7009,9 +7547,16 @@ def _deduced_from_expression(spelled: str, text: str, before: int) -> "str | Non
             if answered is not None:
                 return answered
         right = _deduced_type(binary.group(3).strip(), text, before)
-        held = _wider(left, right)
-        if held is not None:
-            return held
+        # What a method answers may be anything, and is read once its class
+        # is written out: `v.begin() + 1` was an `int` for the `1` in it,
+        # and `auto it = v.begin() + 1;` declared one.
+        if not any(
+            one is None and _A_METHOD_CALLED.search(_without_literals(binary.group(at)))
+            for at, one in ((1, left), (3, right))
+        ):
+            held = _wider(left, right) if left is not None and right is not None else None
+            if held is not None:
+                return held
     return _deduced_from_call(spelled, text, before)
 
 
@@ -7158,6 +7703,8 @@ def _names_a_type(spelled: str) -> bool:
         words[0] in _TYPE_WORDS
         or words[0] in _CLASS_NAMES
         or words[0] in _TYPEDEF_NAMES
+        or words[0] in _UNIT_TYPEDEFS
+        or words[0] in _FUNCTION_POINTER_NAMES
         # And the fixed-width names, which the C stage settles and which no
         # C++ header of py2bin's declares: `(int64_t)offset` is a cast, and
         # read as anything else its type could not be told at all.
@@ -7416,6 +7963,140 @@ def _answer_through_a_pointer(
     return None
 
 
+#: A function declared at the level read - `_FILE_LEVELS` says how that
+#: reads - with what may stand between its parameters and its body or `;`.
+_DECLARED_AT_A_LEVEL = re.compile(
+    r"(?<![\w.>~:])([A-Za-z_]\w*)\s*(\()\s*\)"
+    r"\s*(?:(?:const|volatile|noexcept|override|final|&&?)\s*(?:\(\s*\)\s*)?)*"
+    r"(?:=\s*0\s*)?[;{]"
+)
+
+#: The functions a text declares, or a class in it, by (the text's hash, the
+#: class or ""): name -> [(what it answers, its parameters)].
+_DECLARED_IN: "dict[tuple[int, str], dict[str, list[tuple[str, str]]]]" = {}
+
+
+def _declared_in(text: str, owner: str = "") -> "dict[str, list[tuple[str, str]]]":
+    """Every function the file declares, or `owner` does, overloads and all.
+
+    A template is left out: it is a pattern, whose copies have names of
+    their own.
+    """
+
+    from . import cpp_scopes
+
+    key = (hash(text), owner)
+    held = _DECLARED_IN.get(key)
+    if held is not None:
+        return held
+    held = {}
+    where = text
+    if owner:
+        head = next(_heads_of(text, owner), None)
+        try:
+            where = text[head.end(): _matching(text, head.end() - 1) - 1] if head else ""
+        except ValueError:
+            where = ""
+    if where:
+        level = cpp_scopes.file_level(_without_literals(where))
+        for found in _DECLARED_AT_A_LEVEL.finditer(level):
+            begins = max(level.rfind(mark, 0, found.start()) for mark in ";{}") + 1
+            answers = re.sub(
+                r"^(?:\s*(?:public|private|protected)\s*:(?!:))+", "",
+                level[begins: found.start()],
+            )
+            words = answers.split()
+            if (
+                not words
+                or words[0] in _NOT_DECLARING
+                or "template" in words
+                or re.search(r"[=(]", answers)
+            ):
+                continue
+            while words and words[0] in _STORAGE | _DISPATCH:
+                words = words[1:]
+            closes = level.index(")", found.end(2))
+            held.setdefault(found.group(1), []).append(
+                (" ".join(words), where[found.end(2): closes])
+            )
+    if len(_DECLARED_IN) >= 256:
+        _DECLARED_IN.clear()
+    _DECLARED_IN[key] = held
+    return held
+
+
+def _answer_of_the_fitting(
+    text: str, owner: str, name: str, call: str, before: int
+) -> "str | None":
+    """What the function of that name this call's arguments choose answers.
+
+    `area(1.5, 2.5)` beside an `int area(int)` is the one taking two, and
+    `scale(2.5)` beside a `scale(int)` the one taking a `double`. None where
+    there is nothing to choose - all of that name answer the same - and ""
+    where there is and what is passed does not say.
+    """
+
+    overloads = _declared_in(text, owner).get(name, ())
+    if len(
+        {
+            re.sub(r"\s+|\b(?:const|volatile|struct)\b|&", "", answers)
+            for answers, _parameters in overloads
+        }
+    ) <= 1:
+        return None
+    given = _call_arguments(call, call.index("("))
+    fitting: "list[tuple[str, list[str]]]" = []
+    for answers, parameters in overloads:
+        taken = [
+            one.strip()
+            for one in (
+                _split_template_arguments if "<" in parameters else _split_arguments
+            )(parameters)
+            if one.strip() and one.strip() != "void"
+        ]
+        least = sum(1 for one in taken if "=" not in one and one != "...")
+        if least <= len(given) and (len(given) <= len(taken) or "..." in taken):
+            codes = [
+                _parameter_types(one.split("=")[0])[0]
+                for one in taken[: len(given)]
+                if one != "..."
+            ]
+            fitting.append((answers, codes))
+    if len(fitting) == 1:
+        return _as_an_answer(fitting[0][0])
+    held = [_deduced_type(one, text, before) for one in given]
+    if not fitting or any(one is None for one in held):
+        return ""
+    passed = [_type_code(one) for one in held]
+    scored: "list[tuple[int, str]]" = []
+    built: "list[str]" = []
+    for answers, codes in fitting:
+        if all(
+            wanted == code
+            or wanted in _PROMOTIONS.get(code, ())
+            or _a_base_of(wanted, code)
+            for wanted, code in zip(codes, passed)
+        ):
+            scored.append(
+                (sum(_closeness(code, wanted) for wanted, code in zip(codes, passed)), answers)
+            )
+        elif all(
+            wanted == code
+            or wanted in _PROMOTIONS.get(code, ())
+            or wanted.rpartition("::")[2] in _CLASS_NAMES
+            for wanted, code in zip(codes, passed)
+        ):
+            # Reached by building an object from what is passed, which comes
+            # after every other way there is.
+            built.append(answers)
+    if scored:
+        nearest = min(one for one, _answers in scored)
+        chosen = [answers for one, answers in scored if one == nearest]
+    else:
+        chosen = built
+    return _as_an_answer(chosen[0]) if len(set(chosen)) == 1 else ""
+
+
 def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
     """The type of a call's result, where the call is simple enough to read.
 
@@ -7426,6 +8107,12 @@ def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
     """
 
     member = _MEMBER_CALL.match(spelled)
+    if member is not None and _closing_paren(
+        spelled, spelled.index("(", member.end(2))
+    ) != len(spelled) - 1:
+        # `q->name().size()` is `size` asked of what `name` answers, and
+        # its type was read as what `name` answers.
+        member = None
     if member is not None:
         held = _deduced_type(member.group(1), text, before)
         if held is None and member.group(1) == "this" and before >= 0:
@@ -7470,8 +8157,14 @@ def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
             if asked in seen:
                 continue
             seen.add(asked)
+            chosen = _answer_of_the_fitting(
+                text, asked, member.group(2),
+                spelled[spelled.index("(", member.end(2)):], before,
+            )
+            if chosen == "":
+                return None
             answered = _as_its_class_says(
-                text, asked, _declared_return(text, asked, member.group(2))
+                text, asked, chosen or _declared_return(text, asked, member.group(2))
             )
             if answered is not None:
                 return answered
@@ -7573,6 +8266,8 @@ def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
         if pointed is not None:
             return pointed
     plain = _PLAIN_CALL.match(spelled)
+    if plain is not None and _closing_paren(spelled, spelled.index("(")) != len(spelled) - 1:
+        plain = None
     if plain is not None:
         # `Res__new(7)` - the allocator this translator writes where the
         # program wrote `new Res(7)`. Its definition is emitted with the
@@ -7603,12 +8298,27 @@ def _deduced_from_call(spelled: str, text: str, before: int) -> "str | None":
                 # A closure being expanded right now: its class is written
                 # but not yet in the text.
                 answered = _LAMBDA_RESULTS.get(holder.strip())
+            called = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", holder).strip()
+            if answered is None and called in _CLASS_NAMES:
+                # Its class taken apart already, and `Scale f(3);` is written
+                # as a function's declaration is.
+                answered = _declared_return(text, called, "op_call")
             if answered is not None:
                 return answered
         pointed = _answer_through_a_pointer(plain.group(1), text, before, holder)
         if pointed is not None:
             return pointed
-        answered = _declared_return(text, None, plain.group(1), before)
+        answered = None
+        if before < 0 or _class_holding(text, before) is None or _member_in_sight(
+            text, _class_holding(text, before) or "", plain.group(1)
+        ) is None:
+            answered = _answer_of_the_fitting(
+                text, "", plain.group(1), spelled[spelled.index("("):], before
+            )
+            if answered == "":
+                return None
+        if answered is None:
+            answered = _declared_return(text, None, plain.group(1), before)
         if answered is None:
             # Or a method of the class whose body this is, called with no
             # receiver written - which is how a method calls its own.
@@ -7770,6 +8480,7 @@ def _declared_return(
             for opens, shuts in bodies
         )
 
+    patterned = None
     for match in _ANY_DEFINITION.finditer(where):
         head = match.group(1).strip()
         words = head.replace("*", " * ").replace("&", " & ").split()
@@ -7777,6 +8488,16 @@ def _declared_return(
             continue
         if a_member(match.start()):
             continue
+        if owner is None and re.search(
+            r"\btemplate\s*<[^{};]*>\s*$", where[max(0, match.start() - 300): match.start()]
+        ):
+            # A pattern, whose copies have names of their own: an ordinary
+            # function of the name is the one meant. `size(3)` on the
+            # program's own `double size(int)` was answered by `std::size`.
+            if patterned is None:
+                patterned = match
+            continue
+        patterned = None
         # How it is stored is not part of what it answers - the same reading
         # the declaration branch below already takes. Left on, `auto x =
         # f();` where `f` is `static` declared `x` static too: built once, on
@@ -7791,7 +8512,14 @@ def _declared_return(
             or spelled[0].rstrip(":") in ("public", "private", "protected", "")
         ):
             spelled = spelled[1:]
-        return " ".join(spelled).replace("&", "*").strip()
+        return _as_an_answer(" ".join(spelled))
+    if patterned is not None:
+        spelled = [
+            word
+            for word in patterned.group(1).replace("*", " * ").replace("&", " & ").split()[:-1]
+            if word not in _STORAGE | _DISPATCH
+        ]
+        return _as_an_answer(" ".join(spelled))
     # A declaration says the same thing a definition does, and the methods
     # this translator emits are declared before they are defined - so a call
     # to one is often read where only the declaration is in view.
@@ -7805,6 +8533,19 @@ def _declared_return(
         while spelled.split() and spelled.split()[0] in _STORAGE:
             spelled = spelled.split(None, 1)[1] if " " in spelled else ""
         return f"{spelled} {match.group(2) or ''}".strip()
+    if owner is not None and where is not text:
+        # A method a class only declares, pure or defined elsewhere, wherever
+        # on its line it stands: `virtual string name() const = 0;`.
+        for match in _A_DECLARED_METHOD.finditer(
+            _at_its_own_level(_without_literals(where[1:-1]))
+        ):
+            if match.group(3) != method:
+                continue
+            spelled = match.group(1).split()
+            while spelled and spelled[0] in _STORAGE | _DISPATCH:
+                spelled = spelled[1:]
+            if spelled and spelled[0] not in _NOT_A_TYPE:
+                return _as_an_answer(f"{' '.join(spelled)} {match.group(2) or ''}".strip())
     # A return type written with a template or a qualifier in it -
     # `std::function<int(int)> adder(int n)` - is not one the scans above can
     # see: the head they read is word characters and stars, so a `<` or a
@@ -7819,8 +8560,14 @@ def _declared_return(
         spelled = loose.group(1).strip()
         while spelled.split() and spelled.split()[0] in _STORAGE | _DISPATCH:
             spelled = spelled.split(None, 1)[1] if " " in spelled else ""
-        return spelled.replace("&", "*").strip() or None
+        return _as_an_answer(spelled) or None
     return None
+
+#: `virtual string name() const = 0;`, after whatever ends what is before it.
+_A_DECLARED_METHOD = re.compile(
+    r"(?:(?<=[;{}:])|^)\s*([A-Za-z_][\w\s]*?)(?:\s+|\s*([*&]+)\s*)([A-Za-z_]\w*)\s*"
+    r"\(([^;{}()]*)\)\s*(?:(?:const|noexcept|override|final)\s*)*(?:=\s*0\s*)?;"
+)
 
 #: Where each class body in a text begins and ends, for the last few texts
 #: asked about: the same unit is asked many times over.
@@ -7946,14 +8693,25 @@ def _deduce_arguments(
             # declared with. Both are written down where the array is
             # declared, which is the only place either is written at all -
             # an array handed to a function is a pointer and has forgotten.
-            held = (array.group(1) or "").strip()
+            held = re.sub(r"\b(?:const|volatile)\b", " ", array.group(1) or "").strip()
             bound = array.group(3).strip()
-            element = _deduced_type(argument, text, before)
-            length = _array_bound(argument, text, before)
+            counted = _length_of_a_literal(argument)
+            if counted is not None:
+                element, length = "char", str(counted)
+            else:
+                element = _deduced_type(argument, text, before)
+                length = _array_bound(argument, text, before)
             if element is None or length is None:
                 return None
             if held in names:
-                found.setdefault(held, element.replace("*", "").strip())
+                found.setdefault(
+                    held,
+                    re.sub(
+                        r"\b(?:const|volatile)\b", " ",
+                        re.sub(r"\*\s*$", "", element.strip()),
+                    ).strip() if element.count("*") < 2
+                    else re.sub(r"\*\s*$", "", element.strip()).strip(),
+                )
             if bound in shaped and bound not in names:
                 found.setdefault(bound, length)
             continue
@@ -7974,6 +8732,9 @@ def _deduce_arguments(
             deduced = _deduced_type(argument, text, before)
             if deduced is None:
                 continue
+            # `Box<U> &` given what a call answers by reference, or
+            # `std::move(b)`: the object, as below.
+            deduced = _what_is_copied(deduced)
             settled: "dict[str, str]" = {}
             if _fits_the_shape(
                 spelled, deduced.strip(), shaped, settled, binding=True
@@ -7998,6 +8759,7 @@ def _deduce_arguments(
         deduced = _deduced_type(argument, text, before)
         if deduced is None:
             return None
+        deduced = _what_is_copied(deduced)
         if stars:
             # `T *first` given an `int *` deduces T as `int`, not `int *`.
             # Without this, `sort(v.begin(), v.end())` asked for a copy of
@@ -8015,7 +8777,9 @@ def _deduce_arguments(
             deduced = _deduced_type(argument, text, before)
             if deduced is None:
                 return None
-            held.append(deduced)
+            # What a call answers by reference is the object, and a template
+            # taking `T` or `T &` is handed one of those.
+            held.append(_what_is_copied(deduced))
         if not tail and packed_by_a_function is not None:
             held = list(packed_by_a_function)
         found[pack] = ""  # counted below; the values are spliced in instead
@@ -8084,9 +8848,17 @@ _LAMBDA = re.compile(
 _FRIEND = re.compile(r"\bfriend\b[^;{}]*;")
 
 #: `class X final {`, `void f() override {`, `void f() final;`. Both words
-#: are checks C++ makes and C cannot, so both go.
+#: are checks C++ makes and C cannot, so both go. After the parenthesis of a
+#: method that is not `const` as well: left standing there, the method was
+#: not one the exception passes read, so a `throw` in it was handed on as
+#: written and a call in it that threw was followed by the next statement.
 _FINAL_OR_OVERRIDE = re.compile(
-    r"(?<=\w)\s+(?:final|override)\b(?=\s*[{;:,)])"
+    r"(?:(?<=[)&])|(?<=\bconst)|(?<=\bvolatile)|(?<=\bnoexcept))\s*(?<!\w)"
+    r"(?:(?:final|override)\b\s*)+(?=[{;:,)])"
+)
+#: Neither is a keyword anywhere else: `bool final;` is a member of that name.
+_A_FINAL_CLASS = re.compile(
+    r"(\b(?:class|struct)\s+[A-Za-z_]\w*(?:\s*<[^<>{};]*>)?)\s+final\b(?=\s*[{:])"
 )
 
 #: `int safe() noexcept {` and `void go() noexcept(true) {` - a promise about
@@ -8709,8 +9481,8 @@ def _bool_literals_typed(text: str) -> str:
     read from the value: `width(true)` was the template's copy for `int`,
     `show(true)` chose `show(int)`, `auto b = true;` declared an int and
     `auto f() { return true; }` answered one. So an argument of a call or
-    a brace list, an `auto` declaration's value and a `return`'s are
-    written as the `bool` they are: `((_Bool)1)`.
+    a brace list, an `auto` declaration's value and a `return`'s or a
+    `throw`'s are written as the `bool` they are: `((_Bool)1)`.
     """
 
     if "true" not in text and "false" not in text:
@@ -8721,7 +9493,7 @@ def _bool_literals_typed(text: str) -> str:
         typed = f"((_Bool){1 if found.group(1) == 'true' else 0})"
         ahead = bare[: found.start()].rstrip()
         after = bare[found.end():].lstrip()
-        if re.search(r"(?<![\w$])return$", ahead) and after.startswith(";"):
+        if re.search(r"(?<![\w$])(?:return|throw)$", ahead) and after.startswith(";"):
             edits.append((found.start(), found.end(), typed))
             continue
         if re.search(r"(?<![\w$])auto\b[^;={}()]*(?:=|\{|\()$", ahead) and after[:1] in (";", "}", ")"):
@@ -8772,6 +9544,72 @@ def _bool_literals_typed(text: str) -> str:
     return "".join(out)
 
 
+#: `emplace_back(A... args) {` - a function taking a pack.
+_TAKES_A_PACK = re.compile(
+    r"(?<![.\w>])([A-Za-z_]\w*)\s*\([^(){};]*\.\.\.\s*[A-Za-z_]\w*\s*\)"
+)
+
+
+def _nulls_handed_on(text: str) -> str:
+    """`make_unique<Node>(1, nullptr)` hands on a pointer, and not a number.
+
+    Everywhere else `nullptr` can be written 0, since what it is given to
+    says what it is. A function taking a pack deduces its parameter from the
+    argument, and an `int` is not what it hands on.
+    """
+
+    bare = _without_literals(text)
+    if "nullptr" not in bare:
+        return text
+    names = {found.group(1) for found in _TAKES_A_PACK.finditer(bare)}
+    # And one of several functions of a name is chosen by it: `f(nullptr)` is
+    # never the `f` that takes an `int`, which `f(0)` is.
+    seen: "set[str]" = set()
+    for found in _DEFINITION.finditer(bare):
+        if found.group(2) in seen and _depth_at(bare, found.end() - 1) == 0:
+            names.add(found.group(2))
+        seen.add(found.group(2))
+    if not names:
+        return text
+    out: "list[str]" = []
+    at = 0
+    for found in re.finditer(r"(?<=[(,\s])nullptr(?=\s*[,)])", bare):
+        index = found.start() - 1
+        depth = 0
+        while index >= 0 and (depth or bare[index] != "("):
+            if bare[index] in ")}]":
+                depth += 1
+            elif bare[index] in "({[":
+                depth -= 1
+            elif bare[index] == ";" and not depth:
+                break
+            if depth < 0:
+                break
+            index -= 1
+        if index < 0 or bare[index] != "(" or depth:
+            continue
+        if bare[max(0, found.start() - 80): found.start()].rstrip()[-1:] not in ("(", ","):
+            continue
+        ahead = bare[max(0, index - 400): index].rstrip()
+        if ahead.endswith(">"):
+            level = 0
+            back = len(ahead) - 1
+            while back >= 0:
+                level += {">": 1, "<": -1}.get(ahead[back], 0)
+                if not level:
+                    break
+                back -= 1
+            ahead = ahead[: max(back, 0)].rstrip()
+        called = re.search(r"([A-Za-z_]\w*)$", ahead)
+        if called is None or called.group(1) not in names:
+            continue
+        out.append(text[at: found.start()])
+        out.append("((void *)0)")
+        at = found.end()
+    out.append(text[at:])
+    return "".join(out)
+
+
 def _rewrite_cpp_spellings(text: str) -> "tuple[str, set[str]]":
     """The C++ that is a different spelling of C, spelled the C way.
 
@@ -8802,13 +9640,15 @@ def _rewrite_cpp_spellings(text: str) -> "tuple[str, set[str]]":
     # derived from or overridden again. C++ checks that and C has nothing to
     # check, so the word is what is lost and nothing else - but left in, it
     # reaches the C compiler as a name where a name cannot be.
-    text = _map_code(text, lambda part: _FINAL_OR_OVERRIDE.sub("", part))
+    text = _map_code(text, lambda part: _FINAL_OR_OVERRIDE.sub(" ", part))
+    text = _map_code(text, lambda part: _A_FINAL_CLASS.sub(r"\1 ", part))
     text = _map_code(text, lambda part: _NOEXCEPT.sub(" ", part))
     text = _rewrite_forward_declarations(text)
     # `friend class X;` and `friend int f();` grant access to what is private.
     # py2bin emits a plain struct and enforces no access at all, so a friend
     # declaration asks for something already given and has nothing to become.
     text = _map_code(text, lambda part: _FRIEND.sub("", part))
+    text = _nulls_handed_on(text)
     # Keywords in C++, and in C either a macro from a header the program did
     # not include or nothing at all. Spelled out here so a program need not
     # remember which.
@@ -8930,15 +9770,6 @@ _NESTED_PARENS = (
     r"\((?:[^()]|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\)"
 )
 
-#: `C(int x, int y) : a(x), b(y) {` - a constructor's initialiser list.
-_INITIALISER_LIST = re.compile(
-    rf"\)\s*:\s*((?:[A-Za-z_]\w*\s*{_NESTED_PARENS}\s*,?\s*)+)\{{"
-)
-
-#: `a(x)` inside one, with the parentheses kept: what is between them may
-#: itself hold a pair, so the group is taken whole and opened here.
-_ONE_INITIALISER = re.compile(rf"([A-Za-z_]\w*)\s*({_NESTED_PARENS})")
-
 
 def _answers_a_reference(text: str, owner: str, method: str) -> bool:
     """Whether `owner` declares `method` answering a reference."""
@@ -8976,6 +9807,16 @@ def _rewrite_auto(text: str) -> str:
     #: read before then was declared a `T *`. Left as `auto` instead, for the
     #: reading that comes after the copies exist.
     unsettled: "set[str]" = set()
+    text = _auto_in_parentheses(text)
+    # `const auto p = q;` on a pointer: the pointer is what does not change,
+    # and written `const T *p` it was what it points at.
+    bare = _without_literals(text)
+    for found in reversed(
+        list(re.finditer(r"(?<![.\w>])const\s+(?=auto\s+[A-Za-z_]\w*\s*=(?!=)([^;]*);)", bare))
+    ):
+        read = _deduced_type(text[found.start(1): found.end(1)].strip(), text, found.start())
+        if (read or "").endswith("*") and _what_is_copied(read) == read:
+            text = text[: found.start()] + text[found.end():]
     classes = {head.group(2) for head in _CLASS_HEAD.finditer(text)}
     for clause in _TEMPLATE.finditer(text):
         for held_name, _is_type, _pack in _template_parameters(clause.group(1)):
@@ -8984,7 +9825,9 @@ def _rewrite_auto(text: str) -> str:
 
     def one(match: "re.Match[str]") -> "str | None":
         stars, name = match.group(1), match.group(2)
-        value = text[match.start(3): match.end(3)].strip()
+        # From the `=`: a literal is spaces in the copy matched against, and
+        # the pattern had all but the last of them down as space.
+        value = text[match.end(2): match.end(3)].lstrip()[1:].strip()
         held = _deduced_type(value, text, match.start())
         if held is None:
             return None
@@ -9008,12 +9851,24 @@ def _rewrite_auto(text: str) -> str:
         # And a method that answers a reference reads here as the pointer
         # it is in C: asked of the class, the star is the reference's.
         called = _MEMBER_CALL.match(value)
-        if "&" not in stars and called is not None and held.rstrip().endswith("*"):
+        if "&" in stars and held.rstrip().endswith("*"):
+            # `auto &c = cell(1);` names what the reference does, and is one
+            # to it: the star the answer is spelled with is the reference's.
+            receiver = _deduced_type(called.group(1), text, match.start()) if called else None
+            if getattr(held, "answers_a_reference", False) or receiver and _answers_a_reference(
+                text,
+                re.sub(r"\b(?:const|volatile|struct)\b|[*&]", " ", receiver).strip(),
+                called.group(2),
+            ):
+                held = str(held).rstrip()[:-1].strip()
+        elif "&" not in stars and called is not None and held.rstrip().endswith("*"):
             receiver = _deduced_type(called.group(1), text, match.start()) or ""
             owner = re.sub(r"\b(?:const|volatile|struct)\b|[*&]", " ", receiver).strip()
             if _answers_a_reference(text, owner, called.group(2)):
                 held = held.rstrip()[:-1].strip()
                 held = re.sub(r"^\s*const\b\s*", "", held) if "*" not in held else held
+        elif "&" not in stars:
+            held = _what_is_copied(held)
         # `const auto *q = ...` where the deduced type is already const: the
         # word is written once in the source and once in the deduction, and
         # C says it twice.
@@ -9024,12 +9879,50 @@ def _rewrite_auto(text: str) -> str:
     return _sub_code(_AUTO_DECLARATION, text, lambda match, whole: one(match))
 
 
+#: `auto kept(` where a statement starts.
+_AUTO_IN_PARENTHESES = re.compile(
+    r"(?<=[;{}(:])\s*(?:const\s+)?auto\s*[*&]*\s*[A-Za-z_]\w*\s*\("
+)
+
+
+def _auto_in_parentheses(text: str) -> str:
+    """`auto kept(value);` is `auto kept = value;`, which is what it means.
+
+    Only with one value and a `;` after it: `auto f(int a) {` and `auto f()
+    -> int;` are functions whose answer is written further on.
+    """
+
+    bare = _without_literals(text)
+    edits: "list[tuple[int, int]]" = []
+    for found in _AUTO_IN_PARENTHESES.finditer(bare):
+        closing = _closing_paren(bare, found.end() - 1)
+        if (
+            closing < 0
+            or bare[closing + 1:].lstrip()[:1] != ";"
+            or not text[found.end(): closing].strip()
+            or _top_level_comma(text, found.end(), closing) >= 0
+            or re.match(
+                r"\s*(?:const\s+)?(?:[A-Za-z_][\w:]*\s*(?:<[^<>]*>)?)[\s*&]+[A-Za-z_]\w*\s*$",
+                bare[found.end(): closing],
+            )
+            or bare[found.end(): closing].strip() in _TYPE_WORDS
+        ):
+            continue
+        edits.append((found.end() - 1, closing))
+    for opening, closing in reversed(edits):
+        text = (
+            text[:opening].rstrip() + " = " + text[opening + 1: closing].strip()
+            + text[closing + 1:]
+        )
+    return text
+
+
 #: `auto f(...) {` - a function whose answer is of whatever type it returns.
 #: Its name may be an operator's; a `&` or `*` after `auto` is part of the
 #: type it answers.
 _A_DEDUCED_RETURN = re.compile(
     r"(?<![\w.>:])((?:const\s+)?auto)\s*([*&]*)\s*"
-    r"([A-Za-z_]\w*|operator\s*(?:\(\)|\[\]|[^\s\w(]+))\s*\("
+    r"((?!operator\b)[A-Za-z_]\w*|operator\s*(?:\(\s*\)|\[\s*\]|[^\s\w(]+))\s*\("
 )
 
 #: What may stand between a function's parameters and its body.
@@ -9090,6 +9983,9 @@ def _as_answered(held: str, auto: str, stars: str) -> "str | None":
         # An array of arrays decays to a pointer to an array, which has no
         # spelling here.
         return None
+    if getattr(held, "answers_a_reference", False):
+        # Read as the pointer a reference is carried by.
+        held = held.rstrip()[:-1].strip()
     spelled = re.sub(r"\s+", " ", str(held)).strip()
     spelled = re.sub(r"\s+", " ", spelled.replace("&", " ")).strip()
     if "*" not in spelled:
@@ -9231,6 +10127,17 @@ _DEFAULTED_MEMBER = re.compile(
 )
 
 
+#: `C &operator=(const C &) = default;`, with what it answers in front.
+_DEFAULTED_ASSIGNMENT = re.compile(
+    r"(?<![\w.>:])((?:constexpr\s+|inline\s+)*(?:void|[A-Za-z_]\w*\s*(?:<[^;{}()]*>\s*)?&?))\s*"
+    r"operator\s*=\s*\(([^;{}()]*)\)\s*(?:&{1,2}\s*)?"
+    r"(?:noexcept\s*(?:\([^()]*\)\s*)?)?=\s*(default|delete)\s*;"
+)
+
+#: Ends the name of such a member where it was an assignment that said so.
+_IN_AN_ASSIGNMENT = "_assigned"
+
+
 def _rewrite_defaulted_members(text: str) -> str:
     """`= default` becomes a body; `= delete` takes the declaration away.
 
@@ -9250,11 +10157,73 @@ def _rewrite_defaulted_members(text: str) -> str:
         name, parameters, kind = match.groups()
         held = _no_const(parameters.replace("&", " "), " ").strip()
         if held.split() and held.split()[0] == name:
-            # `C(const C &)` - the copy constructor.
-            return ""
+            # `C(const C &)` - the copy constructor, or the move. That one
+            # was declared is still worth knowing: a class that declares a
+            # copy is not given a move, and one that asks for a move has it.
+            if kind == "delete":
+                return ""
+            said = _MOVES_BY_DEFAULT if "&&" in parameters else _COPIES_BY_DEFAULT
+            return f"void {said}() {{ }}"
         return "" if kind == "delete" else f"{name}({parameters}) {{ }}"
 
-    return _map_code(text, lambda part: _DEFAULTED_MEMBER.sub(one, part))
+    def assigned(match: "re.Match[str]") -> str:
+        """The assignments the same way: the one C++ writes is written here."""
+
+        if match.group(3) == "delete":
+            return ""
+        said = _MOVES_BY_DEFAULT if "&&" in match.group(2) else _COPIES_BY_DEFAULT
+        return f"void {said}{_IN_AN_ASSIGNMENT}() {{ }}"
+
+    def both(part: str) -> str:
+        return _DEFAULTED_ASSIGNMENT.sub(assigned, _DEFAULTED_MEMBER.sub(one, part))
+
+    return _map_code(text, both)
+
+def _assignments_answering_objects(text: str) -> str:
+    """`T operator=(const T &o) { ... }` as a method, and an `operator=` calling it.
+
+    One that answers by value makes an object each time it is used, which is
+    taken apart at the end of the statement - a copy more than most mean, and
+    one C++ makes. Every pass that writes an assignment writes a call that
+    answers nothing it has to keep, so that is what the operator becomes.
+    """
+
+    code = _without_literals(text)
+    if re.search(r"\w\s+operator\s*=\s*\(", code) is None:
+        return text
+    edits: "list[tuple[int, int, str]]" = []
+    for name, opens, closes, _inherits in _class_definitions(code):
+        inside = _bodies_blanked(code[opens + 1: closes - 1])
+        for found in re.finditer(
+            rf"(?<![\w:&*<,])(?:const\s+)?{name}(?:\s*<[^;{{}}()]*>)?\s+(operator\s*=)\s*"
+            r"\(([^()]*&\s*([A-Za-z_]\w*))\)\s*(?:noexcept\s*)?\{",
+            inside,
+        ):
+            opening = opens + 1 + found.end() - 1
+            ends = _matching(code, opening)
+            edits.append((opens + 1 + found.start(1), opens + 1 + found.end(1), _ASSIGNED))
+            edits.append((ends, ends, (
+                f" void operator=({text[opens + 1 + found.start(2): opens + 1 + found.end(2)]})"
+                f" {{ {name} &assigned__here = *this; {name} answered__here = "
+                f"assigned__here.{_ASSIGNED}({found.group(3)}); }}"
+            )))
+    for start, end, written in sorted(set(edits), reverse=True):
+        text = text[:start] + written + text[end:]
+    return text
+
+
+#: What an `operator=` that answers by value is called; see above.
+_ASSIGNED = "__py2bin_assigned_answering"
+
+
+def _same_template_named(name: str, base: str) -> bool:
+    """Whether `Pair<int, T>` is what a class's head names as `base`."""
+
+    def plain(spelled: str) -> str:
+        return re.sub(r"\s+", "", spelled)
+
+    return plain(name) == plain(base) or name.split("<")[0].strip() == base.split("<")[0].strip()
+
 
 def _rewrite_initialiser_lists(text: str) -> str:
     """`C(int x) : a(x) { }` becomes `C(int x) { a = x; }`.
@@ -9271,7 +10240,21 @@ def _rewrite_initialiser_lists(text: str) -> str:
         if _bases_of(head)
     }
 
-    def one(match: "re.Match[str]") -> str:
+    # The bases after the first, by the name each is held under: `struct U :
+    # O, N` is built with `U(int q) : O(q), N(q + 1)`. A virtual base is
+    # built by the object's own class, and is asked for by its name.
+    others = {
+        head.group(2): {
+            name: f"__base{index}"
+            for index, name in enumerate(_bases_of(head))
+            if index and name not in _virtual_bases_of(head)
+        }
+        for head in _CLASS_HEAD.finditer(text)
+    }
+
+    counter = [0]
+
+    def one(match: "re.Match[str]", listed: "list[tuple[int, int, int, int]]") -> str:
         # Which class this constructor belongs to, so its base can be told
         # from its members: `Sub(int v) : Base(v * 2)` constructs the base,
         # and turning that into `Base = v * 2;` assigns to a type.
@@ -9284,31 +10267,151 @@ def _rewrite_initialiser_lists(text: str) -> str:
                 continue
             if head.end() <= match.start() < closing:
                 owner = head.group(2)
+        if owner is None:
+            # `Sub::Sub(int v) : Base(v) {}`, written outside its class.
+            opens = _paren_opening(bare, match.start())
+            outside = re.before(
+                rf"(?<![\w:])([A-Za-z_]\w*){_NAMED_WITH_ARGUMENTS}\s*::\s*\1\s*$", bare, opens
+            ) if opens > 0 else None
+            if outside is not None:
+                owner = outside.group(1)
         base = bases.get(owner or "")
         assignments = []
-        for found in _ONE_INITIALISER.finditer(
-            text[match.start(1): match.end(1)]
-        ):
-            name = found.group(1)
-            value = found.group(2).strip()[1:-1].strip()
-            if name == base:
+        members: "list[tuple[str, str]]" = []
+        for named, ends, opens, closes in listed:
+            name = text[named:ends]
+            value = text[opens + 1: closes].strip()
+            if name == base or (
+                # `Base<int>(...)`, and `Base(...)` where the class has the
+                # copy's own name for it.
+                base
+                and "<" in name
+                and _same_template_named(name, base)
+            ):
                 assignments.append(f"{_BASE_INIT}({value});")
+                continue
+            beside = next(
+                (
+                    held
+                    for other, held in others.get(owner or "", {}).items()
+                    if other == name
+                    or ("<" in name and _same_template_named(name, other))
+                ),
+                None,
+            )
+            if beside is not None:
+                assignments.append(
+                    f"{_MEMBER_INIT}({beside}{', ' + value if value else ''});"
+                )
                 continue
             if name == owner:
                 # `P() : P(1, 2) {}` - a constructor that hands the work to
                 # another of its own. Not a member and not the base: the name
                 # is the class's, and what it asks for is the other
                 # constructor run on this same object.
+                braced = cpp_braced_members.opened(value)
+                if braced:
+                    if cpp_braced_members.takes_a_list(text, owner):
+                        raise CppTranslationError(
+                            "<c++>", _line_of(text, match.start()),
+                            f"`{owner}{{...}}` in the initialiser list of {owner} "
+                            f"may be its constructor taking an initializer_list, "
+                            f"which one constructor cannot hand to another here; "
+                            f"write `{owner}(...)`",
+                        )
+                if braced is not None:
+                    value = ", ".join(braced)
                 assignments.append(f"{_DELEGATE_INIT}({value});")
+                continue
+            laid = _list_for_a_member(text, owner, name, value, counter)
+            if laid is not None:
+                # Its class takes an initializer_list, which the braces are:
+                # laid out in front of the entry that is handed it.
+                members.append(
+                    (name, f"{laid[0]}{_MEMBER_INIT}({name}, {laid[1]});")
+                )
                 continue
             # Kept as a marker rather than written out as an assignment:
             # whether `b(3)` assigns to a member or constructs one depends on
             # whether `b` is of class type, and the classes have not been
             # read yet.
-            assignments.append(f"{_MEMBER_INIT}({name}, {value});")
+            members.append((name, f"{_MEMBER_INIT}({name}, {value});"))
+        assignments.extend(
+            entry for _name, entry in _in_the_order_declared(text, owner, members)
+        )
         return ") { " + " ".join(assignments) + " "
 
-    return _sub_code(_INITIALISER_LIST, text, lambda match, whole: one(match))
+    bare = _without_literals(text)
+    out: "list[str]" = []
+    at = 0
+    for match in re.finditer(r"\)\s*:(?!:)", bare):
+        if match.start() < at:
+            continue
+        found = cpp_braced_members.entries(bare, match.end())
+        if found is None:
+            continue
+        out.append(text[at: match.start()])
+        out.append(one(match, found[0]))
+        at = found[1] + 1
+    out.append(text[at:])
+    return "".join(out)
+
+
+def _in_the_order_declared(
+    text: str, owner: "str | None", listed: "list[tuple[str, str]]"
+) -> "list[tuple[str, str]]":
+    """The members a list names, in the order the class declares them.
+
+    Which is the order C++ builds them in, whatever order the list is in: a
+    call one of them makes runs then, and what one reads of another is there.
+    """
+
+    if len(listed) < 2 or owner is None:
+        return listed
+    head = _class_body_of(text, owner)
+    if head is None:
+        return listed
+    try:
+        closing = _matching(text, head.end() - 1)
+    except ValueError:
+        return listed
+    places = {
+        name: index
+        for index, (name, _held) in enumerate(
+            _members_declared(text[head.end(): closing - 1])
+        )
+    }
+    if any(name not in places for name, _entry in listed):
+        return listed
+    return sorted(listed, key=lambda one: places[one[0]])
+
+
+def _list_for_a_member(
+    text: str, owner: "str | None", name: str, value: str, counter: "list[int]"
+) -> "tuple[str, str] | None":
+    """`: bag{1, 2, 3}` where the class of `bag` takes an initializer_list."""
+
+    braced = cpp_braced_members.opened(value)
+    if not braced or owner is None:
+        return None
+    member = cpp_braced_members.member_of(_without_literals(text), owner, name)
+    if member is None or member.stars or member.bounds or member.referenced:
+        return None
+    held, _angle, given = member.kind.partition("<")
+    held = held.strip()
+    if _class_body_of(text, held) is None:
+        return None
+    elements = cpp_braced_members.takes_a_list(text, held)
+    if len(elements) != 1:
+        return None
+    element = elements.pop()
+    for one, other in zip(
+        _template_parameters_of(_without_literals(text), held),
+        _split_template_arguments(given.rstrip().removesuffix(">")) if given else (),
+    ):
+        element = re.sub(rf"\b{re.escape(one)}\b", lambda _one, o=other: o.strip(), element)
+    laid = _laid_out_list(element, braced, counter, "member_")
+    return laid
 
 
 #: Stands in for "construct the base with these arguments" until the class
@@ -9329,7 +10432,7 @@ _MEMBER_INIT = "__py2bin_member_init"
 #: loop from an ordinary one. What follows it is the range, and that is read
 #: by scanning to the `)` that closes the `for` rather than by a pattern.
 _RANGE_HEAD = re.compile(
-    r"^\s*([A-Za-z_][\w\s]*?)\s*([*&]*)\s*([A-Za-z_]\w*)\s*(?<!:):(?!:)"
+    r"^\s*([A-Za-z_][\w\s]*?(?:<[^;(){}]*>)?)\s*([*&]*)\s*([A-Za-z_]\w*)\s*(?<!:):(?!:)"
 )
 
 #: `for (const auto &[k, v] : m)` - a range whose element is taken apart.
@@ -9346,15 +10449,18 @@ _RANGE_FOR = re.compile(
     # wideFromUtf8(text))` is how a program walks what a call answered, and a
     # range read as "everything up to the first `)`" matched nothing at all
     # there - so the loop reached the C stage as C++.
-    r"\bfor\s*\(\s*([A-Za-z_][\w\s]*?)\s*([*&]*)\s*([A-Za-z_]\w*)\s*"
+    r"\bfor\s*\(\s*([A-Za-z_][\w\s]*?(?:<[^;(){}]*>)?)\s*([*&]*)\s*([A-Za-z_]\w*)\s*"
     r"(?<!:):(?!:)\s*((?:[^()]|\([^()]*\))+)\)"
 )
+
+#: The arguments of a static member's type: `static vector<int> all;`.
+_A_STATIC_S_ARGUMENTS = r"(?:<[^;{}()=]*>[\s*]*)?"
 
 #: `static int count;` written inside a class.
 _STATIC_MEMBER = re.compile(
     # The initialiser is optional: C++ lets an integral one be written in the
     # class, which is where a limit or a count usually is.
-    r"(?<![\w>])static\s+([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*"
+    rf"(?<![\w>])static\s+([A-Za-z_][\w\s*]*?{_A_STATIC_S_ARGUMENTS})(?<!\w)([A-Za-z_]\w*)\s*"
     r"(=\s*[^;]+)?;"
 )
 #: `static int room[4];` - the same, for an array.
@@ -9370,7 +10476,7 @@ _STATIC_ARRAY_DEFINITION = re.compile(
 
 #: `int C::count = 0;` - where a static member is given its storage.
 _STATIC_DEFINITION = re.compile(
-    r"(?m)^[ \t]*([A-Za-z_][\w\s*]*?)(?<!\w)([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*(=[^;]*)?;"
+    rf"(?m)^[ \t]*([A-Za-z_][\w\s*]*?{_A_STATIC_S_ARGUMENTS})(?<!\w)([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)\s*(=[^;]*)?;"
 )
 
 
@@ -9379,6 +10485,70 @@ _STATIC_DEFINITION = re.compile(
 #: with template arguments, perhaps a pointer. `std::pair<const char *, WORD>
 #: values[]` is one, and read as a single word it was not.
 _A_SPELLED_TYPE = r"[A-Za-z_]\w*(?:\s*<[^<>;{}]*>)?(?:\s*[*&]+)?"
+
+
+def _bounds_in_sight(name: str, text: str, at: int) -> "tuple[str, list[str]] | None":
+    """The element type and the bounds of the array `name` means at `at`.
+
+    None where nothing in sight up to the function declares it, and no
+    bounds where what is in sight is no array: two functions each with an
+    `a` of their own are asked about apart. A bound left out is counted from
+    what the array is given.
+    """
+
+    from . import cpp_scopes
+
+    code = _without_literals(text)
+    seen, _ended = cpp_scopes.in_sight(name, code, at)
+    if seen is None:
+        return None
+    element = " ".join(seen.spelled.split()) + " *" * seen.stars
+    if not seen.dimensions or seen.referenced:
+        return element, []
+    bounds: "list[str]" = []
+    place = seen.at + len(name)
+    for _each in range(seen.dimensions):
+        opens = code.index("[", place)
+        shut = code.index("]", opens)
+        bounds.append(text[opens + 1: shut].strip())
+        place = shut + 1
+    if not bounds[0]:
+        given = re.compile(r"\s*(?:=\s*)?(\{|(?=\"))").match(code, place)
+        if given is None:
+            return element, []
+        if given.group(1):
+            try:
+                closing = _matching(code, given.end() - 1)
+            except ValueError:
+                return element, []
+            listed = _split_arguments(text[given.end(): closing - 1])
+            bounds[0] = str(len([one for one in listed if one.strip()]))
+        else:
+            ends = code.find(";", place)
+            counted = _length_of_a_literal(text[given.end(): ends])
+            if counted is None:
+                return element, []
+            bounds[0] = str(counted)
+    return element, bounds
+
+
+def _length_of_a_literal(spelled: str) -> "int | None":
+    """How many characters the array `"abc"` is holds, its last zero too."""
+
+    pieces = list(re.finditer(r'(u8)?"((?:[^"\\\n]|\\.)*)"\s*', spelled))
+    if not pieces or "".join(one.group() for one in pieces).strip() != spelled.strip():
+        return None
+    count = 1
+    for one in pieces:
+        inner = _restore_literals(one.group(2), _PROTECTED_LITERALS)
+        for char in re.finditer(
+            r"\\(?:x[0-9a-fA-F]+|[0-7]{1,3}|(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})|.)|.", inner, re.S
+        ):
+            if char.group(1):
+                count += len(chr(int(char.group(1)[1:], 16)).encode())
+            else:
+                count += 1 if char.group()[0] == "\\" else len(char.group().encode())
+    return count
 
 
 def _array_extent(text: str, name: str, before: int = -1) -> "int | None":
@@ -9626,7 +10796,7 @@ def _a_row_of_an_array(over: str, text: str, before: int) -> "str | None":
 _A_CONDITION_DECLARATION = re.compile(
     r"^\s*((?:(?:const|unsigned|signed|long|short|struct)\s+)*"
     r"[A-Za-z_][\w:]*(?:\s*<.*>)?(?:::\w+)*(?:\s*[*&]+\s*|\s+))"
-    r"([A-Za-z_]\w*)\s*=(?!=)(.*)$",
+    r"([A-Za-z_]\w*)\s*(?:=(?!=).*|\{[^{}]*\}\s*)$",
     re.S,
 )
 #: Words that stand where a type would and are not one.
@@ -9767,6 +10937,21 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
                 f"{index} = {index} + 1) "
                 f"{{ {held} {name} = {laid}[{index}];"
             )
+        # A string literal is an array too, of its characters and the zero
+        # after them. Taken for the pointer it decays to, it had no length.
+        literal = re.fullmatch(r'(L|u8|u|U)?\s*"[^"]*"', over)
+        if literal is not None:
+            width = {"L": "wchar_t", "u": "char16_t", "U": "char32_t"}.get(
+                literal.group(1), "char"
+            )
+            laid = f"__py2bin_range_{counter[0]}"
+            return (
+                f"const {width} {laid}[] = {over}; "
+                f"for (unsigned long {index} = 0; "
+                f"{index} < sizeof({laid}) / sizeof({width}); "
+                f"{index} = {index} + 1) "
+                f"{{ {held} {name} = {laid}[{index}];"
+            )
         # What a call answered is walked over by name: the call would
         # otherwise be made once for the bound and once for every element,
         # and a call made more than once is not what the program wrote. The
@@ -9782,7 +10967,9 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
         written_as_a_name = over.isidentifier()
         if "(" in _without_literals(over):
             counter[0] += 1
-            opened = f"auto __py2bin_over_{counter[0]} = {over}; "
+            # In a block of its own, which ends where the loop does and takes
+            # it apart there.
+            opened = f"{{ auto __py2bin_over_{counter[0]} = {over}; "
             over = f"__py2bin_over_{counter[0]}"
         elif "[" in _without_literals(over):
             row = _a_row_of_an_array(over, text, at_position[0])
@@ -9823,9 +11010,31 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
         # key, a list has none - is walked the way C++ says a range is: from
         # `begin()` to `end()`, each element what the iterator reaches.
         # Walked by index, `m[0]` asked a map for the key 0.
-        if not written_as_a_name or (
+        by_iterator = not written_as_a_name or (
             not opened and _walked_by_iterator(over, text, at_position[0])
-        ):
+        )
+        # A plain array has no `size()`; C++ reads its extent from the
+        # declaration, and so does this. `int a[5]` and `int a[] = {1,2,3}`
+        # both say how many there are, in different places.
+        extent = None
+        if over.isidentifier():
+            taken = _bound_of_an_array_parameter(
+                _without_literals(text), over, at_position[0]
+            )
+            seen = None if taken else _bounds_in_sight(over, text, at_position[0])
+            if taken:
+                extent = f"({taken})"
+            elif seen is None:
+                extent = _array_extent(text, over)
+            elif seen[1]:
+                counted = _folded_integer(seen[1][0], text)
+                extent = f"({seen[1][0]})" if counted is None else counted
+        if by_iterator is None:
+            # Nothing here says what it is. An array says how long it is;
+            # anything else has a `begin()` and an `end()`, and only some of
+            # what it may be has a position to ask for.
+            by_iterator = extent is None and over not in rows
+        if by_iterator:
             counter[0] += 1
             walker = f"__py2bin_at_{counter[0]}"
             return (
@@ -9833,10 +11042,6 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
                 f"{walker} != {reached}.end(); ++{walker}) "
                 f"{{ {held} {name} = *{walker};\x00ranged"
             )
-        # A plain array has no `size()`; C++ reads its extent from the
-        # declaration, and so does this. `int a[5]` and `int a[] = {1,2,3}`
-        # both say how many there are, in different places.
-        extent = _array_extent(text, over) if over.isidentifier() else None
         if extent is None and over in rows:
             # A row an enclosing loop walked: its length is the array's
             # second dimension, which the row's pointer no longer says.
@@ -9900,6 +11105,8 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
         if placeholder is not None:
             written = written.replace(placeholder, bound.group(2), 1)
         pieces.append(text[at: opens.start()])
+        if written.startswith("{ auto "):
+            written += "\x00twice"
         pieces.append(written)
         at = close + 1
     pieces.append(text[at:])
@@ -9911,14 +11118,15 @@ def _rewrite_range_for(text: str, counter: "list[int]") -> str:
     return _close_range_bodies(out)
 
 
-def _walked_by_iterator(over: str, text: str, before: int) -> bool:
+def _walked_by_iterator(over: str, text: str, before: int) -> "bool | None":
     """Whether a range over `over` is walked by its iterators, not by index.
 
     Read off the container's own class: by index where its `operator[]`
     takes a position - a number - and by iterator where it takes a key,
     which is one of the class template's own parameters or a class, or
-    where there is no subscript at all but a `begin()` and an `end()`. A
-    range whose type cannot be read is walked by index, as every range was.
+    where there is no subscript at all but a `begin()` and an `end()`. None
+    where nothing here says what the range is: walked by index, a map was
+    asked for the keys 0, 1, 2, and a map asked for one puts it there.
     """
 
     if not over.isidentifier():
@@ -9960,7 +11168,12 @@ def _walked_by_iterator(over: str, text: str, before: int) -> bool:
             continue
         name = written.group()
     if name is None:
-        return False
+        return None
+    if name in _in_force_at(text, before).parameters:
+        # `template <class C> void show(const C &c)`: whatever `C` turns out
+        # to be has a `begin()` and an `end()`, and only some of what it may
+        # be has a position to ask for - a set and a list have none.
+        return True
     for head in re.finditer(
         rf"(?:template\s*<([^<>]*)>\s*)?\b(?:class|struct)\s+{re.escape(name)}\b[^;{{]*\{{",
         bare,
@@ -9982,7 +11195,7 @@ def _walked_by_iterator(over: str, text: str, before: int) -> bool:
         return taken in own or taken in {
             one.group(2) for one in _CLASS_HEAD.finditer(bare)
         }
-    return False
+    return None
 
 
 def _close_range_bodies(text: str) -> str:
@@ -10014,7 +11227,8 @@ def _close_range_bodies(text: str) -> str:
         found = left[-1]
         # Find the body that follows and close after it.
         rest = text[found.end():]
-        stripped = rest.lstrip()
+        twice = rest.startswith("\x00twice")
+        stripped = rest.removeprefix("\x00twice").lstrip()
         offset = found.end() + (len(rest) - len(stripped))
         if stripped.startswith("{"):
             closing = _matching(text, offset)
@@ -10024,8 +11238,8 @@ def _close_range_bodies(text: str) -> str:
         text = (
             text[:found.end()]
             + "\x00closed"
-            + text[found.end():closing]
-            + " }"
+            + text[found.end():closing].replace("\x00twice", "", int(twice))
+            + (" } }" if twice else " }")
             + text[closing:]
         )
     return text.replace("\x00closed", "").replace("\x00ranged", "")
@@ -10172,6 +11386,135 @@ def _rewrite_scalar_functional_casts(text: str) -> str:
         if written == text:
             return text
         text = written
+    return text
+
+
+#: `int a(` or `const char *p(` where a statement starts: a declaration, of
+#: an object given its value in parentheses or of a function.
+_A_SCALAR_GIVEN_IN_PARENTHESES = re.compile(
+    r"(?:(?<=[;{}(:])|(?m:^))\s*((?:(?:const|static|unsigned|signed|long|short|volatile)\s+)*"
+    r"([A-Za-z_]\w*)(?:\s+|\s*[*&][\s*&]*))([A-Za-z_]\w*)\s*\("
+)
+
+
+def _certainly_a_value(given: str, bare: str, at: int, known: "set[str]") -> bool:
+    """Whether `given`, in parentheses after a name, is no parameter list.
+
+    It begins with a number, a literal or an operator, or with the name of
+    something this file declares - a variable, or a function it calls.
+    `known` are those declared this way themselves.
+    """
+
+    given = given.strip()
+    if re.match(r"[\d.\"'(\-+!~&]|\w*[\"']|(?:true|false|nullptr|sizeof)\b", given):
+        return True
+    first = re.match(r"([A-Za-z_]\w*)\s*(\(?)", given)
+    if first is None:
+        return False
+    if first.group(2):
+        closing = _closing_paren(given, first.end() - 1)
+        return closing > 0 and not re.search(r"\(\s*\*", given) and (
+            re.match(r"\s*(?:$|[-+*/%.<>=!&|^?\[(])", given[closing + 1:]) is not None
+        )
+    if len(given.split()) > 1 and re.match(r"\w+\s+[*&]*\s*\w+\s*(?:,|$)", given):
+        return False
+    from . import cpp_scopes
+
+    return first.group(1) in known or cpp_scopes.at_file_level(
+        first.group(1), bare, cpp_scopes.file_level(bare), at
+    ) is not None or re.search(
+        rf"\benum\b[^;{{}}]*\{{[^{{}}]*(?<!\w){re.escape(first.group(1))}(?!\w)", bare
+    ) is not None
+
+
+def _rewrite_scalar_direct_initialisers(text: str) -> str:
+    """`int kept(other);` is `int kept = other;`, inside a function.
+
+    C has the one spelling, and in it the other declares a function. C++
+    has that reading too and takes it wherever it can, which is wherever
+    what is in the parentheses is a list of types: `int f(int);` and `int
+    f(int x);` stay what they are, and so does `int f();`. A class built
+    this way is a constructor's call and is written out as one elsewhere;
+    a pointer to a class is a number like any other. Several in one
+    declaration - `int a(1), b(2);` - are each read.
+    """
+
+    bare = _without_literals(text)
+    if _A_SCALAR_GIVEN_IN_PARENTHESES.search(bare) is None:
+        return text
+    classes = {one.group(2) for one in _CLASS_HEAD.finditer(text)}
+    types = (
+        classes | _TYPE_WORDS | set(_fixed_width_types())
+        | set(_typedef_names_declared(text))
+        | {"const", "struct", "enum", "union", "volatile"}
+    )
+    bodies = {one.end() - 1 for one in _CLASS_HEAD.finditer(bare)}
+    # What each brace opens inside of: nothing, a class, or a function.
+    inside: "list[tuple[int, bool]]" = []
+    opened: "list[int]" = []
+    for one in re.finditer(r"[{}]", bare):
+        if one.group(0) == "{":
+            opened.append(one.start())
+        elif opened:
+            opened.pop()
+        inside.append(
+            (one.end(), bool(opened) and opened[-1] not in bodies and any(
+                re.search(
+                    r"\)\s*(?:const\b|noexcept\b|override\b|final\b|\s)*$",
+                    bare[max(0, each - 60): each],
+                )
+                for each in opened
+            ))
+        )
+    starts = [one[0] for one in inside]
+    edits: "list[tuple[int, int, str]]" = []
+    given_values: "set[str]" = set()
+    for found in _A_SCALAR_GIVEN_IN_PARENTHESES.finditer(bare):
+        spelled, word = found.group(1), found.group(2)
+        if word in _NOT_A_TYPE or word not in types:
+            continue
+        if word in classes and "*" not in spelled and "&" not in spelled:
+            continue
+        at = bisect.bisect_right(starts, found.start()) - 1
+        outside = at < 0 or _depth_at(bare, found.start(1)) == 0
+        if not outside and (
+            not inside[at][1] or bare[:found.start(1)].rstrip()[-1:] not in tuple(";{}(:")
+        ):
+            continue
+        # Each `name(value)` of the declaration, up to its `;`.
+        opening = found.end() - 1
+        while True:
+            closing = _closing_paren(bare, opening)
+            if closing < 0:
+                break
+            given = bare[opening + 1: closing]
+            first = re.match(r"\s*([A-Za-z_]\w*)\s*(.?)", given)
+            if (
+                not text[opening + 1: closing].strip()
+                or _top_level_comma(text, opening + 1, closing) >= 0
+                or (
+                    first is not None
+                    and first.group(1) in types
+                    and first.group(2) not in ("(", "{", ":", ".")
+                )
+                # Outside a function nearly all of these declare one, and a
+                # header's may take a type nothing here has seen declared.
+                or outside and not _certainly_a_value(
+                    text[opening + 1: closing], bare, opening, given_values
+                )
+            ):
+                break
+            after = re.match(r"\s*(?:;|,\s*\**\s*[A-Za-z_]\w*\s*(\()?)", bare[closing + 1:])
+            if after is None:
+                break
+            value = text[opening + 1: closing].strip()
+            edits.append((opening, closing + 1, f" = {value}"))
+            given_values.add(re.before(r"[A-Za-z_]\w*\s*$", bare, opening).group().strip())
+            if after.group(1) is None:
+                break
+            opening = closing + after.end()
+    for start, end, written in sorted(set(edits), reverse=True):
+        text = text[:start] + written + text[end:]
     return text
 
 
@@ -10413,6 +11756,33 @@ def _statement_holding(bare: str, at: int) -> "int | None":
     return start
 
 
+def _note_class_names(text: str) -> None:
+    """Every class there is a body of here, for the passes that ask by name."""
+
+    global _CLASS_NAMES
+    _CLASS_NAMES = {head.group(2) for head in _CLASS_HEAD.finditer(text)}
+
+
+def _leaves_something_made(
+    asked: str, arms: "list[str]", held: str, text: str, at: int,
+    answering: "list[set[str]]",
+) -> bool:
+    """Whether a conditional's question or an arm makes what its answer is not.
+
+    Those last as long as the statement, which the `if` a conditional is
+    written as here does not say: `_short_circuits_that_make_objects` writes
+    the statement in the arm.
+    """
+
+    if not answering:
+        answering.append(_names_answering_objects(text))
+    if _makes_an_object(asked, answering[0], text, at):
+        return True
+    return any(
+        _made_and_left(arm, held, False, answering[0], text, at) for arm in arms
+    )
+
+
 def _split_argument_conditionals(text: str, filename: str) -> str:
     """`f(ok ? "x" : name)` where one arm is an object, written out.
 
@@ -10431,7 +11801,10 @@ def _split_argument_conditionals(text: str, filename: str) -> str:
     it, so that what the condition guards is unchanged.
     """
 
-    counter = 0
+    counter = max(
+        (int(one) for one in re.findall(r"__py2bin_made_(\d+)", text)), default=0
+    )
+    answering: "list[set[str]]" = []
     for _round in range(_HOIST_ROUNDS):
         bare = _without_literals(text)
         names = {one.group(2) for one in _CLASS_HEAD.finditer(text)}
@@ -10484,8 +11857,10 @@ def _split_argument_conditionals(text: str, filename: str) -> str:
             opened = _statement_holding(bare, start)
             if opened is None:
                 continue
+            if _leaves_something_made(asked, arms, held, text, start, answering):
+                continue
             counter += 1
-            name = f"__py2bin_picked_{counter}"
+            name = f"__py2bin_made_{counter}"
             change = (opened, start, end, held, name, asked, written)
             break
         if change is None:
@@ -10493,8 +11868,12 @@ def _split_argument_conditionals(text: str, filename: str) -> str:
         opened, start, end, held, name, asked, written = change
         text = (
             text[:opened]
-            + f"{held} {name}; if ({asked}) {{ {name} = {written[0]}; }} "
-            f"else {{ {name} = {written[1]}; }} "
+            # Built by the arm that is chosen, as a declared one is below: a
+            # class with no constructor taking nothing has no empty object
+            # to assign to, and one that has is not built twice.
+            + f"{held} {name}; {_FILLED_MARK}({name}); "
+            f"if ({asked}) {{ {held} {_INTO_PREFIX}{name} = {written[0]}; }} "
+            f"else {{ {held} {_INTO_PREFIX}{name} = {written[1]}; }}; "
             + text[opened:start]
             + name
             + text[end:]
@@ -10523,6 +11902,7 @@ def _split_declared_conditionals(text: str, filename: str) -> str:
     temporary directory whether or not it needed one.
     """
 
+    answering: "list[set[str]]" = []
     for _round in range(_HOIST_ROUNDS):
         bare = _without_literals(text)
         names = {one.group(2) for one in _CLASS_HEAD.finditer(text)}
@@ -10565,6 +11945,10 @@ def _split_declared_conditionals(text: str, filename: str) -> str:
             # stableID = deviceID.empty() ? deviceKind + ":" + deviceName :
             # deviceID;` has one of each.
             if spelled not in plain or plain - {spelled}:
+                continue
+            if _leaves_something_made(
+                asked, arms, spelled, text, found.start(), answering
+            ):
                 continue
             name = found.group(2)
             change = (
@@ -10612,6 +11996,7 @@ def _split_object_conditionals(text: str, filename: str) -> str:
     """
 
     counter = 0
+    answering: "list[set[str]]" = []
     for _round in range(_HOIST_ROUNDS):
         bare = _without_literals(text)
         change = None
@@ -10640,7 +12025,9 @@ def _split_object_conditionals(text: str, filename: str) -> str:
             if len(plain) != 1:
                 continue
             held = plain.pop()
-            if held not in names:
+            if held not in names or _leaves_something_made(
+                asked, arms, held, text, found.start(), answering
+            ):
                 continue
             counter += 1
             name = f"__py2bin_chosen_{counter}"
@@ -10658,6 +12045,28 @@ def _split_object_conditionals(text: str, filename: str) -> str:
                     found.end(),
                     f"if ({asked}) {{ return {arms[0]}; }} "
                     f"else {{ return {arms[1]}; }}",
+                )
+                break
+            if enclosing and re.sub(
+                r"\b(?:const|static|inline|virtual|struct)\b", " ", enclosing[-1]
+            ).strip() == held:
+                # The one picked builds the answer. A name is copied, though
+                # `return a;` would move it: a conditional is not the name of
+                # a local, in C++ as here.
+                def answered(arm: str, which: str) -> str:
+                    arm = arm.strip()
+                    if not arm.isidentifier():
+                        return f"{{ return {arm}; }}"
+                    return (
+                        f"{{ const {held} &{name}_{which} = {arm}; "
+                        f"return {name}_{which}; }}"
+                    )
+
+                change = (
+                    found.start(),
+                    found.end(),
+                    f"if ({asked}) {answered(arms[0], 'a')} "
+                    f"else {answered(arms[1], 'b')}",
                 )
                 break
             change = (
@@ -10714,14 +12123,115 @@ def _parameter_lists(text: str, owner: str, name: str) -> "list[list[str]]":
             if name == owner and re.search(r"(?:\bnew|[=(,])$", before):
                 continue  # `new Bag(...)` and `Bag(...)` as a value: calls
             spelled = text[start + declared.start(1): start + declared.end(1)]
-            found.append([one.strip() for one in _split_arguments(spelled) if one.strip()])
+            split = _split_template_arguments if "<" in spelled else _split_arguments
+            found.append([one.strip() for one in split(spelled) if one.strip()])
     return found
 
 
 #: `initializer_list<T>` as a parameter's type, with what it holds.
 _A_LIST_PARAMETER = re.compile(
-    r"^(?:const\s+)?initializer_list\s*<\s*(.+?)\s*>\s*&?\s*(?:[A-Za-z_]\w*)?$"
+    # Not the one a container builds itself from when the list has a name.
+    r"^(?:const\s+)?initializer_list\s*<\s*(.+?)\s*>\s*&?\s*(?:(?!__named_list)[A-Za-z_]\w*)?$"
 )
+
+
+def _template_parameters_of(text: str, owner: str) -> "list[str]":
+    """The names a class template gives its parameters, in order."""
+
+    head = re.search(
+        rf"\btemplate\s*<([^<>]*)>\s*(?:class|struct)\s+{re.escape(owner)}\b", text
+    )
+    if head is None:
+        return []
+    return [
+        re.sub(r"=.*$", "", one, flags=re.S).split()[-1]
+        for one in _split_arguments(head.group(1))
+        if one.strip()
+    ]
+
+
+def _laid_out_list(
+    element: str, values: "list[str]", counter: "list[int]", whose: str = ""
+) -> "tuple[str, str] | None":
+    """The declarations that lay a brace list out, and the list's own name.
+
+    A list of lists is one laid out for each row, and an array of those.
+    """
+
+    before = ""
+    rows = re.fullmatch(r"initializer_list\s*<\s*(.+?)\s*>", element)
+    if rows is not None:
+        named = []
+        for value in values:
+            if not (value.startswith("{") and value.endswith("}")):
+                return None
+            row = _laid_out_list(
+                rows.group(1),
+                [one.strip() for one in _split_arguments(value[1:-1]) if one.strip()],
+                counter,
+                whose,
+            )
+            if row is None:
+                return None
+            before += row[0]
+            named.append(row[1])
+        values = named
+    counter[0] += 1
+    array = f"__py2bin_list_{whose}{counter[0]}"
+    listed = f"__py2bin_listed_{whose}{counter[0]}"
+    if not values:
+        return f"{before}initializer_list<{element}> {listed}; ", listed
+    return (
+        f"{before}const {element} {array}[] = {{{', '.join(values)}}}; "
+        f"initializer_list<{element}> {listed}({array}, {len(values)}); ",
+        listed,
+    )
+
+
+def _as_the_template_spells_it(bare: str, copied: str, names: "set[str]") -> str:
+    """`vector<int>` for the `vector__int` its copy is named, or nothing."""
+
+    for name in names:
+        if not copied.startswith(f"{name}__"):
+            continue
+        for used in re.finditer(rf"(?<![\w.>]){re.escape(name)}\s*(?=<)", bare):
+            closing = _closing_angle(bare, used.end())
+            if closing < 0:
+                continue
+            given = [
+                one.strip()
+                for one in _split_template_arguments(bare[used.end() + 1: closing])
+                if one.strip()
+            ]
+            if _instantiated_name(name, given) == copied:
+                return f"{name}<{', '.join(given)}>"
+    return ""
+
+
+def _lists_of(
+    element: str, inside: str, text: str, at: int, names: "set[str]"
+) -> bool:
+    """Whether what is in the braces is a list of `element`s, or is one.
+
+    `pairs.insert(pairs.end(), {1, 2})` puts one pair in and `words.insert(
+    words.end(), {"a", "b"})` two strings: C++ takes the list wherever each
+    value can become an element.
+    """
+
+    first = next((one.strip() for one in _split_arguments(inside) if one.strip()), "")
+    owner = re.sub(r"<.*>", " ", element, flags=re.S).strip()
+    if not first or first.startswith("{") or owner not in names or "*" in element:
+        return True
+    held = _deduced_type(first, text, at)
+    if held is None:
+        return False
+    plain = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", held).strip()
+    if _same_spelled_type(re.sub(r"\s", "", plain), re.sub(r"\s", "", element)):
+        return True
+    return any(
+        len(one) == 1 and not re.search(rf"\b{re.escape(owner)}\b", one[0])
+        for one in _parameter_lists(text, owner, owner)
+    )
 
 
 def _materialise_initializer_lists(text: str) -> str:
@@ -10737,7 +12247,8 @@ def _materialise_initializer_lists(text: str) -> str:
     if "initializer_list" not in text:
         return text
     names = {one.group(2) for one in _CLASS_HEAD.finditer(text)}
-    counter = 0
+    counter = [0]
+    passed_over: "set[str]" = set()
     for _round in range(_HOIST_ROUNDS):
         bare = _without_literals(text)
         change = None
@@ -10762,6 +12273,9 @@ def _materialise_initializer_lists(text: str) -> str:
                 held = _deduced_type(receiver, text, called.start()) or ""
                 owner = re.sub(r"\b(?:const|volatile|struct)\b|[*&]|<.*>", " ", held).strip()
                 if owner not in names:
+                    held = _as_the_template_spells_it(bare, owner, names)
+                    owner = held.partition("<")[0]
+                if owner not in names:
                     continue
             elif name in names:
                 owner = name  # a constructor, called by the class's name
@@ -10779,6 +12293,18 @@ def _materialise_initializer_lists(text: str) -> str:
             if len(held_types) != 1:
                 continue
             element = held_types.pop()
+            if access is not None and "<" in held:
+                # A member of a template: its parameters are what the object
+                # was declared with, and say more than the first value does.
+                given = _split_template_arguments(
+                    held[held.index("<") + 1: held.rindex(">")]
+                )
+                for one, spelled in zip(_template_parameters_of(bare, owner), given):
+                    element = re.sub(rf"\b{re.escape(one)}\b", spelled.strip(), element)
+                if not _lists_of(
+                    element, arguments[index].strip()[1:-1], text, called.start(), names
+                ):
+                    continue
             at = opening + 1 + sum(len(one) + 1 for one in arguments[:index])
             while bare[at] in " \t\n":
                 at += 1
@@ -10788,10 +12314,21 @@ def _materialise_initializer_lists(text: str) -> str:
         if change is None:
             # Declarations: `Bag b = {1, 2, 3};` and `Bag b{1, 2, 3};`.
             for declared in re.finditer(
-                r"(?<![.\w>])([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=?\s*\{", bare
+                r"(?<![.\w>])([A-Za-z_]\w*)\s*(?:<([^;{}()=]*)>\s*|(?<=\w)\s+)"
+                r"([A-Za-z_]\w*)\s*=?\s*\{",
+                bare,
             ):
                 held = declared.group(1)
+                if declared.group(0) in passed_over:
+                    continue
                 if held not in names or not _could_start_a_declaration(bare, declared.start()):
+                    continue
+                around = _enclosing_brace(bare, declared.start())
+                if around >= 0 and any(
+                    head.end() - 1 == around for head in _CLASS_HEAD.finditer(bare)
+                ):
+                    # A member: what it is built from belongs to the
+                    # constructors, and a class has no room for the list.
                     continue
                 opening = declared.end() - 1
                 try:
@@ -10808,13 +12345,24 @@ def _materialise_initializer_lists(text: str) -> str:
                             elements.add(listed.group(1).strip())
                 if len(elements) != 1:
                     continue
-                change = ("declaration", declared.start(), opening, closing, elements.pop(), declared.group(2))
+                element = elements.pop()
+                if declared.group(2) is not None:
+                    for one, given in zip(
+                        _template_parameters_of(bare, held),
+                        _split_template_arguments(declared.group(2)),
+                    ):
+                        element = re.sub(rf"\b{re.escape(one)}\b", given.strip(), element)
+                if element.startswith("initializer_list") and not all(
+                    one.strip().startswith("{")
+                    for one in _split_arguments(text[opening + 1: closing - 1])
+                    if one.strip()
+                ):
+                    passed_over.add(declared.group(0))
+                    continue  # `Matrix m{2, 3};` is another constructor's
+                change = ("declaration", declared.start(), opening, closing, element, declared.group(3))
                 break
         if change is None:
             return text
-        counter += 1
-        array = f"__py2bin_list_{counter}"
-        listed = f"__py2bin_listed_{counter}"
         if change[0] == "call":
             _kind, call_start, at, end, element = change
             inside = text[at + 1: end - 1]
@@ -10822,8 +12370,9 @@ def _materialise_initializer_lists(text: str) -> str:
             _kind, call_start, at, end, element, variable = change
             inside = text[at + 1: end - 1]
         values = [one.strip() for one in _split_arguments(inside) if one.strip()]
-        if not re.fullmatch(r"[A-Za-z_][\w\s*]*", element) or (
-            element.split()[-1] not in _TYPE_WORDS
+        if not element.startswith("initializer_list") and "<" not in element and (
+            not re.fullmatch(r"[A-Za-z_][\w\s*]*", element)
+            or element.split()[-1] not in _TYPE_WORDS
             and element not in names
             and not _names_a_type(element)
         ):
@@ -10833,12 +12382,10 @@ def _materialise_initializer_lists(text: str) -> str:
             if first is None:
                 return text
             element = re.sub(r"\b(?:const|volatile)\b", " ", first).strip()
-        laid = (
-            f"const {element} {array}[] = {{{', '.join(values)}}}; "
-            f"initializer_list<{element}> {listed}({array}, {len(values)}); "
-            if values
-            else f"initializer_list<{element}> {listed}; "
-        )
+        made = _laid_out_list(element, values, counter)
+        if made is None:
+            return text
+        laid, listed = made
         if change[0] == "call":
             start = _statement_start(text, call_start)
             text = text[:start] + laid + text[start:at] + listed + text[end:]
@@ -11264,8 +12811,97 @@ def _members_given_and_shared(inside: str) -> "tuple[set[str], set[str]]":
     return given, shared
 
 
+def _members_built_where_they_stand(
+    held: str,
+    name: str,
+    members: "list[tuple[str, str, bool, bool]]",
+    values: "list[str]",
+    given: "set[str]",
+    arrays: "set[str]",
+    readable: "tuple",
+) -> "str | None":
+    """An aggregate built from its list, each member from the value for it.
+
+    Which is what C++ does: `Pair p{Buf(1), Buf(2)}` makes two of them, in
+    the pair, and a member whose class has no way to be built from nothing
+    is no trouble. `members` says of each what it is, whether that is a
+    class, and whether the class writes a constructor. None where some
+    member would take more reading than this does - a list of its own, a
+    value written in the class, an array - and the pair is built from
+    nothing and assigned to instead. `readable` is what a value is read
+    in: the text and the place in it, or the scopes around it.
+    """
+
+    out = [f"{held} {name}; {_FILLED_MARK}({name});"]
+    for index, (member, kind, a_class, constructed) in enumerate(members):
+        place = f"{name}.{member}"
+        if index >= len(values):
+            if member in given or member in arrays or (a_class and not constructed):
+                return None
+            out.append(
+                f"new ((void *)&{place}) {kind}(); {cpp_parts.part(place, kind)}"
+                if a_class else f"{place} = 0;"
+            )
+            continue
+        value = values[index]
+        if "{" in value or member in arrays:
+            return None
+        if not a_class:
+            out.append(f"{place} = {value};")
+            continue
+        if not constructed and (
+            value.startswith(_TAKEN) or _AN_OBJECT_THERE.fullmatch(value)
+        ):
+            if not re.fullmatch(r"\d+|true|false|nullptr|NULL|this", value):
+                read = _what_is_copied(_deduced_type(value, _LIFT_SCOPE[0]) or "")
+                if read.replace("*", "").strip() != kind:
+                    return None
+                out.append(
+                    f"__py2bin_copy_into(&{place}, &({value})); {cpp_parts.part(place, kind)}"
+                )
+                continue
+        if not constructed:
+            return None
+        if not re.match(rf"{re.escape(kind)}\s*\(", value):
+            read = (
+                _deduced_type(value, *readable)
+                if isinstance(readable[0], str)
+                else _argument_type(value, "\n".join(readable[0]), -1, readable[0])
+            )
+            if read is None:
+                return None
+            if _instantiated_spelling(_what_is_copied(read)) == _instantiated_spelling(kind):
+                out.append(
+                    f"__py2bin_copy_into(&{place}, &({value})); {cpp_parts.part(place, kind)}"
+                )
+                continue
+        made = re.match(rf"{re.escape(kind)}\s*\(", value)
+        whole = (
+            made is not None and _closing_paren(value, made.end() - 1) == len(value) - 1
+        )
+        out.append(
+            f"new ((void *)&{place}) {kind}"
+            f"({value[made.end(): -1] if whole else value}); "
+            f"{cpp_parts.part(place, kind)}"
+        )
+    return " ".join([*out, cpp_parts.finished(name)])
+
+
+def _instantiated_spelling(spelled: str) -> str:
+    """A class's name as its copy is called, whichever way it was written."""
+
+    plain = re.sub(r"\b(?:const|volatile|struct)\b", " ", spelled).strip()
+    shaped = re.fullmatch(r"([A-Za-z_]\w*)\s*<(.*)>", plain, re.S)
+    if shaped is None:
+        return plain
+    return _instantiated_name(
+        shaped.group(1),
+        [one.strip() for one in _split_template_arguments(shaped.group(2)) if one.strip()],
+    )
+
+
 def _built_one_member_at_a_time(
-    held: str, name: str, inside: str, text: str
+    held: str, name: str, inside: str, text: str, before: int = -1
 ) -> "str | None":
     """`State s = {"a", 5};` where a member is a class, built one at a time.
 
@@ -11338,6 +12974,25 @@ def _built_one_member_at_a_time(
             # A list somewhere inside a value, or one given to a member that
             # is not a class: left rather than half-done.
             return None
+    there = _members_built_where_they_stand(
+        held,
+        name,
+        [
+            (
+                member_name,
+                re.sub(r"\b(?:const|volatile|struct)\b", " ", spelled).strip(),
+                _a_class_here(spelled, names),
+                _a_class_here(spelled, built),
+            )
+            for member_name, spelled in members
+        ],
+        values,
+        given,
+        arrays,
+        (text, before),
+    )
+    if there is not None:
+        return there
     out = [f"{held} {name};"]
     for index, (member_name, spelled) in enumerate(members):
         if index < len(values) and values[index].startswith("{"):
@@ -11365,15 +13020,60 @@ def _built_one_member_at_a_time(
     return " ".join(out)
 
 
+#: Somewhere a brace and a comma between declarators stand together.
+_BRACES_BESIDE_A_COMMA = re.compile(
+    r"\}\s*,|,\s*[*&\s]*[A-Za-z_]\w*\s*(?:=\s*)?\{|[*&]\s*[A-Za-z_]\w*\s*(?:=\s*)?\{"
+)
+
+#: `static const` in front of a type, up to where the type begins.
+_WORDS_BEFORE_A_TYPE = re.compile(
+    r"(?:(?<!\w)(?:static|const|constexpr|inline|thread_local|volatile|register"
+    r"|unsigned|signed|long|short|struct|union|enum)\s+)+\Z"
+)
+
+#: What may stand between a declarator's start and a brace holding its value.
+_GIVEN_IN_BRACES = re.compile(r"[*&\s]*[A-Za-z_]\w*\s*(?:\[[^\]]*\]\s*)*(?:=[^;]*)?")
+
+#: A declarator: a name, however pointed at, with a value or without.
+_A_DECLARED_NAME = re.compile(r"[*&\s]*[A-Za-z_]\w*\s*(?:[\[({=]|\Z)")
+
+
+#: `public:` and the like, up to what comes after it.
+_AN_ACCESS_LABEL = re.compile(r"(?<!\w)(?:public|protected|private)\s*:\s*\Z")
+
+#: `*p{&x}` and `&r{x}` as declarators.
+_AN_ADDRESS_IN_BRACES = re.compile(
+    r"\A(\s*[*&][*&\s]*[A-Za-z_]\w*)\s*(?:=\s*)?\{([^{}]*)\}\s*\Z"
+)
+
+#: A declarator whose own value is in braces, and is not an array's.
+_A_NAME_THEN_A_BRACE = re.compile(r"[*&\s]*[A-Za-z_]\w*\s*(?:=\s*)?\{")
+
+#: The parenthesis a `for` opens its head with, or an `if` that declares.
+_A_FOR_OPENS = re.compile(r"(?<!\w)(?:for|if|switch)\s*\(\s*\Z")
+
+#: `i{0}` as a declarator of a number.
+_A_NUMBER_IN_BRACES = re.compile(r"\A(\s*[A-Za-z_]\w*)\s*(?:=\s*)?\{([^{}]*)\}\s*\Z")
+
+
+def _names_an_object(name: str, code: str, at: int) -> bool:
+    """Whether a variable of that name is in sight at `at`."""
+
+    from . import cpp_scopes
+
+    return cpp_scopes.in_sight(name, code, at)[0] is not None
+
+
 def _split_braced_declarators(text: str) -> str:
     """`T a{1, 2}, b = {3}, c;` written as one declaration per name.
 
-    Only where some declarator past the first has braces of its own: that is
-    the shape the brace pass cannot read, and every other declaration is
-    left exactly as it was written.
+    Only where one of several names has braces of its own, which is the shape
+    the passes below cannot read: every other declaration is left exactly as
+    it was written. The head of a `for` has room for one declaration, so the
+    numbers of one are given their values with `=` where they stand.
     """
 
-    if "}," not in text.replace(" ", ""):
+    if _BRACES_BESIDE_A_COMMA.search(text) is None:
         return text
     bare = _without_literals(text)
     out: "list[str]" = []
@@ -11385,14 +13085,43 @@ def _split_braced_declarators(text: str) -> str:
         # two to a line was ever split.
         r"(?<![.\w>])((?:const\s+)?[A-Za-z_]\w*"
         r"(?:\s*<(?:[^<>;{}]|<(?:[^<>;{}]|<[^<>;{}]*>)*>)*>)?)\s+"
-        r"([A-Za-z_]\w*\s*(?:=\s*)?\{)",
+        r"([*&\s]*[A-Za-z_]\w*\s*(?:(?:=\s*)?\{|[,(\[]|=(?!=)))",
         bare,
     ):
         if found.start() < at:
             continue
-        if not _could_start_a_declaration(bare, found.start()):
+        # Most of what is spelled `T name(` or `T name,` is a function or a
+        # parameter, and has no brace before its statement ends.
+        ends = bare.find(";", found.end())
+        if ends < 0 or bare.find("{", found.end() - 1, ends) < 0:
             continue
         if re.sub(r"<.*", "", found.group(1), flags=re.S).split()[-1] in _NOT_A_TYPE:
+            continue
+        # `out & Field{"two", 2};` begins with an object, not with a type.
+        if found.group(2)[:1] in "*&" and found.group(1).isidentifier() and (
+            _names_an_object(found.group(1), bare, found.start())
+        ):
+            continue
+        # A parameter, or the head of a `for`, where one declaration cannot
+        # become two. `static` and its like belong to every name after them.
+        before = _WORDS_BEFORE_A_TYPE.search(
+            bare, max(0, found.start() - 80), found.start()
+        )
+        words = before.group() if before is not None else ""
+        edge = found.start() - len(words)
+        if not _could_start_a_declaration(bare, edge) and not (
+            # The first member after `public:`, which ends what was before it.
+            _AN_ACCESS_LABEL.search(bare, max(0, edge - 40), edge)
+        ):
+            continue
+        while edge > 0 and bare[edge - 1].isspace():
+            edge -= 1
+        outside = bare[edge - 1: edge] if edge else ""
+        number = all(word in _ARITHMETIC_WORDS for word in _type_words(found.group(1)))
+        in_a_head = outside == "(" and number and _A_FOR_OPENS.search(
+            bare, max(0, edge - 40), edge
+        ) is not None
+        if outside in ("(", ",") and not in_a_head:
             continue
         # The whole statement, braces counted.
         index = found.start(2)
@@ -11401,28 +13130,63 @@ def _split_braced_declarators(text: str) -> str:
         start = index
         while index < len(bare):
             char = bare[index]
+            if char == "{" and depth == 0 and not _GIVEN_IN_BRACES.fullmatch(
+                bare, start, index
+            ):
+                # A function's body, not a value.
+                break
             if char in "([{":
                 depth += 1
             elif char in ")]}":
                 depth -= 1
+                if depth < 0:
+                    # Inside something that ends here: `w * h, Size{w, h}` in
+                    # `Box{w * h, Size{w, h}}` is two values, not a `w` with
+                    # two names.
+                    break
             elif depth == 0 and char == ",":
                 parts.append((start, index))
                 start = index + 1
             elif depth == 0 and char == ";":
                 parts.append((start, index))
                 break
-            elif depth == 0 and char in "{}":
-                break
             index += 1
         else:
             continue
-        if index >= len(bare) or bare[index] != ";" or len(parts) < 2:
+        if index >= len(bare) or bare[index] != ";":
             continue
-        if not any("{" in bare[one:two] for one, two in parts[1:]):
+        # `T *p{&x}` is `T *p = &x`, and `T &r{x}` is `T &r = x`: one value
+        # and nothing to build, however many names stand beside it.
+        given = [
+            _AN_ADDRESS_IN_BRACES.sub(
+                lambda held: f"{held.group(1)} = {held.group(2).strip() or '0'}",
+                text[one:two],
+            )
+            for one, two in parts
+        ]
+        if len(parts) < 2 and given[0] == text[parts[0][0]: parts[0][1]]:
             continue
-        spelled = text[found.start(1): found.end(1)]
-        out.append(text[at: found.start()])
-        out.append(" ".join(f"{spelled} {text[one:two].strip()};" for one, two in parts))
+        if not any("{" in bare[one:two] for one, two in parts):
+            continue
+        if not all(_A_DECLARED_NAME.match(bare, one, two) for one, two in parts):
+            continue
+        # `int a[2] = {1, 2}, n;` is C already.
+        if number and not any(_A_NAME_THEN_A_BRACE.match(bare, one, two) for one, two in parts):
+            continue
+        if in_a_head:
+            out.append(text[at: found.start(2)])
+            out.append(",".join(
+                _A_NUMBER_IN_BRACES.sub(
+                    lambda given: f"{given.group(1)} = {given.group(2).strip() or '0'}",
+                    one,
+                )
+                for one in given
+            ) + ";")
+            at = index + 1
+            continue
+        spelled = words + text[found.start(1): found.end(1)]
+        out.append(text[at: found.start() - len(words)])
+        out.append(" ".join(f"{spelled} {one.strip()};" for one in given))
         at = index + 1
     if not out:
         return text
@@ -11430,7 +13194,9 @@ def _split_braced_declarators(text: str) -> str:
     return "".join(out)
 
 
-def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
+def _rewrite_brace_initialisers(
+    text: str, filename: str = "<c++>", last: bool = False
+) -> str:
     """`P a{1, 2};` becomes what C spells the same thing.
 
     A class with a constructor gets the call - `V a{2}` is `V a(2)`. Anything
@@ -11452,6 +13218,19 @@ def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
                 if _has_a_constructor(text, head)
             }
         return known["constructed"]  # type: ignore[return-value]
+
+    def parameters() -> "set[str]":
+        """The names the templates still to be written out give their types."""
+
+        if "parameters" not in known:
+            known["parameters"] = {
+                named
+                for head in re.finditer(r"\btemplate\s*<([^;{}()]*)>", _without_literals(text))
+                for named in re.findall(
+                    r"\b(?:typename|class)\s+([A-Za-z_]\w*)", head.group(1)
+                )
+            }
+        return known["parameters"]  # type: ignore[return-value]
 
     def members() -> "set[int]":
         # Where a `{` opens directly inside a class body, the declaration it
@@ -11483,6 +13262,11 @@ def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
             return None
         if match.start(5) - 1 in members():
             return None
+        # What a template's own parameter stands for is known once the copy
+        # is written: `T t{};` is a zero for a number and an empty string for
+        # a string, and written here as the zero, the string held one.
+        if not last and not bounds and held in parameters():
+            return None
         # From the real text: a literal inside the braces is blanked in the
         # copy the match was found against, and `char s[3]{'h', 'i'}` would
         # come back with its characters emptied.
@@ -11503,10 +13287,19 @@ def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
             return f"{written}{held} {star}{name}{bounds} = {{{inside or '0'}}};"
         if held in constructed():
             return f"{kept}{held} {name}({inside});"
+        # A list within the list, for a member that has to be built: written
+        # as a call once every type in it has a name; see `cpp_made_by_new`.
+        if _depth_at(_without_literals(whole), match.start()) > 0:
+            from . import cpp_made_by_new
+
+            if cpp_made_by_new.left_for_later(
+                sys.modules[__name__], whole, held, inside
+            ) and not last:
+                return None
         # An aggregate whose members are not all numbers: each takes the
         # value written for it the way C++ says, which is a constructor for a
         # member that has one.
-        built = _built_one_member_at_a_time(held, name, inside, whole)
+        built = _built_one_member_at_a_time(held, name, inside, whole, match.start())
         if built is not None and _depth_at(_without_literals(whole), match.start()) == 0:
             # Outside every function there is nowhere for the assignments to
             # go: C++ runs them before `main`, and a statement written here
@@ -11536,6 +13329,10 @@ def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
                 f"static {declared} static _Bool {flag}; "
                 f"if (!{flag}) {{ {flag} = 1; {rest} }}"
             )
+        if held in _ARITHMETIC_WORDS and inside and len(_split_arguments(inside)) == 1:
+            # A number: written without the braces, which C takes only where
+            # the value is one it knows before the program runs.
+            return f"{written}{held} {name} = {inside};"
         # `T x{}` is value initialisation, which for everything in this
         # subset means zeroed. Left as a bare declaration it was whatever
         # the stack happened to hold, and a program that read it before
@@ -11544,7 +13341,56 @@ def _rewrite_brace_initialisers(text: str, filename: str = "<c++>") -> str:
 
     # Over the whole text: an initialiser holding a literal is one match
     # spanning it, and each stretch of code on its own has no closing brace.
-    return _sub_code(_BRACE_INIT, text, one)
+    return _sub_code(_BRACE_INIT, _characters_as_the_text(text), one)
+
+
+#: `string s{'a', 'b'}`, `string s = {'a'}`, `string{'a', 'b'}`: characters.
+#: A character, or a number that is one: `string{65, 'b'}` is "Ab".
+_ONE_CHARACTER = r"'(?:\\.[0-9a-fA-F]*|[^'\\\n])'|\d{1,3}(?![\w.])"
+_CHARACTERS_LISTED = re.compile(
+    r"(?<![\w.>~])string\b(\s+[A-Za-z_]\w*)?(\s*=)?\s*"
+    r"\{\s*((?:{0})(?:\s*,\s*(?:{0}))*)\s*,?\s*\}"
+    .replace("{0}", _ONE_CHARACTER)
+)
+
+
+def _characters_as_the_text(text: str) -> str:
+    """`string s{'a', 'b'}` is the text "ab", and not 97 of `b`.
+
+    C++ gives the braces to the constructor that takes a list of characters
+    wherever they are characters. The shipped string has none, and the call
+    left for it was the one taking a count and a character.
+    """
+
+    if "string" not in text or (
+        "string(const char *__s_text" not in text
+        and re.search(r"\b(?:class|struct)\s+string\b", text)
+    ):
+        # A class of that name and not the shipped one is the program's own.
+        return text
+    for found in reversed(list(_CHARACTERS_LISTED.finditer(text))):
+        named, equals, listed = found.groups()
+        if equals and not named:
+            continue
+        if any(int(one) > 127 for one in re.findall(r"(?<![\w'\\])\d+(?!')", listed)):
+            # No character, and C++ refuses to narrow it to one.
+            continue
+        given = [
+            one or f"\\{int(number):03o}"
+            for one, number in re.findall(
+                r"'(\\.[0-9a-fA-F]*|[^'\\\n])'|(\d+)", listed
+            )
+        ]
+        # A literal apart for each, so `\x41` does not run on into a `b`.
+        built = 'string(' + " ".join(
+            '"' + ('\\"' if one == '"' else one) + '"' for one in given
+        ) + f", {len(given)})"
+        text = (
+            text[: found.start()]
+            + (f"string{named} = {built}" if named else built)
+            + text[found.end():]
+        )
+    return text
 
 
 def _has_a_constructor(text: str, head: "re.Match[str]") -> bool:
@@ -11813,6 +13659,136 @@ def _objects_off_the_class(text: str) -> str:
     return text
 
 
+def _local_classes_apart(text: str) -> str:
+    """A class two functions each declare for themselves, by a name each.
+
+    `struct Guard` in one function and `struct Guard` in the next are two
+    classes. What is written out for either is a set of functions named for
+    it, and C has one place for those.
+    """
+
+    code = _without_literals(text)
+    heads = list(_CLASS_HEAD.finditer(code))
+    opened = {head.end() - 1 for head in heads}
+    opened |= {found.end() - 1 for found in _NAMESPACE.finditer(code)}
+    many: "dict[str, int]" = {}
+    for head in heads:
+        many[head.group(2)] = many.get(head.group(2), 0) + 1
+    if all(count == 1 for count in many.values()):
+        return text
+    local: "list[tuple[re.Match[str], int]]" = []
+    outside: "set[str]" = set()
+    for head in heads:
+        if many[head.group(2)] == 1:
+            continue
+        around = _enclosing_brace(code, head.start())
+        if around < 0 or around in opened or re.before(r"\"\s*$", code, around):
+            outside.add(head.group(2))
+        else:
+            local.append((head, around))
+    seen: "set[str]" = set()
+    edits: "list[tuple[int, int, str]]" = []
+    for head, around in local:
+        name = head.group(2)
+        if name not in outside and name not in seen:
+            seen.add(name)
+            continue
+        apart = f"{name}__in_{len(edits) + 1}"
+        for one in re.finditer(
+            rf"(?<![\w.])(?<!->)(?<!::){re.escape(name)}(?!\w)",
+            code[head.start(): _matching(code, around)],
+        ):
+            edits.append((head.start() + one.start(), head.start() + one.end(), apart))
+    for start, end, written in sorted(edits, reverse=True):
+        text = text[:start] + written + text[end:]
+    return text
+
+
+#: `using Base::name;` and `using Base<T>::name;`.
+_BROUGHT_FROM_A_BASE = re.compile(
+    r"(?<![.\w>])using\s+(?:typename\s+)?([A-Za-z_]\w*)\s*(<[^;{}()]*>)?\s*::\s*"
+    r"([A-Za-z_]\w*)\s*;"
+)
+
+
+def _names_brought_from_bases(text: str, filename: str) -> str:
+    """`using Base::step;` in a class: the base's `step` beside its own.
+
+    A base's members are found from the class already, so where the class has
+    none of that name the line says nothing more. Where it has, C++ looks no
+    further than the class for one - and those of the base with other
+    parameters are written in it, each calling the base's.
+    """
+
+    code = _without_literals(text)
+    if "using" not in code:
+        return text
+    edits: "list[tuple[int, int, str]]" = []
+    for head in _CLASS_HEAD.finditer(code):
+        if not head.group(3):
+            continue
+        shut = _matching(code, head.end() - 1) - 1
+        level = _at_its_own_level(code[head.end(): shut])
+        for found in _BROUGHT_FROM_A_BASE.finditer(level):
+            base, arguments, name = found.groups()
+            if name == base or base not in {
+                one.partition("<")[0].strip() for one in _bases_of(head)
+            }:
+                continue
+            start, end = head.end() + found.start(), head.end() + found.end()
+            without = level[: found.start()] + " " * (end - start) + level[found.end():]
+            named = re.compile(rf"(?<![\w.>~:]){re.escape(name)}\s*\(")
+            if named.search(without) is None:
+                edits.append((start, end, ""))
+                continue
+            above = _class_body_of(code, base)
+            if above is None or arguments:
+                raise CppTranslationError(
+                    filename, _line_of(text, start),
+                    f"`{found.group(0)}` in {head.group(2)}, which has a {name} of its "
+                    f"own; py2bin does not put the two together where the base is a "
+                    f"template. Write the {name} that is wanted in {head.group(2)}, "
+                    f"calling the base's",
+                )
+            inside = _at_its_own_level(
+                code[above.end(): _matching(code, above.end() - 1) - 1]
+            )
+            own = {
+                tuple(_parameter_types(without[one.end(): _closing_paren(without, one.end() - 1)]))
+                for one in named.finditer(without)
+            }
+            written: "list[str]" = []
+            for one in re.finditer(
+                rf"([A-Za-z_][\w\s<>,:]*?[\s*&]+){re.escape(name)}\s*\(([^()]*)\)\s*(const\b)?",
+                inside,
+            ):
+                answers = re.sub(
+                    r"\b(?:virtual|static|inline|constexpr|public|private|protected)\b\s*:?",
+                    " ", one.group(1),
+                ).strip()
+                given = _split_arguments(one.group(2)) if one.group(2).strip() else []
+                if tuple(_parameter_types(one.group(2))) in own:
+                    continue
+                called = [re.search(r"([A-Za-z_]\w*)\s*$", part) for part in given]
+                if any(part is None or "=" in spelled for part, spelled in zip(called, given)):
+                    raise CppTranslationError(
+                        filename, _line_of(text, start),
+                        f"`{found.group(0)}` in {head.group(2)}: a {name} of {base} has "
+                        f"a parameter with no name or with a default, and py2bin writes "
+                        f"the call to it out. Name each, and give each call its values",
+                    )
+                hands = ", ".join(part.group(1) for part in called)
+                back = "" if answers == "void" else "return "
+                written.append(
+                    f"{answers} {name}({one.group(2)}) {one.group(3) or ''} "
+                    f"{{ {back}{base}::{name}({hands}); }}"
+                )
+            edits.append((start, end, " ".join(written)))
+    for start, end, made in sorted(edits, reverse=True):
+        text = text[:start] + made + text[end:]
+    return text
+
+
 def _file_scope_one_to_a_line(text: str) -> str:
     """Each object declared outside a function, in a declaration of its own.
 
@@ -12049,7 +14025,7 @@ def _rewrite_static_members(text: str, filename: str) -> str:
         # And in what a `static constexpr` of the class was counted from,
         # which is an enumerator outside it by now.
         text = re.sub(
-            rf"(\benum\s+{_CONSTANT_ENUM}\w*\s*\{{)([^{{}}]*)(\}})",
+            rf"(\benum\s+{_CONSTANT_ENUM}\w*\s*\{{\s*\w+\s*=)([^{{}}]*)(\}})",
             lambda one, n=name, s=spelled: one.group(1)
             + re.sub(rf"(?<![.\w>:]){re.escape(n)}\b(?!\s*::)", s, one.group(2))
             + one.group(3),
@@ -12176,8 +14152,13 @@ _QUALIFIED_DEFINITION = re.compile(
     r"\s*(?:const|noexcept|override|final|\s)*\{"
 )
 
-#: `class Inner {` written inside another class body.
-_NESTED_CLASS = re.compile(r"\b(class|struct)\s+([A-Za-z_]\w*)\s*\{")
+#: `class Inner {` written inside another class body, and `struct Bad :
+#: std::runtime_error {`: one with a base is a class of its own as well.
+#: Passed over, `Parser::Bad` was a name nothing declared.
+_NESTED_CLASS = re.compile(
+    r"\b(class|struct)\s+([A-Za-z_]\w*)\s*(?:final\s*)?"
+    rf"(?::\s*{_ONE_BASE}(?:,\s*{_ONE_BASE})*)?\{{"
+)
 
 
 #: `const string &digest = {}` - a parameter whose default is a value of its
@@ -12249,6 +14230,18 @@ def _depth_of_parentheses(bare: str, at: int) -> int:
     return depth
 
 
+#: A definition, whose parameters may have parentheses of their own:
+#: `int h(std::function<int()> c = nullptr) {`.
+_A_DEFINITION_WITH_DEFAULTS = re.compile(
+    r"([A-Za-z_~][\w\s*&:~]*?)\s*\(((?:[^;{}()]|\([^;{}()]*\))*)\)\s*(?:const\s*)?\{"
+)
+
+
+#: What a function of a shared name stands in for the arguments a call leaves
+#: out, by the name and which of its definitions it is, counted from the top.
+_SHARED_DEFAULTS: "dict[tuple[str, int], list[str]]" = {}
+
+
 def _rewrite_default_arguments(text: str) -> str:
     """Fill a call's missing arguments in from the declaration.
 
@@ -12257,9 +14250,15 @@ def _rewrite_default_arguments(text: str) -> str:
     """
 
     defaults: "dict[str, list[str]]" = {}
+    _SHARED_DEFAULTS.clear()
+    shared: "dict[str, list[int]]" = {}
+    for match in _DEFINITION.finditer(_without_literals(text)):
+        if match.group(2) not in _NOT_A_TYPE and _depth_at(text, match.end() - 1) == 0:
+            shared.setdefault(match.group(2), []).append(match.start(3))
+    shared = {name: places for name, places in shared.items() if len(places) > 1}
     out: list[str] = []
     at = 0
-    for match in _ANY_DEFINITION.finditer(text):
+    for match in _A_DEFINITION_WITH_DEFAULTS.finditer(text):
         head = match.group(1).strip()
         # How it is stored is written where the return type goes and is not
         # one. Read whole, `static int add(int a, int b = 10)` began with a
@@ -12287,7 +14286,13 @@ def _rewrite_default_arguments(text: str) -> str:
             continue
         name = head.replace("*", " * ").replace("&", " & ").split()[-1]
         name = name.split("::")[-1]
-        defaults[name] = found
+        if name in shared:
+            # Which of them a call means decides what it leaves out: filled in
+            # by the name alone, `f("a")` was handed the numbers a different
+            # `f` leaves out. See `_mangle_overloaded_functions`.
+            _SHARED_DEFAULTS[(name, sum(where < match.start(2) for where in shared[name]))] = found
+        else:
+            defaults[name] = found
         out.append(text[at:match.start(2)])
         out.append(", ".join(_DEFAULTED.sub(r"\1", part) for part in parts))
         at = match.end(2)
@@ -12320,61 +14325,23 @@ def _rewrite_default_arguments(text: str) -> str:
     return text
 
 
-#: `new Node{v, next}` - the type, as it is spelled once the templates are
-#: written out, and the brace that opens its list.
-_NEW_BRACED = re.compile(r"\bnew\s+([A-Za-z_]\w*)\s*\{")
-
-
 def _rewrite_braced_new(text: str, filename: str) -> str:
-    """`new Node{v, next}` is `new Node(v, next)` where `Node` has a constructor.
+    """`new Node{v, next}`, `new int[3]{1, 2}` and `new T()` of a plain type.
 
-    The braces are that constructor's arguments, and the parentheses are how
-    the rest of the translator reads a `new`. Left as braces they were read
-    as a block after `new Node`, and the C stage was handed `Node__new(){v,
-    next}`.
-
-    Where the class has no constructor the braces fill its members in one by
-    one, which no call does; and where it is filled from a list - a vector -
-    the braces are the elements. Neither is something a `new` is written out
-    as here, so both are refused by name.
+    See `cpp_made_by_new`, which writes each out as a function.
     """
 
-    for _round in range(_HOIST_ROUNDS):
-        bare = _without_literals(text)
-        found = _NEW_BRACED.search(bare)
-        if found is None:
-            return text
-        name = found.group(1)
-        opening = found.end() - 1
-        try:
-            closing = _matching(bare, opening)
-        except ValueError:
-            return text
-        inside = text[opening + 1: closing - 1]
-        head = _class_body_of(text, name)
-        constructed = head is not None and _has_a_constructor(text, head)
-        listed = _takes_push_back(text, name) or _takes_insert(text, name)
-        if not constructed or (listed and inside.strip()):
-            raise CppTranslationError(
-                filename, _line_of(text, found.start()),
-                f"`new {name}{{{' '.join(inside.split())}}}` "
-                + (
-                    f"hands a list of elements to a {name} made by `new`"
-                    if constructed
-                    else f"fills in the members of a {name}, which has no "
-                    f"constructor"
-                )
-                + f"; py2bin builds an object made by `new` only through a "
-                f"constructor's own arguments. "
-                + (
-                    f"Make it with `new {name}()` and add the elements"
-                    if constructed
-                    else f"Give {name} a constructor taking these and write "
-                    f"`new {name}(...)`"
-                ),
-            )
-        text = text[:opening] + "(" + inside + ")" + text[closing:]
-    return text
+    from . import cpp_made_by_new
+
+    return cpp_made_by_new.write_out(sys.modules[__name__], text, filename)
+
+
+def _objects_from_lists(text: str) -> str:
+    """`Box x{{T(1), 2}, 3};` where a member is built by running something."""
+
+    from . import cpp_made_by_new
+
+    return cpp_made_by_new.objects_from_lists(sys.modules[__name__], text)
 
 
 #: `enum Mode { Off, On };` written inside a class body.
@@ -12411,9 +14378,15 @@ def _lift_nested_enums(text: str) -> str:
                 end += 1
             if end < len(text) and text[end] == ";":
                 end += 1
-            spelled = text[start:end]
+                spelled = text[start:end]
+                stays = ""
+            else:
+                # `enum Kind { Num, Op } kind;` declares a member as well,
+                # and it stays where it is, of the type just moved out.
+                spelled = text[start:inner_close] + ";"
+                stays = f"{inner.group(1)} "
             lifted.append(spelled)
-            text = text[:start] + text[end:]
+            text = text[:start] + stays + text[end:]
             owner = head.group(2)
             # The enum's own name and its enumerators, and nothing else. The
             # qualifier was stripped off everything the class owns, so
@@ -12566,17 +14539,17 @@ def _lift_nested_classes(text: str) -> str:
                 if heading is not None
                 else []
             )
+            # Its own name inside it - `Node *next;`, the constructor
+            # `Node(const T &v)` - is this class, under the name it has
+            # now: a template's copy is named from that, and a `Node`
+            # left standing in `List__Node__int` named nothing at all.
+            taken = _map_code(
+                taken,
+                lambda part, n=name, s=spelled: re.sub(
+                    rf"(?<![.\w>:]){re.escape(n)}\b(?!\s*::)", s, part
+                ),
+            )
             if named:
-                # Its own name inside it - `Node *next;`, the constructor
-                # `Node(const T &v)` - is this class, under the name it has
-                # now: a template's copy is named from that, and a `Node`
-                # left standing in `List__Node__int` named nothing at all.
-                taken = _map_code(
-                    taken,
-                    lambda part, n=name, s=spelled: re.sub(
-                        rf"(?<![.\w>:]){re.escape(n)}\b(?!\s*::)", s, part
-                    ),
-                )
                 taken = f"template <{heading.group(1)}> {taken}"
                 applied = f"{spelled}<{', '.join(named)}>"
             else:
@@ -13040,7 +15013,7 @@ def _generic_lambda_calls(
                 )
                 if not result:
                     copy = _generic_copy_result(
-                        copy, held, text, scope, unsettled()
+                        copy, held, copies.get(held, text), scope, unsettled()
                     ) + copy[4:]
                 else:
                     copy = _generic_declared_result(copy)
@@ -13056,15 +15029,16 @@ def _generic_lambda_calls(
     for key in list(copies):
         copies[key] = rewritten(copies[key], True)
     # Each copy into its class, where one of that name is not there already.
-    for held, mine in wanted.items():
-        for head in _CLASS_HEAD.finditer(text):
+    # The class of a closure in a template is one of the copies itself.
+    def placed(region: str, held: str, mine: "dict[str, str]") -> str:
+        for head in _CLASS_HEAD.finditer(region):
             if head.group(2) != held:
                 continue
             try:
-                closing = _matching(text, head.end() - 1)
+                closing = _matching(region, head.end() - 1)
             except ValueError:
                 break
-            inside = text[head.end(): closing - 1]
+            inside = region[head.end(): closing - 1]
             fresh = [
                 copy
                 for copy_name, copy in mine.items()
@@ -13074,17 +15048,24 @@ def _generic_lambda_calls(
                 _GENERIC_COPY_LIMIT
             ):
                 raise CppTranslationError(
-                    filename, _line_of(text, head.start()),
+                    filename, _line_of(region, head.start()),
                     "a generic lambda that never stops being called with "
                     "another set of types; py2bin writes out one copy per set",
                 )
             if fresh:
-                text = (
-                    text[: closing - 1]
+                return (
+                    region[: closing - 1]
                     + "".join(f"    {copy}\n" for copy in fresh)
-                    + text[closing - 1:]
+                    + region[closing - 1:]
                 )
             break
+        return region
+
+    for held, mine in wanted.items():
+        if held in copies:
+            copies[held] = placed(copies[held], held, mine)
+        else:
+            text = placed(text, held, mine)
     return text, changed
 
 
@@ -13499,6 +15480,202 @@ def _erased_name(result: str, parameters: "list[str]") -> str:
     return "__py2bin_call_" + re.sub(r"[^A-Za-z0-9]+", "_", spelled).strip("_")
 
 
+def _templates_holding_callables(text: str) -> str:
+    """`Signal<int>` written out, where `Signal` holds a `function<void(T)>`.
+
+    A `std::function` becomes a class for its signature with a member for
+    each callable the file puts in one, so the signature has to be one with
+    real types in it. A class template that spells one with its own
+    parameters has none until it is written out - and that is after this. So
+    the copies of such a class are made here, under the names they would be
+    given anyway, and so are those of a class template that uses one of
+    those with its own parameters.
+    """
+
+    if _STD_FUNCTION.search(text) is None or "template" not in text:
+        return text
+    folded = False
+    made: "set[str]" = set()
+    for _round in range(_TEMPLATE_ROUNDS * 4):
+        bare = _without_literals(text)
+        heads: "dict[str, tuple[int, int, int, str]]" = {}
+        for head in _TEMPLATE.finditer(bare):
+            named = _CLASS_HEAD.match(bare, head.end())
+            if named is None or _depth_at(bare, head.start()) != 0:
+                continue
+            try:
+                shut = _matching(bare, named.end() - 1)
+            except ValueError:
+                continue
+            heads[named.group(2)] = (head.start(), head.end(), shut, head.group(1))
+        # Which of them hold one, themselves or through another of them.
+        asking: "set[str]" = set()
+        while True:
+            more = {
+                name
+                for name, (_at, body, shut, spelled) in heads.items()
+                if name not in asking
+                and _spells_with_its_own(
+                    bare[body:shut], spelled, asking
+                )
+            }
+            if not more:
+                break
+            asking |= more
+        if not asking:
+            return text
+        if not folded:
+            # With what is defined below the class put back into it first.
+            folded = True
+            whole = _fold_out_of_line_templates(text)
+            if whole != text:
+                text = whole
+                continue
+        inside = [
+            (start, shut)
+            for start, _body, shut, _spelled in heads.values()
+        ] + _pattern_spans(bare)
+        use = None
+        for found in re.finditer(
+            rf"(?<![.\w>])(?:std\s*::\s*)?({'|'.join(sorted(asking))})\s*<", bare
+        ):
+            if any(start <= found.start() < shut for start, shut in inside):
+                continue
+            close = _closing_angle(bare, found.end() - 1)
+            if close >= 0:
+                use = found, close
+                break
+        if use is None:
+            # None is used, or only by a template that never is.
+            for start, _body, shut, _spelled in sorted(
+                (heads[name] for name in asking), reverse=True
+            ):
+                end = re.compile(r"\s*;").match(text, shut)
+                text = text[:start] + text[end.end() if end else shut:]
+            return text
+        found, close = use
+        name = found.group(1)
+        start, body, shut, spelled = heads[name]
+        parameters = _template_parameters(spelled)
+        arguments = [
+            one.strip()
+            for one in _split_template_arguments(text[found.end(): close])
+            if one.strip()
+        ]
+        packed = any(pack for _name, _is_type, pack in parameters)
+        if len(arguments) < len(parameters) and not packed:
+            for at, part in enumerate(_split_arguments(spelled)):
+                if at >= len(arguments) and "=" in part:
+                    arguments.append(
+                        _substituted(
+                            part.split("=", 1)[1].strip(),
+                            parameters[:at], arguments[:at],
+                        ).strip()
+                    )
+        if len(arguments) != len(parameters) and not packed:
+            return text
+        named = _instantiated_name(name, arguments)
+        text = text[: found.start()] + named + text[close + 1:]
+        if named not in made:
+            made.add(named)
+            _INSTANTIATED[named] = (name, list(arguments))
+            copy = _map_code(
+                _substituted(text[body:shut], parameters, arguments),
+                lambda part: re.sub(
+                    rf"(?<![.\w>]){re.escape(name)}\b(?!\s*<)", named, part
+                ),
+            )
+            text = text[:start] + copy + ";\n" + text[start:]
+    return text
+
+
+def _spells_with_its_own(body: str, spelled: str, asking: "set[str]") -> bool:
+    """Whether a class template's body has a callable's type of its own."""
+
+    own = {name for name, _is_type, _pack in _template_parameters(spelled)}
+    names = [_STD_FUNCTION]
+    if asking:
+        names.append(
+            re.compile(rf"(?<![.\w>])(?:{'|'.join(sorted(asking))})\s*<")
+        )
+    for pattern in names:
+        for found in pattern.finditer(body):
+            close = _closing_angle(body, found.end() - 1)
+            if close >= 0 and own & set(
+                re.findall(r"[A-Za-z_]\w*", body[found.end(): close])
+            ):
+                return True
+    return False
+
+
+def _aliases_in_arguments(text: str) -> str:
+    """`vector<Row>` in the class that says what a `Row` is, spelled out.
+
+    A name a class gives a type is a type of that class, and a template's
+    copy is written outside it: `vector<Row>` became a `vector__Row` holding
+    a `Row` nothing there had heard of.
+    """
+
+    if "typedef" not in text:
+        return text
+    for _round in range(_HOIST_ROUNDS):
+        bare = _without_literals(text)
+        edits: "list[tuple[int, int, str]]" = []
+        for head in _CLASS_HEAD.finditer(bare):
+            try:
+                shut = _matching(bare, head.end() - 1)
+            except ValueError:
+                continue
+            named = {
+                one.group(3): f"{one.group(1).strip()} {one.group(2).strip()}".strip()
+                for one in _A_MEMBER_TYPEDEF.finditer(bare, head.end(), shut)
+                if _depth_at(bare[head.end(): one.start()], one.start() - head.end()) == 0
+            }
+            if not named:
+                continue
+            for used in re.finditer(
+                rf"(?<![.\w:])(?<!->)(?:{'|'.join(map(re.escape, named))})\b(?!\s*(?:::|;))",
+                bare[head.end(): shut],
+            ):
+                at = head.end() + used.start()
+                if named[used.group()].startswith("__py2bin_call_") or (
+                    _an_argument_of_a_template(bare, at)
+                ):
+                    edits.append((at, at + len(used.group()), named[used.group()]))
+        if not edits:
+            return text
+        for start, end, spelled in sorted(set(edits), reverse=True):
+            text = text[:start] + spelled + text[end:]
+    return text
+
+
+#: `typedef function<void(int)> Handler;` - any type, and the name given it.
+_A_MEMBER_TYPEDEF = re.compile(
+    r"\btypedef\s+([A-Za-z_][\w\s]*?(?:<[^;{}]*>)?)\s*((?:\*\s*)*)([A-Za-z_]\w*)\s*;"
+)
+
+
+def _an_argument_of_a_template(bare: str, at: int) -> bool:
+    """Whether what is at `at` is inside the `<...>` of a template's name."""
+
+    depth = 0
+    index = at - 1
+    while index >= 0:
+        char = bare[index]
+        if char in ";{}":
+            return False
+        if char == ">" and bare[index - 1: index] != "-":
+            depth += 1
+        elif char == "<":
+            if depth == 0:
+                return re.before(r"[A-Za-z_]\w*\s*$", bare, index) is not None and (
+                    _closing_angle(bare, index) > at
+                )
+            depth -= 1
+        index -= 1
+    return False
+
+
 def _rewrite_std_function(text: str, filename: str) -> str:
     """`std::function<int(int)>` becomes a class that holds any of them.
 
@@ -13549,9 +15726,20 @@ def _rewrite_std_function(text: str, filename: str) -> str:
     # rewritten, because the class has to hold a member for every one.
     held: "dict[str, list[tuple[str, bool]]]" = {name: [] for name in signatures}
     functions = _function_definitions(text)
+    text = _callable_values_named(text)
+    given = {name: _assigned_to(text, name, filename) for name in signatures}
+    fitting = _callables_fitting(text, signatures) if len(signatures) > 1 else {}
     for name in signatures:
-        for value in _assigned_to(text, name, filename):
+        for value in given[name]:
             spelled = _deduced_type(value, text)
+            if spelled is not None and any(
+                spelled.strip() in fits and value in given[other]
+                for other, fits in fitting.items()
+            ) and spelled.strip() not in fitting[name]:
+                # Holders are found by name, and this one is another's: the
+                # `f` of an `S<int>` and the `f` of an `S<string>`. It goes
+                # where it can be called.
+                continue
             if spelled is not None and re.sub(
                 r"\b(?:const|volatile)\b|&", " ", spelled
             ).strip() == name:
@@ -13598,10 +15786,17 @@ def _rewrite_std_function(text: str, filename: str) -> str:
         if entry not in held[name]:
             held[name].append(entry)
 
+    _ERASED_WITH_OBJECTS.clear()
+    _ERASED_WITH_OBJECTS.update(
+        name for name in signatures
+        if any(not is_fn and _holds_an_object(what, text) for what, is_fn in held[name])
+    )
     made = [
         _emit_erased(name, *signatures[name], held[name]) for name in signatures
     ]
     text = _fill_erased(text, held)
+    if any(f"{_TAKEN}(" in one for one in (text, *made)):
+        text = _with_the_hand_over(text)
     text = _erased_in_context(text, signatures, held, filename, True)[0]
     return "\n".join(made) + "\n" + text
 
@@ -13641,6 +15836,78 @@ def _parameters_fit(wanted: "list[str]", written: "list[str]") -> bool:
     return True
 
 
+def _callable_values_named(text: str) -> str:
+    """`std::function<int(int)> f = Mul(4);` with the `Mul(4)` named first.
+
+    What goes into a holder is found by its name. The object gets one ahead
+    of its statement and lives as long as the block does, so only one whose
+    copying and ending nobody can see: of a class that writes neither a copy
+    nor a destructor and holds numbers and pointers, given names and numbers.
+    """
+
+    bare = _without_literals(text)
+    kinds: "list[str]" = []
+    for head in _CLASS_HEAD.finditer(bare):
+        owner = head.group(2)
+        if head.group(3) or owner.startswith("__") or re.search(
+            r"(?<![.\w>])template\s*<[^;{}]*>\s*$", bare[:head.start()]
+        ):
+            continue
+        inside = bare[head.end(): _matching(bare, head.end() - 1) - 1]
+        level = _at_its_own_level(inside)
+        if (
+            not re.search(r"\boperator\s*\(\s*\)\s*\(", inside)
+            or re.search(rf"~\s*{re.escape(owner)}\s*\(", level)
+            or re.search(rf"(?<!\w){re.escape(owner)}\s*\([^()]*\b{re.escape(owner)}\b", level)
+            or any(
+                "*" not in spelled and not all(
+                    word in _ARITHMETIC_WORDS or word in ("const", "mutable", "bool")
+                    for word in spelled.split()
+                )
+                for _member, spelled in _members_declared(inside)
+            )
+        ):
+            continue
+        kinds.append(owner)
+    if not kinds:
+        return text
+    values = re.compile(
+        rf"(?<=[{{,(=])(\s*)((?:{'|'.join(map(re.escape, kinds))})\s*"
+        r"(?:\(\s*[\w.\s,]*\)|\{\s*[\w.\s,]*\}))(?=\s*[,});])"
+    )
+    many = 0
+    edits: "list[tuple[int, int, str]]" = []
+    for found in values.finditer(bare):
+        start = _before_initialiser_braces(text, _statement_start(text, found.start(2)))
+        if _enclosing_brace(bare, start) < 0 or re.match(
+            r"\s*(?:for|while|if|switch|return|else|do|case|default|static|new)\b", bare[start:]
+        ) or re.search(r"\?|&&|\|\||\[[^\]]*\]\s*\(", bare[start: found.start(2)]):
+            continue
+        owner = re.match(r"\w+", found.group(2)).group(0)
+        # Its own class's, and not a holder's: `Mul m = Mul(4);`.
+        if re.match(rf"\s*(?:const\s+)?(?:{re.escape(owner)}|auto)\b", bare[start:]):
+            continue
+        around = _enclosing_brace(bare, start)
+        if any(head.end() - 1 == around for head in _CLASS_HEAD.finditer(bare)):
+            continue
+        many += 1
+        named = f"__py2bin_callable_{many}"
+        given = text[found.start(2) + len(owner): found.end(2)].strip()
+        made = f"{owner} {named}{given if given[1:-1].strip() else ''}; "
+        edits.append((start, start, f" {made}"))
+        edits.append((found.start(2), found.end(2), named))
+    # Those of one statement keep the order they were written in.
+    edits.sort(key=lambda one: one[0])
+    out: "list[str]" = []
+    last = 0
+    for start, end, written in edits:
+        out.append(text[last:start])
+        out.append(written)
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _callables_fitting(
     text: str, signatures: "dict[str, tuple[str, list[str]]]"
 ) -> "dict[str, list[str]]":
@@ -13649,8 +15916,7 @@ def _callables_fitting(
     Read from the classes themselves - a closure is one by now - and asked of
     each: does it have an `operator()` taking what the signature gives and,
     where the signature answers something, answering something. Left out
-    are the ones that could not be held: a class template, a class that
-    cannot be made with no arguments (the holder makes every member it has),
+    are the ones that could not be held: a class template,
     and a class that itself holds one of these by value, since each would
     then have to be inside the other.
     """
@@ -13713,14 +15979,6 @@ def _callables_fitting(
 
     for owner in callers:
         body = bodies[owner]
-        # Made with no arguments, or not at all.
-        built = [
-            body[found.end(): _closing_paren(body, found.end() - 1)].strip()
-            for found in re.finditer(rf"(?<![.\w>~]){re.escape(owner)}\s*\(", body)
-            if _closing_paren(body, found.end() - 1) >= 0
-        ]
-        if built and not any(one in ("", "void") for one in built):
-            continue
         if re.search(r"=\s*0\s*;", body) or re.search(r"\btemplate\s*<", body):
             continue
         shapes: "list[tuple[str, list[str]]]" = []
@@ -14005,8 +16263,7 @@ def _erased_in_context(
             which = held[name].index(entry) + 1
             made = f"__py2bin_given_ctx_{number}"
             ahead = (
-                f" {name} {made}; {made}.__which = {which}; "
-                f"{made}.__held{which} = {text[at:end]}; "
+                f" {name} {made}; {_put_in_erased(name, made, which, text[at:end])} "
             ) + ahead
             text = text[:at] + made + text[end:]
         text = text[:start] + ahead + text[start:]
@@ -14527,6 +16784,51 @@ def _assigned_to(text: str, name: str, filename: str) -> "list[str]":
     return list(dict.fromkeys(found))
 
 
+#: Of the classes `std::function` becomes, those one of whose callables holds
+#: an object: what such a class holds is made, copied and taken apart by the
+#: closure's own code, and is there only while it is held.
+_ERASED_WITH_OBJECTS: "set[str]" = set()
+
+
+def _put_in_erased(name: str, target: str, which: int, value: str) -> str:
+    """What gives one of these the callable `value`, its `which`th kind."""
+
+    if name in _ERASED_WITH_OBJECTS:
+        return f"{target}.__take{which}(&{value});"
+    return f"{target}.__which = {which}; {target}.__held{which} = {value};"
+
+
+def _holds_an_object(owner: str, text: str, asked: "set[str] | None" = None) -> bool:
+    """Whether a callable of this class has an object of a class in it."""
+
+    head = _class_body_of(text, owner)
+    if head is None:
+        return False
+    if head.group(3) or _has_a_constructor(text, head):
+        return True
+    asked = (asked or set()) | {owner}
+    code = _without_literals(text)
+    inside = text[head.end(): _matching(code, head.end() - 1) - 1]
+    level = _at_its_own_level(_without_literals(inside))
+    if re.search(rf"~\s*{re.escape(owner)}\s*\(", level):
+        return True
+    for _member, spelled in _members_declared(inside):
+        if "*" in spelled or "&" in spelled:
+            continue
+        plain = re.sub(r"\b(?:const|volatile|struct|class|mutable)\b", " ", spelled)
+        plain = re.sub(r"<.*", "", plain, flags=re.S).strip()
+        if plain in asked:
+            continue
+        inner = _class_body_of(text, plain)
+        if inner is None:
+            continue
+        if "<" in spelled or _has_a_constructor(text, inner) or _holds_an_object(
+            plain, text, asked
+        ):
+            return True
+    return False
+
+
 def _emit_erased(
     name: str,
     result: str,
@@ -14539,8 +16841,16 @@ def _emit_erased(
     spelled = ", ".join(
         f"{held_type} {variable}" for held_type, variable in zip(parameters, named)
     )
-    passed = ", ".join(named)
+    # What it was handed is its own, and goes on to what it holds.
+    passed = ", ".join(
+        variable
+        if "&" in held_type or _moves_nothing(held_type)
+        else f"{_TAKEN}({variable})"
+        for held_type, variable in zip(parameters, named)
+    )
     answer = "" if result.strip() in ("", "void") else "return "
+    if name in _ERASED_WITH_OBJECTS:
+        return _emit_erased_with_objects(name, result, parameters, held, spelled, passed, answer)
     lines = [f"class {name} {{", "public:", "    int __which;"]
     for index, (what, is_function) in enumerate(held, 1):
         if is_function:
@@ -14550,7 +16860,12 @@ def _emit_erased(
         else:
             lines.append(f"    {what} __held{index};")
     lines.append(f"    {name}() {{ __which = 0; }}")
+    # `run(nullptr)`: one holding nothing.
+    lines.append(f"    {name}(void *__none) {{ __which = 0; }}")
     lines.append(f"    int empty() {{ return __which == 0; }}")
+    lines.append(f"    explicit operator _Bool() const {{ return __which != 0; }}")
+    lines.append(f"    _Bool operator==(void *__none) const {{ return __which == 0; }}")
+    lines.append(f"    _Bool operator!=(void *__none) const {{ return __which != 0; }}")
     lines.append(f"    {result} operator()({spelled}) {{")
     for index, (_what, _is_function) in enumerate(held, 1):
         lines.append(
@@ -14564,6 +16879,94 @@ def _emit_erased(
         lines.append(f"        {result} __nothing; return __nothing;")
     lines.append("    }")
     lines.append("};")
+    return "\n".join(lines)
+
+
+def _emit_erased_with_objects(
+    name: str,
+    result: str,
+    parameters: "list[str]",
+    held: "list[tuple[str, bool]]",
+    spelled: str,
+    passed: str,
+    answer: str,
+) -> str:
+    """The same class where a callable holds objects: each by its address.
+
+    As C++ has it. A closure is copied into storage of its own, once; giving
+    one of these away hands that on; and one that is given something else
+    makes the new one before it takes the old one apart.
+    """
+
+    numbered = list(enumerate(held, 1))
+    lines = [f"class {name} {{", "public:", "    int __which;"]
+    for index, (what, is_function) in numbered:
+        lines.append(
+            f"    {result} (*__held{index})({', '.join(parameters) or 'void'});"
+            if is_function else f"    {what} *__held{index};"
+        )
+    objects = [index for index, (_what, is_function) in numbered if not is_function]
+    empties = " ".join(f"__held{index} = 0;" for index, _one in numbered)
+
+    def each(of: str) -> str:
+        return " ".join(
+            f"if ({of}.__which == {index}) {{ "
+            + (
+                f"__held{index} = {of}.__held{index};" if is_function
+                else f"__held{index} = ({what} *)malloc(sizeof({what})); "
+                f"__py2bin_copy_into(__held{index}, {of}.__held{index});"
+            )
+            + " }"
+            for index, (what, is_function) in numbered
+        )
+
+    def handed(of: str) -> str:
+        return " ".join(f"__held{index} = {of}.__held{index};" for index, _one in numbered)
+
+    lines += [
+        f"    {name}() {{ __which = 0; {empties} }}",
+        f"    {name}(void *__none) {{ __which = 0; {empties} }}",
+        f"    {name}(const {name} &__o_other) {{ __which = 0; {empties} "
+        f"{each('__o_other')} __which = __o_other.__which; }}",
+        f"    void __py2bin_move_from({name} &__o_other) {{ {handed('__o_other')} "
+        "__which = __o_other.__which; __o_other.__which = 0; }",
+        f"    {name} &__py2bin_move_over({name} &__o_other) {{ if (this != &__o_other) "
+        f"{{ __ends(); __py2bin_move_from(__o_other); }} return *this; }}",
+        f"    {name} &operator=(const {name} &__o_other) {{ if (this != &__o_other) {{ "
+        f"{name} __next(__o_other); __ends(); __py2bin_move_from(__next); }} return *this; }}",
+        f"    ~{name}() {{ __ends(); }}",
+        "    void __ends() { int __was = __which; __which = 0; "
+        + " ".join(f"if (__was == {index}) {{ delete __held{index}; }}" for index in objects)
+        + " }",
+    ]
+    for index, (what, is_function) in numbered:
+        if is_function:
+            lines.append(
+                f"    void __take{index}({result} (*__v)({', '.join(parameters) or 'void'})) "
+                f"{{ __ends(); __held{index} = __v; __which = {index}; }}"
+            )
+        else:
+            lines.append(
+                f"    void __take{index}({what} *__v) {{ {what} *__next = ({what} *)malloc(sizeof({what})); "
+                f"__py2bin_copy_into(__next, __v); "
+                f"__ends(); __held{index} = __next; __which = {index}; }}"
+            )
+    lines += [
+        "    int empty() { return __which == 0; }",
+        "    explicit operator _Bool() const { return __which != 0; }",
+        "    _Bool operator==(void *__none) const { return __which == 0; }",
+        "    _Bool operator!=(void *__none) const { return __which != 0; }",
+        f"    {result} operator()({spelled}) {{",
+    ]
+    for index, (_what, is_function) in numbered:
+        there = "" if is_function else f"{_what} &__it = *__held{index}; "
+        called = f"__held{index}" if is_function else "__it"
+        lines.append(
+            f"        if (__which == {index}) {{ {there}{answer}{called}({passed}); }}"
+        )
+    if answer:
+        lines.append(f"        {result} __nothing; return __nothing;")
+    lines += ["    }", "};"]
     return "\n".join(lines)
 
 
@@ -14599,10 +17002,7 @@ def _fill_erased(
                 index = places.get((spelled or "").strip())
             if index is None:
                 return None
-            return (
-                f"{match.group(1)}.__which = {index}; "
-                f"{match.group(1)}.__held{index} = {value};"
-            ).replace(f"{target}.", f"{target}." if "." in target else f"{target}.")
+            return _put_in_erased(name, match.group(1), index, value)
 
         # The declaration first: `NAME f = value;` also reads as an assignment
         # to `f`, and rewriting that one first left the type name in front of
@@ -14622,8 +17022,8 @@ def _fill_erased(
             if index is None:
                 return None
             return (
-                f"{name} {match.group(2)}; {match.group(2)}.__which = {index}; "
-                f"{match.group(2)}.__held{index} = {value};"
+                f"{name} {match.group(2)}; "
+                f"{_put_in_erased(name, match.group(2), index, value)}"
             )
 
         text = _sub_code(pattern, text, declared)
@@ -14661,9 +17061,7 @@ def _erased_into_a_slot(
         # blanked, and a key written as one - `table["name"]` - came back as
         # a subscript with nothing in it.
         slot = whole[match.start(1): match.end(1)]
-        return (
-            f"{slot}.__which = {which}; {slot}.__held{which} = {value};"
-        )
+        return _put_in_erased(name, slot, which, value)
 
     for owner in _erased_containers(text, name):
         pattern = re.compile(
@@ -14719,8 +17117,8 @@ def _erased_returned(
             at = match.end() + gave.start()
             text = (
                 text[:at]
-                + f" {name} {made}; {made}.__which = {which}; "
-                f"{made}.__held{which} = {value}; return {made};"
+                + f" {name} {made}; {_put_in_erased(name, made, which, value)} "
+                f"return {made};"
                 + text[match.end() + gave.end():]
             )
             holders.add(made)
@@ -14774,8 +17172,7 @@ def _erased_given(
                 start = _statement_start(text, begins)
                 text = (
                     text[:start]
-                    + f" {name} {made}; {made}.__which = {which}; "
-                    f"{made}.__held{which} = {value}; "
+                    + f" {name} {made}; {_put_in_erased(name, made, which, value)} "
                     + text[start: opening + 1]
                     + ", ".join(one.strip() for one in given)
                     + text[close:]
@@ -14856,6 +17253,151 @@ def _erased_truth(text: str, holders: "set[str]") -> str:
     return _sub_code(_ERASED_TRUTH, text, one)
 
 
+#: What stands for the type of a name in a pattern, where nothing in the
+#: pattern says it: `auto x = v[0] * 2.5;` is whatever `T` makes it. Read in
+#: each copy, where everything has a type. See `_types_asked_for`.
+_TYPE_OF = "__py2bin_type_of"
+
+#: A template parameter as its clause writes it, without its default.
+_A_DEFAULT = re.compile(r"\s*=.*\Z", re.S)
+
+
+class _InForce(NamedTuple):
+    """The template parameters a place in the text stands under."""
+
+    #: Each by name, as its clause spells it: `T` as `typename T`.
+    parameters: "dict[str, str]"
+    #: Each class template around the place, as the place would name it.
+    classes: "dict[str, str]"
+    #: Where the function around the place begins, its head included - or,
+    #: inside what a lambda became, that class: what the lambda captured is a
+    #: member there, and is what a lambda inside it captures in its turn.
+    begins: int
+
+
+#: The class a lambda became, where it is declared.
+_A_CLOSURE_NAMED = re.compile(r"\bclass\s+__py2bin_lambda_\d+")
+
+
+def _in_force_at(text: str, at: int) -> _InForce:
+    """What every `template <...>` whose body holds `at` was written with.
+
+    Read outward from `at` through the braces still open there: what stands
+    between a brace and the statement before it is the head the brace opens,
+    and a pattern's head starts with its clause. An inner name hides an outer
+    one, as it does in C++.
+    """
+
+    bare = _without_literals(text)
+    parameters: "dict[str, str]" = {}
+    classes: "dict[str, str]" = {}
+    begins = 0
+    inside = False
+    for brace in _braces_open_at(bare, at):
+        # Back to the end of whatever came before, over the parentheses of
+        # the head itself: a default argument may hold a brace of its own.
+        start = brace
+        depth = 0
+        while start > 0:
+            char = bare[start - 1]
+            if char == ")":
+                depth += 1
+            elif char == "(":
+                depth -= 1
+            elif depth <= 0 and char in ";{}":
+                break
+            start -= 1
+        head = bare[start:brace]
+        declares = _OPENS_DECLARATIONS.match(head) is not None
+        closure = declares and _A_CLOSURE_NAMED.search(head) is not None
+        if closure or not (declares or inside):
+            begins = start
+        inside = closure or not declares
+        clauses = list(_TEMPLATE.finditer(head))
+        if not clauses:
+            continue
+        named: "list[str]" = []
+        for part in _split_arguments(clauses[-1].group(1)):
+            spelled = _A_DEFAULT.sub("", part).strip()
+            word = re.search(r"([A-Za-z_]\w*)\s*\Z", spelled)
+            if word is None or len(spelled.replace("...", " ").split()) < 2:
+                continue  # it has no name, so nothing below can say it
+            parameters.pop(word.group(1), None)
+            parameters[word.group(1)] = spelled
+            named.append(word.group(1) + ("..." if "..." in spelled else ""))
+        for clause in clauses[:-1]:
+            # `template <typename T> template <typename U> void Bag<T>::add(U)`
+            for part in _split_arguments(clause.group(1)):
+                spelled = _A_DEFAULT.sub("", part).strip()
+                word = re.search(r"([A-Za-z_]\w*)\s*\Z", spelled)
+                if word is not None and len(spelled.split()) > 1:
+                    parameters.setdefault(word.group(1), spelled)
+        after = head[clauses[-1].end():]
+        owner = re.match(r"\s*(?:class|struct)\s+([A-Za-z_]\w*)\s*(<[^{};]*>)?\s*(?=[:{]|\Z)", after)
+        if owner is not None:
+            classes[owner.group(1)] = owner.group(1) + (
+                (owner.group(2) or "").strip() or f"<{', '.join(named)}>"
+            )
+            continue
+        # A method written outside its class: `int Bag<T>::count() const {`.
+        outside = re.search(r"(?<![.\w>])([A-Za-z_]\w*)\s*(<[^;{}()]*>)\s*::\s*~?[A-Za-z_]\w*\s*\(", after)
+        if outside is not None:
+            classes[outside.group(1)] = outside.group(1) + outside.group(2)
+    return _InForce(parameters, classes, begins)
+
+
+def _capture_type(name: str, text: str, at: int, under: _InForce) -> "str | None":
+    """What a captured name is held as, or None where nothing says it.
+
+    In a pattern, a name declared `auto` is whatever the copy makes it, and
+    so is one whose declaration cannot be read here: asked for by name, and
+    answered in each copy. Read here, it could only be guessed at.
+    """
+
+    if not under.parameters:
+        # Failing the text before the lambda, the whole of it at the place the
+        # lambda stands: `auto self = shared_from_this();` is typed by the
+        # class the method is in, and cut off at the lambda the class has no
+        # end to find.
+        seen = _in_sight(name, text, at)
+        if seen is not None and seen[0] is not None:
+            return seen[0]
+        return _deduced_type(name, text[:at]) or _deduced_type(name, text, at)
+    own = _its_own_text(text, under, at)
+    held = None if _said_to_be_auto(name, own) else _deduced_type(name, own)
+    # And one read as a copy's that nothing asks for: `vector<T> out;` is a
+    # `vector__T` to the reader, where `T` is no type to copy it for.
+    words = set(re.findall(r"[A-Za-z_]\w*", held or "\x00")) - _ENDS_A_TYPE - {
+        "struct", "class", "union", "enum", *under.parameters
+    }
+    if held is None or words - {one.group(2) for one in _CLASS_HEAD.finditer(text)}:
+        return f"{_TYPE_OF}({name})"
+    return held
+
+
+def _its_own_text(text: str, under: _InForce, at: int) -> str:
+    """What the function around `at` has said by then, as it is read for a name.
+
+    `public:` says nothing about the member after it, and left standing it
+    was the word the member's declaration began with.
+    """
+
+    return re.sub(
+        r"(?<!\w)(?:public|protected|private)\s*:(?!:)",
+        lambda label: " " * len(label.group()),
+        text[under.begins: at],
+    )
+
+
+def _said_to_be_auto(name: str, own: str) -> bool:
+    """Whether a function declares `name` with `auto`."""
+
+    return any(
+        found.group(1) == name
+        for found in _AUTO_NAMED.finditer(_without_literals(own))
+    )
+
+
 def _expand_lambdas(
     text: str, filename: str, counter: "list[int] | None" = None
 ) -> str:
@@ -14919,6 +17461,10 @@ def _expand_lambdas(
         )
         holder = holding.group(1) if holding else f"{name}__made"
         generic = re.search(r"(?<![.\w>])auto\b", parameters) is not None
+        # In a template the closure is a class of its own for every copy of
+        # what it stands in, as it is in C++. Written as one class it held a
+        # member of type `T`, which outside the template is no type at all.
+        under = _in_force_at(text, found.start())
         _refuse_captured_generic_parameter(
             text, found, closing, captures, body, filename
         )
@@ -14939,15 +17485,71 @@ def _expand_lambdas(
             result = ""
         else:
             shapes = [parameters]
-            result = (declared or "").strip() or _lambda_result(body, parameters, text)
+            result = ""
         held = _lambda_captures(
-            captures, text, found.start(), filename, body, parameters
+            captures, text, found.start(), filename, body, parameters, under
         )
+        # An array held by value is one in the closure, given each element;
+        # by reference it is where the first one is. What the lambda answers
+        # is read with the array as the scope around it declares it.
+        arrays: "dict[str, tuple[str, list[str]]]" = {}
+        for index, (variable, spelled, by_reference, source) in enumerate(held):
+            if source.lstrip("&") != variable:
+                continue
+            seen = _bounds_in_sight(variable, text, found.start())
+            if seen is None or not seen[1]:
+                continue
+            element, bounds = re.sub(r"\bstatic\b", " ", seen[0]).strip(), seen[1]
+            if by_reference:
+                counted = " * ".join([f"sizeof({element})", *(f"({one})" for one in bounds)])
+                body = re.sub(
+                    rf"(?<![.\w>])sizeof\s*\(\s*{re.escape(variable)}\s*\)",
+                    f"({counted})",
+                    body,
+                )
+                row = element
+                if len(bounds) > 1:
+                    row = f"{name}__row_{variable}"
+                    made.append(
+                        f"typedef {element} {row}"
+                        + "".join(f"[{one}]" for one in bounds[1:]) + ";\n"
+                    )
+                held[index] = (variable, f"{row} *", False, variable)
+            arrays[variable] = (element, [] if by_reference else bounds)
+        if not generic:
+            result = (declared or "").strip() or _lambda_result(
+                body, parameters, text, found.start(),
+                [one for one in held if one[0] not in arrays],
+            )
+        # A type only the copy can say is one more parameter of the class,
+        # and what it is given is the question.
+        asked: "dict[str, str]" = {}
+        for index, (variable, spelled, by_reference, source) in enumerate(held):
+            if _TYPE_OF in spelled:
+                asked[f"__py2bin_held_{variable}"] = spelled
+                held[index] = (
+                    variable, f"__py2bin_held_{variable}", by_reference, source
+                )
         # A reference capture is the address, and every use inside follows it.
         classes = {m.group(2) for m in _CLASS_HEAD.finditer(text)}
+        # What a parameter stands for may be a class, and building a copy of
+        # it in place is right for whatever it turns out to be.
+        classes |= {*under.parameters, *asked}
         owner = next((s.strip() for v, s, _r, _f in held if v == _SELF), None)
         if owner is not None:
-            body = _through_self(body, owner, text)
+            body = _through_self(body, owner.partition("<")[0].strip(), text)
+        # A copy of an object is built in the closure, from what it copies:
+        # nothing is there before it.
+        built = {
+            v: _capture_built_in(f"{holder}.{v}", spelled, source, classes)
+            for v, spelled, by_reference, source in held
+            if not by_reference and v != _SELF and not arrays.get(v, ("", []))[1]
+        }
+        if "" in built.values():
+            # What one is made from is read some other way: the closure is
+            # built with nothing in it, and each is assigned.
+            built = {}
+        built = {v: written for v, written in built.items() if written is not None}
         members = "".join(
             # Without the qualifier: a closure's members are this
             # translator's own, nothing here enforces const, and every
@@ -14957,15 +17559,45 @@ def _expand_lambdas(
             # `message->size()`.
             f"    {re.sub(r'\b(?:const|volatile)\b', ' ', spelled).strip()} "
             f"{('&' if variable != _SELF else '*') if by_reference else ''}{variable};\n"
+            if not arrays.get(variable, ("", []))[1]
+            else f"    {re.sub(r'\b(?:const|volatile)\b', ' ', arrays[variable][0]).strip()} "
+            + variable + "".join(f"[{one}]" for one in arrays[variable][1]) + ";\n"
             for variable, spelled, by_reference, _from in held
         )
         operators = "".join(
-            f"    {(declared or '').strip() or _lambda_result(body, one, text)}"
-            f" operator()({one}) {body}\n"
-            for one in shapes
+            f"    {result} operator()({one}) {body}\n" for one in shapes
         )
+        if result == "auto":
+            result = ""
+        said = _without_literals(
+            f"{members}{operators}{result}"
+            + (f"{parameters} {declared or ''} {body}" if generic else "")
+        )
+        settled_by = [
+            one for one in under.parameters if re.search(rf"\b{re.escape(one)}\b", said)
+        ]
+        clause, kind = "", name
+        if settled_by or asked:
+            clause = "template <" + ", ".join(
+                [under.parameters[one] for one in settled_by]
+                + [f"typename {one}" for one in asked]
+            ) + ">\n"
+            kind = f"{name}<" + ", ".join(
+                [
+                    one + ("..." if "..." in under.parameters[one] else "")
+                    for one in settled_by
+                ]
+                + list(asked.values())
+            ) + ">"
+            if not (declared or "").strip() and result != "void":
+                # And what it answers is read in the copy, where its
+                # parameters and what it holds have types.
+                operators = "".join(
+                    f"    auto operator()({one}) {body}\n" for one in shapes
+                )
+                result = ""
         made.append(
-            f"class {name} {{\npublic:\n{members}"
+            f"{clause}class {name} {{\npublic:\n{members}"
             f"    {name}() {{ }}\n"
             f"{operators}}};\n"
         )
@@ -14978,15 +17610,22 @@ def _expand_lambdas(
             _GENERIC_LAMBDAS[name] = (
                 generic_heads, parameters, body, (declared or "").strip()
             )
-        else:
+        elif not clause:
             _LAMBDA_RESULTS[name] = result
         # Where it is used: a declaration of one, and a member per capture.
         setup = "".join(
-            f" {holder}.{v} = {source};" for v, _s, _r, source in held
+            f" {built[v]}" if v in built
+            else _each_element_given(f"{holder}.{v}", source, arrays[v][1])
+            if arrays.get(v, ("", []))[1]
+            else f" {holder}.{v} = {source};"
+            for v, _s, _r, source in held
         )
+        declares = f"{kind} {holder};"
+        if built:
+            declares += f" {_FILLED_MARK}({holder});"
         if holding:
             after = closing + 1 if text[closing:closing + 1] == ";" else closing
-            text = text[:start] + f"{name} {holder};{setup}" + text[after:]
+            text = text[:start] + f"{declares}{setup}" + text[after:]
             at = 0
             continue
         declaring = text[start:found.start()]
@@ -14999,14 +17638,14 @@ def _expand_lambdas(
             text = (
                 text[:start]
                 + re.sub(r"\s*=\s*$", ";", declaring)
-                + f" {name} {holder};{setup} {given} = {holder}"
+                + f" {declares}{setup} {given} = {holder}"
                 + text[closing:]
             )
             at = 0
             continue
         text = (
             text[:start]
-            + f"{name} {holder};{setup} "
+            + f"{declares}{setup} "
             + declaring
             + holder
             + text[closing:]
@@ -15019,6 +17658,39 @@ def _expand_lambdas(
     # rescans what has been emitted. Each round takes one lambda away, so
     # this ends.
     return _expand_lambdas("".join(made) + text, filename, numbered)
+
+
+def _each_element_given(into: str, source: str, bounds: "list[str]") -> str:
+    """The array `into` given what `source` holds, an element at a time."""
+
+    heads, reached = "", ""
+    for level, bound in enumerate(bounds):
+        index = f"__py2bin_element_{level}"
+        heads += (
+            f"for (unsigned long {index} = 0; {index} < ({bound}); "
+            f"{index} = {index} + 1) {{ "
+        )
+        reached += f"[{index}]"
+    return f" {heads}{into}{reached} = {source}{reached};{' }' * len(bounds)}"
+
+
+#: `Button b{` and `pair<int, F> p{`, up to the brace: a declaration.
+_DECLARED_WITH_A_LIST = re.compile(
+    r"(?<![\w.>])(?!(?:struct|class|union|enum|namespace|public|private|protected"
+    r"|virtual|const|noexcept|override|final|mutable|volatile|else|do|try|return|new"
+    r"|typename|operator|goto|case|unsigned|signed|long|short)\b)"
+    r"[A-Za-z_][\w:]*(?:\s*<(?:[^;{}()]|\([^;{}()]*\))*>)?\s+[A-Za-z_]\w*$"
+)
+#: `= Button{`, `(Button{` and `return Button{`: a value of a class.
+_A_VALUE_OF_A_CLASS = re.compile(
+    r"(?:[=(,]|(?<![.\w>])return\b)\s*[A-Za-z_][\w:]*(?:\s*<(?:[^;{}()]|\([^;{}()]*\))*>)?$"
+)
+_NOT_THE_LAST_WORD = re.compile(
+    r"(?<!\w)(?:const|noexcept|override|final|mutable|volatile|else|do|try)$"
+)
+_HEADS_A_CLASS = re.compile(
+    r"(?<!\w)(?:struct|class|union|enum|namespace)\s+[^;{}()=]*$"
+)
 
 
 def _opens_an_initialiser(bare: str, brace: int) -> bool:
@@ -15038,7 +17710,12 @@ def _opens_an_initialiser(bare: str, brace: int) -> bool:
         if re.search(r"(?<![.\w>])return$", before):
             return True
         if before[-1] != "{":
-            return False
+            near = before[-400:]
+            return not (
+                _NOT_THE_LAST_WORD.search(near) or _HEADS_A_CLASS.search(near)
+            ) and bool(
+                _DECLARED_WITH_A_LIST.search(near) or _A_VALUE_OF_A_CLASS.search(near)
+            )
         brace = len(before) - 1
     return False
 
@@ -15119,17 +17796,52 @@ _BEFORE_A_LAMBDA = frozenset(
 _LAMBDA_RESULTS: "dict[str, str]" = {}
 
 
-def _lambda_result(body: str, parameters: str, text: str) -> str:
+def _lambda_result(
+    body: str,
+    parameters: str,
+    text: str,
+    at: int = -1,
+    held: "list[tuple[str, str, bool, str]]" = (),
+) -> str:
     """What the lambda returns, where it did not say.
 
     Read from the `return` it holds. A lambda with no return, or one whose
     value cannot be read, is void - which is right for the first and reported
     by the C compiler for the second, on the line the lambda is on.
+
+    `at` is where in `text` the lambda stands and `held` what it captures:
+    a name in its body is one of those, or one of its parameters, or whatever
+    is in sight from there.
     """
 
     match = re.search(r"\breturn\b([^;]*);", _without_literals(body))
     if match is None or not match.group(1).strip():
         return "void"
+    if at >= 0:
+        # As a function standing where the lambda does, what it holds
+        # declared at the top of it.
+        given = "".join(
+            f"{re.sub(r'&', ' ', spelled)} {name}; "
+            for name, spelled, _by_reference, _source in held
+            if name.isidentifier() and name != _SELF and _TYPE_OF not in spelled
+        )
+        opens = body.index("{") + 1
+        head = f"[]({parameters}) {{ {given}"
+        whole = f"{text[:at]}{head}{body[opens:]}{text[at:]}"
+        shift = at + len(head) - opens
+        answers = [
+            _deduced_type(
+                body[one.start(1): one.end(1)].strip(), whole,
+                shift + one.start(1),
+            )
+            for one in re.finditer(r"\breturn\b([^;]*);", _without_literals(body))
+            if one.group(1).strip()
+        ]
+        known = [_what_is_copied(one) for one in answers if one is not None]
+        # What cannot be read yet - an element of a container whose copy is
+        # still to be written - is what C++ calls it, `auto`, and is read
+        # where the functions declared so are.
+        return known[0] if known else "auto"
     scope = parameters + ";\n" + body + "\n" + text
     # The lambda's own body first, and the file after it. Asked of the two
     # joined, the reader answers with the last declaration of that name
@@ -15148,8 +17860,8 @@ def _lambda_result(body: str, parameters: str, text: str) -> str:
 
 #: `int Bridge::run() {` - a method defined outside the class it belongs to.
 _OUT_OF_LINE_HEAD = re.compile(
-    r"(?<![#\w])(?:[A-Za-z_][\w \t]*?\s*[*&]*\s*)?\b([A-Za-z_]\w*)::~?[A-Za-z_]\w*\s*"
-    r"\([^;{}]*\)\s*(?:const\s*)?\{"
+    r"(?<![#\w])(?:[A-Za-z_][\w \t]*?\s*[*&]*\s*)?\b([A-Za-z_]\w*)\s*(?:<[^<>;{}()]*>\s*)?"
+    r"::\s*~?[A-Za-z_]\w*\s*\([^;{}]*\)\s*(?:const\s*)?\{"
 )
 
 #: What a captured `this` is called inside the closure. Not `this`: the
@@ -15507,7 +18219,7 @@ def _shared_names_of_class(text: str, owner: str) -> "set[str]":
         try:
             closing = _matching(text, head.end() - 1)
             found = _split_members(
-                text[head.end(): closing - 1], owner, "<c++>", 0
+                _signatures_set_aside(text[head.end(): closing - 1]), owner, "<c++>", 0
             )
         except (ValueError, CppTranslationError):
             return set()
@@ -15527,12 +18239,35 @@ def _names_of_class(text: str, owner: str) -> "set[str]":
             return set()
         try:
             found = _split_members(
-                text[head.end(): closing - 1], owner, "<c++>", 0
+                _signatures_set_aside(text[head.end(): closing - 1]), owner, "<c++>", 0
             )
         except CppTranslationError:
             return set()
         return found.field_names() | found.method_names()
     return set()
+
+def _capture_built_in(
+    place: str, spelled: str, source: str, classes: "set[str]"
+) -> "str | None":
+    """The statement that builds a captured object at `place`.
+
+    None for a number or a pointer, which is assigned; "" for what cannot be
+    told, or is made from something whose own shape decides how.
+    """
+
+    kind = re.sub(r"\b(?:const|volatile)\b", " ", spelled).strip()
+    base = re.match(r"[A-Za-z_]\w*", kind)
+    if "*" in kind or "&" in kind or all(word in _TYPE_WORDS for word in kind.split()):
+        return None
+    if base is None or base.group() not in classes:
+        return ""
+    made = re.match(rf"{re.escape(kind)}\s*\(", source)
+    if made is not None and _closing_paren(source, made.end() - 1) == len(source) - 1:
+        return f"new ((void *)&{place}) {kind}({source[made.end(): -1]});"
+    if source.startswith(_TAKEN) or _AN_OBJECT_THERE.fullmatch(source):
+        return f"__py2bin_copy_into(&{place}, &({source}));"
+    return ""
+
 
 def _lambda_captures(
     captures: str,
@@ -15541,6 +18276,7 @@ def _lambda_captures(
     filename: str,
     body: str = "",
     parameters: str = "",
+    under: _InForce = _InForce({}, {}, 0),
 ) -> "list[tuple[str, str, bool]]":
     """Each captured name, the type it is held as, and whether by reference.
 
@@ -15556,14 +18292,14 @@ def _lambda_captures(
         return []
     if spelled in ("=", "&"):
         held = _captures_used(
-            text, at, body, by_reference=spelled == "&", taken=parameters
+            text, at, body, by_reference=spelled == "&", taken=parameters, under=under
         )
         # `[=]` and `[&]` written inside a member function capture `this` as
         # well, and C++ resolves a bare member name through it. Without this
         # the body named a method that exists on no class the closure knows.
         owner = _enclosing_class(text, at)
         if owner is not None and _uses_the_object(body, text, owner):
-            held.append((_SELF, f"{owner} ", True, "this"))
+            held.append((_SELF, f"{under.classes.get(owner, owner)} ", True, "this"))
         return held
     held: list[tuple[str, str, bool, str]] = []
     listed = [part.strip() for part in _split_arguments(spelled)]
@@ -15573,11 +18309,11 @@ def _lambda_captures(
         # the first word says, except the names that follow - each of which
         # is held the way it is written.
         rest = _captures_used(
-            text, at, body, by_reference=listed[0] == "&", taken=parameters
+            text, at, body, by_reference=listed[0] == "&", taken=parameters, under=under
         )
         owner = _enclosing_class(text, at)
         if owner is not None and _uses_the_object(body, text, owner):
-            rest.append((_SELF, f"{owner} ", True, "this"))
+            rest.append((_SELF, f"{under.classes.get(owner, owner)} ", True, "this"))
         listed = listed[1:]
     for part in listed:
         name = part.strip()
@@ -15593,7 +18329,7 @@ def _lambda_captures(
                     "a lambda captures `this` outside any class, so there is "
                     "nothing for it to capture",
                 )
-            held.append((_SELF, f"{owner} ", True, "this"))
+            held.append((_SELF, f"{under.classes.get(owner, owner)} ", True, "this"))
             continue
         # `[v = n * 2]` - the member is initialised from an expression rather
         # than from a variable of the same name. C++ calls it an init-capture
@@ -15602,7 +18338,11 @@ def _lambda_captures(
         given = re.match(r"^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$", name, re.S)
         if given is not None:
             name, source = given.group(1), given.group(2).strip()
-            found = _deduced_type(source, text[:at]) or "int"
+            found = _what_is_copied(
+                _deduced_type(source, text, at)
+                or _deduced_type(source, text[:at])
+                or "int"
+            )
             held.append(
                 (name, found, by_reference, f"&({source})" if by_reference else source)
             )
@@ -15611,14 +18351,7 @@ def _lambda_captures(
             raise CppTranslationError(
                 filename, _line_of(text, at), f"cannot read the capture {name!r}"
             )
-        # Failing that, from the whole text at the place the lambda stands:
-        # `auto self = shared_from_this();` is typed by the class the method
-        # is in, and cut off at the lambda the class has no end to find.
-        found = (
-            _deduced_type(name, text[:at])
-            or _deduced_type(name, text, at)
-            or "int"
-        )
+        found = _capture_type(name, text, at, under) or "int"
         held.append(
             (name, found, by_reference, f"&{name}" if by_reference else name)
         )
@@ -15652,7 +18385,8 @@ def _declared_by_this_statement(before: str) -> "set[str]":
 
 
 def _captures_used(
-    text: str, at: int, body: str, by_reference: bool, taken: str = ""
+    text: str, at: int, body: str, by_reference: bool, taken: str = "",
+    under: _InForce = _InForce({}, {}, 0),
 ) -> "list[tuple[str, str, bool]]":
     """What `[=]` or `[&]` captures: whatever the body uses and the scope has.
 
@@ -15712,7 +18446,7 @@ def _captures_used(
             continue
         if name not in declared:
             continue
-        found = _deduced_type(name, before)
+        found = _capture_type(name, text, at, under)
         if found is None:
             continue
         seen.add(name)
@@ -15770,33 +18504,228 @@ def _enclosing_body_start(before: str) -> int:
         if piece == "}":
             depth += 1
         elif piece == "{":
-            if depth == 0:
+            if depth == 0 and not _opens_an_initialiser(before, index):
                 return index + 1
-            depth -= 1
+            depth -= depth > 0
     return 0
 
 
 
+#: `_member_spans` of the last texts asked about, by their hash.
+_MEMBER_SPANS: "dict[int, list[tuple[int, int, set[str]]]]" = {}
+
+
 def _member_spans(text: str) -> "list[tuple[int, int, set[str]]]":
-    """Each class body in the text, with the names it declares members under.
+    """Each body a class's members are named in, with the functions it has.
 
     A member hides anything of the same name declared outside the class, so
     a bare call inside one is answered by the class before the file is asked.
+    That holds for what its bases declare, for a member only declared in the
+    class, and in a member defined outside it: `void box::report() const {
+    cout << size(); }`.
     """
 
-    spans: "list[tuple[int, int, set[str]]]" = []
+    held = _MEMBER_SPANS.get(hash(text))
+    if held is not None:
+        return held
+    heads: "dict[str, list[str]]" = {}
+    own: "dict[str, set[str]]" = {}
+    bodies: "list[tuple[int, int, str]]" = []
     for head in _CLASS_HEAD.finditer(text):
         try:
             closing = _matching(text, head.end() - 1)
         except ValueError:
             continue
+        name = head.group(2)
+        bodies.append((head.end() - 1, closing, name))
         body = text[head.end() - 1: closing]
-        spans.append((
-            head.end() - 1,
-            closing,
-            set(re.findall(r"(?<![.\w>])([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?\{", body)),
-        ))
+        heads.setdefault(name, []).extend(
+            one.partition("<")[0].strip() for one in _bases_of(head)
+        )
+        own.setdefault(name, set()).update(
+            re.findall(r"(?<![.\w>])([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?\{", body)
+        )
+        own[name].update(_declared_in(text, name))
+    if own:
+        for found in _OUT_OF_LINE_HEAD.finditer(text):
+            if found.group(1) in own:
+                try:
+                    bodies.append(
+                        (found.end() - 1, _matching(text, found.end() - 1), found.group(1))
+                    )
+                except ValueError:
+                    continue
+
+    def reached(name: str) -> "set[str]":
+        names: "set[str]" = set()
+        waiting, seen = [name], set()
+        while waiting:
+            one = waiting.pop()
+            if one in seen:
+                continue
+            seen.add(one)
+            names |= own.get(one, set())
+            waiting.extend(heads.get(one, ()))
+        return names
+
+    named = {name: reached(name) for name in own}
+    spans = [
+        (start, end, {one for one in named[name] if not _means_the_outside(name, one)})
+        for start, end, name in bodies
+    ]
+    if len(_MEMBER_SPANS) >= 64:
+        _MEMBER_SPANS.clear()
+    _MEMBER_SPANS[hash(text)] = spans
     return spans
+
+
+#: Each class in which a bare call of these names is one to a function
+#: outside it: see `_outside_calls_told_apart`.
+_OUTSIDE_IN: "dict[str, set[str]]" = {}
+
+
+def _means_the_outside(owner: "str | None", name: str) -> bool:
+    """Whether `name(...)` in a member of `owner` is a function of the file's."""
+
+    if not _OUTSIDE_IN or owner is None:
+        return False
+    if name in _OUTSIDE_IN.get(owner, ()):
+        return True
+    made = _INSTANTIATED.get(owner)
+    return made is not None and name in _OUTSIDE_IN.get(made[0], ())
+
+
+def _outside_calls_told_apart(text: str, namespaces: "set[str]") -> str:
+    """`std::swap(a, b)` in a class with a `swap` of its own stays the file's.
+
+    What says so is the `std::`, and that is taken off next. So the class's
+    own calls of that name are written `this->swap(other)` first - or
+    `Box::swap(other)` where it is static - and a bare one is, from here on,
+    a call to what is outside. With no `namespaces` it is `::area(2, 3)`
+    that is looked for, whose `::` goes before anything else does.
+    """
+
+    _MEMBER_SPANS.clear()
+    bare = _without_literals(text)
+    spelled = "|".join(re.escape(one) for one in sorted(namespaces, key=len, reverse=True))
+    outside = [
+        (found.start(), found.group(1))
+        for found in re.finditer(
+            rf"(?<![\w.>:])(?:(?:{spelled})\s*::\s*)+([A-Za-z_]\w*)\s*\("
+            if spelled
+            else r"(?<![\w>:])::\s*([A-Za-z_]\w*)\s*\(",
+            bare,
+        )
+    ]
+    if not outside:
+        return text
+    called = {name for _at, name in outside}
+    spans = [
+        (start, end, names & called)
+        for start, end, names in _member_spans(text)
+        if names & called
+    ]
+    if not spans:
+        return text
+    edits: "list[tuple[int, str]]" = []
+    #: What this call finds, by class: a name another call has seen to
+    #: already is not read twice.
+    told: "dict[str, set[str]]" = {}
+    for start, end, names in spans:
+        head = re.search(r"([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?::\s*~?[A-Za-z_]\w*\s*\([^;{}]*$", bare[max(0, start - 400): start])
+        owner = _class_holding(text, start + 1) or (head.group(1) if head else None)
+        for name in names:
+            if owner is None or name == owner or not any(
+                start < at < end and one == name for at, one in outside
+            ):
+                continue
+            told.setdefault(owner, set()).add(name)
+    for start, end, names in spans:
+        head = re.search(r"([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?::\s*~?[A-Za-z_]\w*\s*\([^;{}]*$", bare[max(0, start - 400): start])
+        owner = _class_holding(text, start + 1) or (head.group(1) if head else None)
+        for name in names & (told.get(owner, set()) - _OUTSIDE_IN.get(owner, set())):
+            shared = re.search(
+                rf"\bstatic\b[^;{{}}()]*(?<!\w){re.escape(name)}\s*\(", bare[start:end]
+            ) is not None
+            for found in re.finditer(rf"(?<![\w.>~:]){re.escape(name)}\s*\(", bare[start:end]):
+                at = start + found.start()
+                close = _closing_paren(bare, start + found.end() - 1)
+                if (
+                    close < 0
+                    or re.search(r"::\s*$", bare[max(0, at - 20): at])
+                    or _is_a_definition(bare, close)
+                    or _declares_what_it_names(bare, at)
+                    or not re.search(r"[{:(,;=]", bare[start + 1: at])
+                ):
+                    continue
+                edits.append((at, f"{owner}::" if shared else "this->"))
+    for owner, names in told.items():
+        _OUTSIDE_IN.setdefault(owner, set()).update(names)
+    _MEMBER_SPANS.clear()
+    for at, word in sorted(set(edits), reverse=True):
+        text = text[:at] + word + text[at:]
+    return text
+
+
+def _declares_what_it_names(text: str, at: int) -> bool:
+    """Whether the name at `at` is being declared: `Money end(limit);`.
+
+    A type in front of it, and not a word a call may follow - or a comma in
+    a statement that began with one: `Box full(&a), empty(nullptr);`.
+    """
+
+    ahead = re.search(r"([A-Za-z_]\w*)[ \t\r\n]+$", text[max(0, at - 80): at])
+    if ahead is not None:
+        return ahead.group(1) not in _NOT_A_TYPE
+    before = text[max(0, at - 400): at]
+    if not before.rstrip().endswith(","):
+        return False
+    bare = _without_literals(before)
+    depth = 0
+    for index in range(len(bare) - 1, -1, -1):
+        char = bare[index]
+        if char in ")]":
+            depth += 1
+        elif char in "([":
+            depth -= 1
+            if depth < 0:
+                return False
+        elif char in ";{}" and depth == 0:
+            opened = re.match(
+                r"\s*(?:(?:const|static)\s+)*([A-Za-z_]\w*)(?:\s*<[^;(){}]*>)?"
+                r"\s*[*&]*\s*(?<=[\s*&>])[A-Za-z_]\w*\s*[(=,]",
+                bare[index + 1:],
+            )
+            return opened is not None and opened.group(1) not in _NOT_A_TYPE
+    return False
+
+
+def _hidden_by_an_object(region: str, name: str, where: int) -> bool:
+    """Whether `name(...)` at `where` calls an object in sight of that name.
+
+    `std::function<int()> empty = ...;` and then `empty()`, beside a library
+    with a function template `empty`. Not where what is in sight cannot be
+    called - `bool empty = std::empty(v);`, whose `std::` is gone by now.
+    """
+
+    from . import cpp_scopes
+
+    seen, _ended = cpp_scopes.in_sight(name, _without_literals(region), where)
+    if seen is None:
+        return False
+    if seen.value is not None and seen.value[0] <= where <= seen.value[1]:
+        return False
+    words = [
+        word
+        for word in re.findall(r"[A-Za-z_]\w*", seen.spelled)
+        if word not in _STORAGE and word not in ("const", "volatile", "mutable", "register")
+    ]
+    return bool(words) and not all(
+        word in _FUNDAMENTAL_WORDS or word in ("float", "bool", "_Bool", "void", "size_t")
+        for word in words
+    ) and not re.search(
+        rf"(?<![\w.>]){re.escape(name)}\s*=\s*$", region[max(0, where - 80): where]
+    )
 
 
 def _hidden_by_a_member(
@@ -15883,6 +18812,11 @@ def _constructor_copies(
     """
 
     made: "dict[str, str]" = {}
+    ordinary = {
+        "_".join(_parameter_types(", ".join(one)))
+        for one in _parameter_lists(text, holder, holder)
+        if one
+    }
     bare = _without_literals(text)
     # A declaration of one, or `new` of one - and not `holder *name(...)`,
     # which is a function answering a pointer to one: read as a construction
@@ -15940,6 +18874,29 @@ def _constructor_copies(
                 value = text[start: close + opened.end() + handed.end(1)].strip()
                 if value and not re.fullmatch(r"[A-Za-z_]\w*", value):
                     sites.append((start, [value]))
+        # And one assigned what a call answers: `left = make_unique<Add>(
+        # move(left), right());`, which builds a holder of the class and
+        # gives it. Only what is declared one of these.
+        named = {
+            one.group(1)
+            for one in re.finditer(
+                rf"(?<![.\w>]){re.escape(holder)}\s*&?\s*([A-Za-z_]\w*)\s*[;=,(){{]", bare
+            )
+        }
+        for given in re.finditer(
+            r"(?:(?<=[;{})])|(?<=\belse))\s*((?:[A-Za-z_]\w*\s*(?:\.|->)\s*)*([A-Za-z_]\w*)"
+            r"((?:\s*\[[^\[\];]*\])*))"
+            r"\s*=(?!=)\s*([A-Za-z_][\w.]*(?:->[\w.]+)*\s*\([^;{}]*\))\s*;",
+            bare,
+        ):
+            # Or an element of what holds them: `shapes[0] = make...`.
+            if given.group(2) not in named and not given.group(3):
+                continue
+            left = _deduced_type(given.group(1).strip(), text, given.start(1)) or ""
+            if re.sub(r"\b(?:const|struct)\b|&", " ", _what_is_copied(left)).strip() == holder:
+                sites.append(
+                    (given.start(4), [text[given.start(4): given.end(4)].strip()])
+                )
     for at, given in sites:
         if len(given) != len(_split_arguments(declared)):
             continue
@@ -15991,7 +18948,9 @@ def _constructor_copies(
             if head is not None
             else _instantiated_name(holder, deduced)
         )
-        if named in made:
+        # And where the class has a constructor written for just these types,
+        # that is the one C++ calls.
+        if named in made or named in ordinary:
             continue
         made[named] = copy
     return list(made.values())
@@ -16069,10 +19028,68 @@ def _resolve_alias_spellings(text: str) -> str:
 #: so `\btemplate` does not find it inside.
 _WAITING_TEMPLATE = "__py2bin_waiting_template"
 
+#: And one kept for the next time they are, since a template not yet written
+#: out calls it too.
+_LATER_TEMPLATE = "__py2bin_later_template"
 
-def _expand_member_templates(text: str, filename: str) -> str:
+
+#: `template <...>`, under any of the words one is kept by.
+_ANY_TEMPLATE = re.compile(
+    rf"\b(?:template|{_WAITING_TEMPLATE}|{_LATER_TEMPLATE})\s*<([^<>]*)>\s*"
+)
+
+
+def _pattern_spans(bare: str) -> "list[tuple[int, int]]":
+    """Where the body of each template not yet written out starts and ends."""
+
+    spans: "list[tuple[int, int]]" = []
+    for head in _ANY_TEMPLATE.finditer(bare):
+        if spans and head.start() < spans[-1][1]:
+            continue
+        opened = re.compile(r"[{;]").search(bare, head.end())
+        if opened is None or opened.group() == ";":
+            continue
+        try:
+            spans.append((opened.start(), _matching(bare, opened.start())))
+        except ValueError:
+            continue
+    return spans
+
+
+def _called_in_a_pattern(text: str, name: str) -> "str | None":
+    """How to keep a member template that a template still calls, if one does.
+
+    Until the others of this pass are written out where only members call it,
+    and until the next where a function's or a class's template does.
+    """
+
+    bare = _without_literals(text)
+    calls = [
+        one.start()
+        for one in re.finditer(
+            rf"(?<![\w:~]){re.escape(name)}\s*(?:<[^;{{}}()<>]*>\s*)?\(", bare
+        )
+    ]
+    if not calls:
+        return None
+    kept = None
+    for start, shut in _pattern_spans(bare):
+        if any(start < one < shut for one in calls):
+            if _depth_at(bare, start) == 0:
+                return _LATER_TEMPLATE
+            kept = _WAITING_TEMPLATE
+    return kept
+
+
+def _expand_member_templates(
+    text: str, filename: str, asking: "frozenset[str]" = frozenset(),
+    shapes: "frozenset[str]" = frozenset(),
+) -> str:
     """`template<typename T> T twice(T v)` written inside a class.
 
+    With `asking`, only the ones that use a function template of one of those
+    names - or, of `shapes`, a class template with a parameter of their own -
+    whose own copies wait on these; and every pattern is kept.
 
     C++ makes one copy per set of argument types, and so does this - read
     from the calls, because a member template has no other use. Each copy is
@@ -16086,6 +19103,13 @@ def _expand_member_templates(text: str, filename: str) -> str:
     # order they were written the deque's was dropped as unused before the
     # stack's copy that calls it existed.
     waited = False
+    #: Whether a copy has been written since the ones waiting were last read.
+    wrote = False
+    if not asking:
+        text = text.replace(_LATER_TEMPLATE, "template")
+    uses = re.compile(
+        rf"(?<![.\w>])(?:{'|'.join(map(re.escape, sorted(asking)))})\s*[<(]"
+    ) if asking else None
     for _round in range(_OUT_OF_LINE_ROUNDS):
         found = None
         for match in _TEMPLATE.finditer(text):
@@ -16098,19 +19122,50 @@ def _expand_member_templates(text: str, filename: str) -> str:
                 # taken now, it was taken away - nothing called it under the
                 # pattern's own name, so it was dropped as unused.
                 continue
+            if uses is not None:
+                opened = text.find("{", match.end())
+                if opened < 0 or (
+                    _DEFINITION.match(text, match.end()) is None
+                    and _QUALIFIED_DEFINITION.match(text, match.end()) is None
+                    and _MEMBER_ANSWERING_A_TEMPLATE.match(text, match.end()) is None
+                ):
+                    continue
+                try:
+                    shut = _matching(text, opened)
+                except ValueError:
+                    continue
+                if uses.search(text, opened, shut) is None:
+                    own = {one for one, _type, _pack in _template_parameters(match.group(1))}
+                    if not any(
+                        found.group(1) in shapes
+                        and own & set(re.findall(r"[A-Za-z_]\w*", found.group(2)))
+                        for found in re.compile(
+                            r"(?<![.\w>])([A-Za-z_]\w*)\s*<([^;{}()]*)>"
+                        ).finditer(text, match.end(), shut)
+                    ):
+                        continue
             found = match
             break
         if found is None:
-            if not waited and _WAITING_TEMPLATE in text:
+            if not asking and (wrote or not waited) and _WAITING_TEMPLATE in text:
                 text = text.replace(_WAITING_TEMPLATE, "template")
-                waited = True
+                waited = not wrote
+                wrote = False
                 continue
+            if not asking:
+                # Asked for by nothing but each other.
+                text = _without_waiting(text)
             return text
         rest = text[found.end():]
         # `U sumAs() const {` is a definition too. The general pattern stops
         # at the `)` and wants a brace next, so a member template that is
         # const read as "not a function at all" and was refused.
-        definition = _DEFINITION.match(rest) or _QUALIFIED_DEFINITION.match(rest)
+        definition = (
+            _DEFINITION.match(rest)
+            or _QUALIFIED_DEFINITION.match(rest)
+            # Or answers a template: `Box<U> to() const {`.
+            or _MEMBER_ANSWERING_A_TEMPLATE.match(rest)
+        )
         if definition is None:
             # A constructor, which has no return type and so is not what the
             # patterns above read. `vector(It first, It last)` is the one
@@ -16171,6 +19226,13 @@ def _expand_member_templates(text: str, filename: str) -> str:
             holder[1] if holder else "",
         )
         if not copies:
+            word = _LATER_TEMPLATE if asking else _called_in_a_pattern(without, name)
+            if word is not None:
+                kept = text[found.start(): found.end() + closing + 1]
+                text = without.replace(
+                    _COPIES_GO_HERE, word + kept[len("template"):], 1
+                )
+                continue
             if not waited:
                 # Kept, under a word no pass reads as a template, until every
                 # other one has been written out.
@@ -16185,11 +19247,58 @@ def _expand_member_templates(text: str, filename: str) -> str:
             # gone either way: it is not C.
             text = without.replace(_COPIES_GO_HERE, "", 1)
             continue
-        text = without.replace(_COPIES_GO_HERE, "\n".join(copies) + "\n", 1)
+        # One written out the last time is there already.
+        span = _class_span(without, holder[1]) if holder else None
+        there = without if span is None else without[span[0]: span[1]]
+        fresh = [
+            one
+            for one in copies
+            if (
+                head := _DEFINITION.match(one)
+                or _QUALIFIED_DEFINITION.match(one)
+                or _MEMBER_ANSWERING_A_TEMPLATE.match(one)
+            ) is None
+            or head.group(0) not in there
+        ]
+        kept = ""
+        wrote = wrote or bool(fresh)
+        word = _LATER_TEMPLATE if asking else _called_in_a_pattern(without, name)
+        if word is not None:
+            # A function template calls it, on types known once that is
+            # written out: the copies made here are only the ones asked for
+            # so far. Dropped, `b.f(forward<A>(a)...)` in one had no `f`.
+            whole = text[found.start(): found.end() + closing + 1]
+            kept = word + whole[len("template"):] + "\n"
+        text = without.replace(
+            _COPIES_GO_HERE, "\n".join(fresh) + "\n" + kept, 1
+        )
     raise CppTranslationError(
         "<c++>", 0,
         "member templates that never stop asking for another copy",
     )
+
+
+#: `Box<U> to() const {` - what it answers, its name and its parameters.
+_MEMBER_ANSWERING_A_TEMPLATE = re.compile(
+    r"\b((?:const\s+)?[A-Za-z_]\w*\s*<(?:[^<>;{}]|<(?:[^<>;{}]|<[^<>;{}]*>)*>)*>\s*"
+    r"(?:const\s*)?[*&]*)\s*\b([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*"
+    r"(?:(?:const|noexcept|override)\s*)*\{"
+)
+
+
+def _without_waiting(text: str) -> str:
+    """The text without the member templates nothing turned out to ask for."""
+
+    while (at := text.find(_WAITING_TEMPLATE)) >= 0:
+        opened = text.find("{", at)
+        try:
+            shut = _matching(text, opened) if opened >= 0 else -1
+        except ValueError:
+            shut = -1
+        if shut < 0:
+            return text
+        text = text[:at] + text[shut:]
+    return text
 
 
 def _receiver_before(text: str, at: int) -> str:
@@ -16266,16 +19375,36 @@ def _member_copies(
     # out there is nothing to deduce - and read as though the `(` came
     # straight after the name, no call matched at all and the member was
     # dropped as one nothing uses.
+    bare = _without_literals(text)
+    # One in a template not yet written out is asked for once that is: its
+    # `t` is a `T`, and a copy for that is a copy for no type at all.
+    patterns = _pattern_spans(bare)
+    # And one with nothing in front of it, in a method of the class: `put(t)`
+    # is `this->put(t)`.
+    inside = _class_span(text, holder) if holder else None
     for call in re.finditer(
-        rf"(\.|->)\s*{re.escape(name)}\s*(<[^;{{}}()<>]*>)?\s*\(",
-        _without_literals(text),
+        rf"(?:(\.|->)\s*|(?<![\w.>:~])){re.escape(name)}\s*(<[^;{{}}()<>]*>)?\s*\(",
+        bare,
     ):
         if call.start() < at:
             continue
         close = _closing_paren(text, call.end() - 1)
         if close < 0:
             continue
-        if holder:
+        if any(start < call.start() < shut for start, shut in patterns):
+            continue
+        if call.group(1) is None:
+            if (
+                inside is None
+                or not inside[0] < call.start() < inside[1]
+                or _depth_at(bare[inside[0]: call.start()], call.start()) < 2
+                or re.match(r"\s*(?:const\s*)?\{", bare[close + 1:])
+                or re.search(r"[\w*&>]\s*$", re.sub(
+                    r"\b(?:return|else|throw|do)\s*$", "", bare[: call.start()][-40:]
+                ))
+            ):
+                continue
+        elif holder:
             receiver = _receiver_before(text, call.start())
             # A member of the class whose method this is, first: `c` in two
             # adapters is two members of two classes, and read as a name of
@@ -16294,11 +19423,12 @@ def _member_copies(
             # &output` here and an `ostringstream output` a few hundred lines
             # down, and the second answered for the first - so the call was
             # taken for one on another class and no copy was written for it.
-            held = (
-                (member or _deduced_type(receiver, text, call.start()) or "")
-                .replace("*", "")
-                .strip()
-            )
+            read = member or _deduced_type(receiver, text, call.start()) or ""
+            if call.group(1) == "->" and read and "*" not in read:
+                # `p->emplace_back(3)` on a class with an `operator->`: the
+                # call is made on what that reaches.
+                read = _deduced_type(f"*{receiver.strip()}", text, call.start()) or read
+            held = read.replace("*", "").strip()
             if not held:
                 # The whole chain could not be read. The name at the end of
                 # it is declared somewhere, and what it is declared as is
@@ -16318,6 +19448,19 @@ def _member_copies(
                 for one in _split_arguments(call.group(2)[1:-1])
                 if one.strip()
             ]
+            left = parameters[len(deduced):]
+            if left and not any(pack for _n, _t, pack in parameters[: len(deduced)]):
+                # `open<Savings>("ann", 100.0)`: the first is spelled, and
+                # the rest are read from what the call passes.
+                rest = _deduce_arguments(
+                    left,
+                    _substituted(declared, parameters[: len(deduced)], deduced),
+                    _call_arguments(text, call.end() - 1),
+                    text,
+                    call.start(),
+                )
+                if rest is not None:
+                    deduced += rest
         else:
             given = _call_arguments(text, call.end() - 1)
             deduced = _deduce_arguments(
@@ -16335,10 +19478,23 @@ def _member_copies(
                 ),
             )
         out.append(text[at:call.start()])
-        out.append(f"{call.group(1)}{named}(")
+        out.append(f"{call.group(1) or ''}{named}(")
         at = call.end()
     out.append(text[at:])
     return list(made.values()), "".join(out)
+
+
+def _class_span(text: str, name: str) -> "tuple[int, int] | None":
+    """Where the body of the class of that name opens and closes."""
+
+    for head in _CLASS_HEAD.finditer(text):
+        if head.group(2) == name:
+            try:
+                return head.end() - 1, _matching(text, head.end() - 1)
+            except ValueError:
+                continue
+    return None
+
 
 def _fold_out_of_line_templates(text: str) -> str:
     """Put a class template's members back inside it.
@@ -16443,6 +19599,11 @@ _NESTED_TYPEDEF = re.compile(
 )
 
 
+#: What each class said its `value_type` is, which for a container is what
+#: its elements are. The typedef is gone from the text once it is resolved.
+_VALUE_TYPES: "dict[str, str]" = {}
+
+
 def _resolve_nested_typedefs(text: str) -> str:
     """`vector<int>::iterator` becomes the type the class said it is.
 
@@ -16478,6 +19639,9 @@ def _resolve_nested_typedefs(text: str) -> str:
     text = "".join(out)
     if not names:
         return text
+    _VALUE_TYPES.update(
+        (owner, held) for (owner, name), held in names.items() if name == "value_type"
+    )
     for (owner, name), held in names.items():
         # With the `typename` a template wrote in front of it, which said
         # the name was a type while the class was still a parameter - and
@@ -16963,6 +20127,101 @@ def _point_at_existing_copies(text: str) -> str:
     return "".join(out)
 
 
+def _types_asked_for(region: str, scope: str) -> str:
+    """`__py2bin_type_of(x)` in a copy, as the type `x` has there.
+
+    What a lambda in a template holds when only the copy can say it: see
+    `_capture_type`. One that cannot be read yet waits - what it is made from
+    may be a call on a copy still to be written - and so does one inside a
+    pattern, where there is still nothing to read.
+    """
+
+    if _TYPE_OF not in region:
+        return region
+    out: "list[str]" = []
+    at = 0
+    for found in re.finditer(rf"\b{_TYPE_OF}\s*\(", region):
+        close = _closing_paren(region, found.end() - 1)
+        if close < 0 or found.start() < at:
+            continue
+        under = _in_force_at(region, found.start())
+        if under.parameters:
+            continue
+        name = region[found.end(): close].strip()
+        # Where the closure is declared, which is before anything the lambda
+        # declares and after everything it captures. Only in the function it
+        # stands in: a name that function declares in a way that cannot be
+        # read is not some other function's variable of the same name.
+        own = _its_own_text(region, under, found.start())
+        held = _deduced_type(name, own)
+        if _said_to_be_auto(name, own):
+            held = _deduced_type(name, region[: found.start()]) or _deduced_type(
+                name, region + "\n" + scope, found.start()
+            )
+        if held is None or _TYPE_OF in held or re.search(r"\bauto\b", held):
+            continue
+        plain = re.sub(r"\s*&\s*\Z", "", held).strip()
+        out.append(region[at: found.start()])
+        out.append(plain)
+        at = close + 1
+    out.append(region[at:])
+    return "".join(out)
+
+
+def _refuse_types_not_read(text: str, filename: str) -> str:
+    """The text, if every type a lambda's copy asked for was answered."""
+
+    for found in re.finditer(rf"\b{_TYPE_OF}\s*\(\s*([A-Za-z_]\w*)\s*\)", text):
+        if _in_force_at(text, found.start()).parameters:
+            continue  # a member template nothing has called
+        raise CppTranslationError(
+            filename, _line_of(text, found.start()),
+            f"cannot work out the type of `{found.group(1)}`, which a lambda "
+            f"in a template captures. py2bin reads it in each copy of the "
+            f"template, from the declaration in the same function; declare "
+            f"`{found.group(1)}` with its type",
+        )
+    return text
+
+
+#: A closure's call operator whose answer its own copy has still to say.
+_A_CLOSURE_UNANSWERED = re.compile(r"(?m)^    auto (?=operator\(\)\()")
+
+
+def _closures_answering(copy: str, scope: str) -> str:
+    """A copy of a closure, with what its call operator answers written in.
+
+    Read in the copy, where its parameters and what it holds have types; in
+    the pattern `n * k` was `T` times `T`, which could only be guessed at.
+    One that cannot be read yet is left, for the round after.
+    """
+
+    found = _A_CLOSURE_UNANSWERED.search(copy)
+    if found is None:
+        return copy
+    bare = _without_literals(copy)
+    opening = bare.index("(", found.end() + len("operator()"))
+    closing = _closing_paren(bare, opening)
+    brace = bare.find("{", closing)
+    if closing < 0 or brace < 0:
+        return copy
+    shut = _matching(bare, brace)
+    # What it was given, then what it holds, then the file.
+    nearest = (
+        "".join(f"{one.strip()};\n" for one in _split_arguments(copy[opening + 1: closing]))
+        + copy[copy.index("{") + 1: found.start()] + "\n" + copy[brace:shut]
+    )
+    for start, end in _returned_values(bare, brace, shut):
+        held = _nearest_type(copy[start:end].strip(), (nearest, nearest + "\n" + scope))
+        if held is None or re.search(r"\bauto\b", held):
+            continue
+        plain = re.sub(r"\s*&\s*\Z", "", _what_is_copied(held)).strip()
+        if "*" not in plain:
+            plain = re.sub(r"^\s*const\b\s*", "", plain)
+        return f"{copy[:found.start()]}    {plain} {copy[found.end():]}"
+    return copy
+
+
 def _expand_templates(text: str, filename: str) -> str:
     """Replace every template with the copies this file actually asks for."""
 
@@ -17154,7 +20413,7 @@ def _expand_templates(text: str, filename: str) -> str:
             declared = _Declared(spelled)
             for call in re.finditer(rf"(?<![.\w>]){re.escape(name)}\s*\(", region):
                 close = _closing_paren(region, call.end() - 1)
-                if close < 0:
+                if close < 0 or _declares_what_it_names(region, call.start()):
                     continue
                 if _is_a_definition(region, close):
                     # A member or function *named* like the template, not a
@@ -17168,6 +20427,8 @@ def _expand_templates(text: str, filename: str) -> str:
                     # A member hides a name declared outside the class, so
                     # `find(s)` written in `string` is `string::find` and
                     # never `std::find`, whatever the template would deduce.
+                    continue
+                if _hidden_by_an_object(region, name, call.start()):
                     continue
                 # Only a pack defers, and only to a pattern without one.
                 # Two guarded copies of a name both deduce - the guard, not
@@ -17193,6 +20454,10 @@ def _expand_templates(text: str, filename: str) -> str:
                     continue
                 if not packed:
                     claimed.add(call.start())
+                if name == _TAKEN:
+                    deduced = [_named_in_full(deduced[0], scope), *deduced[1:]]
+                    if _moves_nothing(deduced[0]) or _only_data(deduced[0], scope):
+                        continue
                 asked.append((name, deduced, (parameters, kind, pattern_text)))
         for name in {**patterns, **narrower}:
             for found in re.finditer(rf"(?<![.\w>]){re.escape(name)}\s*<", region):
@@ -17212,6 +20477,8 @@ def _expand_templates(text: str, filename: str) -> str:
                     continue  # an inner template first; next round
                 if any(argument.strip() in in_scope for argument in arguments):
                     continue
+                if any(_TYPE_OF in argument for argument in arguments):
+                    continue  # what it holds has no type yet; next round
                 if name not in patterns:
                     # Only narrower copies and no general one. Legal C++ only
                     # if one of them fits, and `_narrower_copy` decides that.
@@ -17245,7 +20512,7 @@ def _expand_templates(text: str, filename: str) -> str:
                                 if held is None:
                                     settled = None
                                     break
-                                settled.append(held.strip())
+                                settled.append(_what_is_copied(held).strip())
                     if settled is None:
                         continue
                     # `remove_reference__long_r::type` is a type the copy of
@@ -17305,7 +20572,8 @@ def _expand_templates(text: str, filename: str) -> str:
         Same reasoning as in :func:`uses` about which text is searched first.
         """
 
-        scope = region + "\n" + scope
+        beside = scope
+        scope = region + "\n" + beside
 
         out: list[str] = []
         at = 0
@@ -17330,6 +20598,30 @@ def _expand_templates(text: str, filename: str) -> str:
                 if a.strip()
             ]
             named = _instantiated_name(found.group(1), arguments)
+            after = region[close + 1:].lstrip()
+            if (
+                named in made
+                and after.startswith("(")
+                and any(
+                    pack
+                    for entry in patterns.get(found.group(1), ())
+                    if entry[1] == "function"
+                    for _name, _is_type, pack in entry[0]
+                )
+            ):
+                # `make_unique<int>(4)` where `make_unique<int>()` is asked
+                # for too: the copy for these arguments, and not the one for
+                # none, whose name is as much of it as is spelled.
+                read = list(arguments)
+                for one in _call_arguments(region, len(region) - len(after)):
+                    held = _deduced_type(one, scope, found.start())
+                    if held is None:
+                        read = []
+                        break
+                    read.append(_what_is_copied(held).strip())
+                exact = _instantiated_name(found.group(1), read) if read else named
+                if exact in made:
+                    named = exact
             if named not in made:
                 # A copy whose name carries more than the use spelled: the
                 # rest were read from what the call passes, which is how a
@@ -17359,7 +20651,7 @@ def _expand_templates(text: str, filename: str) -> str:
                             if held is None:
                                 read = None
                                 break
-                            read.append(held.strip())
+                            read.append(_what_is_copied(held).strip())
                     exact = (
                         _instantiated_name(found.group(1), read)
                         if read is not None else None
@@ -17373,6 +20665,11 @@ def _expand_templates(text: str, filename: str) -> str:
             at = close + 1
         out.append(region[at:])
         region = "".join(out)
+        # What a call passes is typed where the call stands, so the text it
+        # is read in moves with the region: a name read some characters
+        # further on than it was used was past the end of its function, and
+        # answered by another function's parameter of that name.
+        scope = region + "\n" + beside
 
         # The same for the calls that named no arguments at all.
         for name, entries in patterns.items():
@@ -17398,9 +20695,15 @@ def _expand_templates(text: str, filename: str) -> str:
                 if call.start() < at:
                     continue
                 close = _closing_paren(region, call.end() - 1)
-                if close < 0 or _is_a_definition(region, close):
+                if (
+                    close < 0
+                    or _is_a_definition(region, close)
+                    or _declares_what_it_names(region, call.start())
+                ):
                     continue
-                if _hidden_by_a_member(_member_spans(region), name, call.start()):
+                if _hidden_by_a_member(
+                    _member_spans(region), name, call.start()
+                ) or _hidden_by_an_object(region, name, call.start()):
                     continue
                 given = _call_arguments(region, call.end() - 1)
                 if len(given) in ordinary.get(name, ()):
@@ -17411,16 +20714,33 @@ def _expand_templates(text: str, filename: str) -> str:
                 )
                 if deduced is None:
                     continue
+                if name == _TAKEN:
+                    deduced = [_named_in_full(deduced[0], scope), *deduced[1:]]
+                if name == _TAKEN and (
+                    _moves_nothing(deduced[0]) or _only_data(deduced[0], scope)
+                ):
+                    out.append(region[at:call.start()])
+                    out.append("(")
+                    at = call.end()
+                    continue
                 named = _copy_name(name, deduced, pattern_text)
                 if named not in made:
                     continue
                 out.append(region[at:call.start()])
                 out.append(f"{named}(")
                 at = call.end()
-            out.append(region[at:])
-            region = "".join(out)
+            if out:
+                out.append(region[at:])
+                region = "".join(out)
+                scope = region + "\n" + beside
         return region
 
+    functions = frozenset(
+        name
+        for name, entries in patterns.items()
+        if not name.startswith("__py2bin")
+        and any(kind == "function" for _parameters, kind, _pattern in entries)
+    )
     for _round in range(_TEMPLATE_ROUNDS):
         # A copy may itself use a template - `sort` calls `__sift`, and
         # `Stack<Pair<int>>` asks for `Pair<int>` too - so the copies written
@@ -17429,6 +20749,17 @@ def _expand_templates(text: str, filename: str) -> str:
         # for it, so the copies are read for calls on a generic lambda each
         # time round - and what such a call writes may ask for a template.
         text, lifted = _generic_lambda_calls(text, made, filename)
+        scope = text + "\n" + "\n".join(made.values())
+        # What the lambdas in these copies hold and answer, now that the
+        # copies around them say.
+        settled_text = _types_asked_for(text, scope)
+        lifted = lifted or settled_text != text
+        text = settled_text
+        for key in list(made):
+            read = _closures_answering(_types_asked_for(made[key], scope), scope)
+            if read != made[key]:
+                made[key] = read
+                lifted = True
         scope = text + "\n" + "\n".join(made.values())
         wanted: list[tuple[str, list[str]]] = []
         undeduced: list[tuple[str, int]] = []
@@ -17557,6 +20888,15 @@ def _expand_templates(text: str, filename: str) -> str:
                         rf"(?<![.\w>]){re.escape(n)}\b(?!\s*<)", s, part
                     ),
                 )
+                if name in _GENERIC_LAMBDAS:
+                    # The class of a generic lambda written in a template: its
+                    # call operator is a pattern of its own still, now with
+                    # the types of this copy in it.
+                    heads, *written_in = _GENERIC_LAMBDAS[name]
+                    _GENERIC_LAMBDAS[named] = (heads, *(
+                        _substituted(one, parameters, arguments)
+                        for one in written_in
+                    ))
             made[named] = copy
             _INSTANTIATED[named] = (name, list(arguments))
 
@@ -17566,6 +20906,22 @@ def _expand_templates(text: str, filename: str) -> str:
             made[key] = point(made[key], scope)
 
         if not fresh and not lifted:
+            # A member template of a class just written out may use one of
+            # these: `items.push_back(make_unique<T>(forward<A>(a)...))` in a
+            # `Pool<T>`. Its copies are written now, while what they ask for
+            # still can be.
+            if any(re.search(r"\btemplate\s*<", one) for one in made.values()):
+                whole = _BETWEEN_COPIES.join((text, *made.values()))
+                grown = _expand_member_templates(
+                    whole, filename, functions or frozenset({"\x00"}),
+                    frozenset(patterns) - functions,
+                )
+                if grown.replace(_LATER_TEMPLATE, "template") != whole.replace(
+                    _LATER_TEMPLATE, "template"
+                ):
+                    text, *copied = grown.split(_BETWEEN_COPIES)
+                    made.update(zip(list(made), copied))
+                    continue
             if undeduced:
                 name, where = undeduced[0]
                 raise CppTranslationError(
@@ -17592,6 +20948,10 @@ def _expand_templates(text: str, filename: str) -> str:
     # author wrote further down, and C wants the typedef first.
     return _placed_after_what_they_name(text, made)
 
+
+#: Between the copies where they are read as one text. Spelled with a NUL,
+#: which no program's text holds.
+_BETWEEN_COPIES = "\n\x00next-copy\x00\n"
 
 #: How many times expansion may go round. A template naming another needs one
 #: round per level, and a template naming itself needs an unbounded number -
@@ -17660,6 +21020,7 @@ _ONE_SPELLING = {
     "signed long long": "long long",
     "signed long long int": "long long",
     "unsigned long long int": "unsigned long long",
+    "_Bool": "bool",
 }
 
 #: The floating types. A value of one of these is kept in a slot of its own.
@@ -17678,8 +21039,43 @@ def _kind_key(spelled: str) -> str:
     ).replace("&", " ")
     stars = text.count("*")
     bare = " ".join(text.replace("*", " ").split())
+    # `catch (big x)` after `typedef long long big;` takes a `long long`: a
+    # name given to a type is that type, and a name of a name is too.
+    for _step in range(16):
+        if bare in _CLASS_NAMES or bare in _TYPES_OF_THEIR_OWN:
+            break
+        means = _ALIASES_THROWN.get(bare)
+        if means is None and _A_NAME.fullmatch(bare) and bare not in _FUNDAMENTAL_WORDS:
+            means = _fundamental_typedef(bare)
+        if means is None or means == bare:
+            break
+        means = re.sub(r"\b(?:const|volatile|struct|class|enum|union|typename)\b", " ", means)
+        stars += means.count("*")
+        bare = " ".join(means.replace("*", " ").split())
     bare = _ONE_SPELLING.get(bare, bare)
     return bare + " *" * stars
+
+
+#: What each name the unit gives a type stands for, where it has one meaning.
+_ALIASES_THROWN: "dict[str, str]" = {}
+
+#: The types C++ keeps apart from the whole number each is as wide as.
+_TYPES_OF_THEIR_OWN = frozenset({"bool", "_Bool", "wchar_t", "char8_t", "char16_t", "char32_t"})
+
+
+def _aliases_thrown(text: str) -> "dict[str, str]":
+    """Each `typedef A B;` and `using B = A;` whose `A` is a plain spelling."""
+
+    found: "dict[str, str]" = {}
+    unsettled: "set[str]" = set()
+    for alias in _ANY_ALIAS.finditer(_without_literals(text)):
+        named = alias.group(1) or alias.group(3)
+        means = " ".join((alias.group(2) or alias.group(4) or "").replace("*", " * ").split())
+        if not re.fullmatch(r"[A-Za-z_][\w ]*(?: ?\*)*", means):
+            unsettled.add(named)
+        elif found.setdefault(named, means) != means:
+            unsettled.add(named)
+    return {named: means for named, means in found.items() if named not in unsettled}
 
 
 #: Each class's bases as written, read where the class names are. A handler
@@ -17991,13 +21387,16 @@ _OPERATOR_DEFINITION = re.compile(
 )
 
 
-def _throwing_names(text: str) -> "set[str]":
+def _throwing_names(text: str, refuse: bool = True) -> "set[str]":
     """Every function that can leave with an exception in flight, by name.
 
     By name rather than by class: a method is identified here the way a call
     site writes it, and a call site writes `.check(`. Two classes with a
     method of the same name make this conservative, which costs a test of a
     flag that will be zero.
+
+    `refuse` is off where the operators have not been given their names yet:
+    the pass that names them follows each use, and none is out of reach.
     """
 
     # Every body a name has, not the last one written. An overrider that
@@ -18031,6 +21430,18 @@ def _throwing_names(text: str) -> "set[str]":
         for name, written in bodies.items()
         if any(_THROW.search(_without_literals(body)) for body in written)
     }
+    # What builds an element whose own copy can throw, and the classes C++
+    # writes a copy for that copies a part that can.
+    throwing.update(one for one in _BUILDS_THAT_THROW if one in text)
+    throwing.update(_COPIES_THAT_THROW)
+    if _COPIES_THAT_THROW:
+        # A parameter taken by value is copied by the function that takes it,
+        # and an answer by the one that gives it.
+        for match, closing, name, returns in _every_body(text):
+            if _copies_a_thrower_in(match.group(2)) or _copies_a_thrower_out(
+                returns, text[match.end() - 1: closing]
+            ):
+                throwing.add(name)
     while True:
         grown = set(throwing)
         _OPERATOR_HOLDERS.clear()
@@ -18042,7 +21453,8 @@ def _throwing_names(text: str) -> "set[str]":
                 continue
             code = "\n".join(_without_literals(body) for body in written)
             if any(
-                re.search(rf"(?<![\w>]){re.escape(other)}\s*\(", code)
+                # Not `~T(`, which takes one apart.
+                re.search(rf"(?<![\w>~]){re.escape(other)}\s*\(", code)
                 for other in throwing
                 if not other.startswith("operator")
             ) or builds.get(name, set()) & throwing or any(
@@ -18059,7 +21471,7 @@ def _throwing_names(text: str) -> "set[str]":
                 grown.add(name)
         if grown == throwing:
             for name in throwing:
-                if not name.startswith("operator") or name in _OPERATORS_FOLLOWED:
+                if not refuse or not name.startswith("operator") or name in _OPERATORS_FOLLOWED:
                     continue
                 # An insertion is followed as a chain, one to a statement;
                 # where one is written any other way was refused already.
@@ -18087,6 +21499,104 @@ def _throwing_names(text: str) -> "set[str]":
                 )
             return throwing
         throwing = grown
+
+
+#: The classes whose copy may leave by an exception, and the containers
+#: whose elements may, as `cpp_unwinding` read them; and what it names each
+#: build of such an element.
+_COPIES_THAT_THROW: "set[str]" = set()
+_HOLDS_WHAT_THROWS: "set[str]" = set()
+_BUILDS_THAT_THROW = (
+    "__py2bin_copy_or_throw", "__py2bin_move_or_throw",
+    "__py2bin_relocate_or_throw", "__py2bin_default_or_throw",
+)
+
+
+def _copies_a_thrower_in(parameters: str) -> bool:
+    """Whether a parameter is taken by value whose copy can throw."""
+
+    if not _COPIES_THAT_THROW:
+        return False
+    for one in _split_arguments(parameters):
+        words = re.sub(r"\b(?:const|struct|class)\b", " ", one.split("=")[0]).split()
+        if words and words[0] in _COPIES_THAT_THROW and not re.search(r"[*&(]", one):
+            return True
+    return False
+
+
+def _copies_a_thrower_out(returns: str, body: str) -> bool:
+    """Whether what a body answers with is copied, and the copy can throw.
+
+    An object of its own that it answers with is built where the answer goes,
+    and a call's answer already is there.
+    """
+
+    words = re.sub(r"\b(?:const|struct|class)\b", " ", returns).split()
+    if len(words) != 1 or words[0] not in _COPIES_THAT_THROW:
+        return False
+    bare = _without_literals(body)
+    for answered in re.finditer(r"\breturn\b([^;]*);", bare):
+        value = answered.group(1).strip()
+        if not value or value.endswith((")", "}")) and not value.startswith(("*", "(*")):
+            continue
+        if value.isidentifier() and re.search(
+            rf"\b{re.escape(words[0])}\s+{value}\s*[;({{=,\[]", bare
+        ):
+            continue
+        return True
+    return False
+
+
+#: `struct T t; T__ctor__1__T(&t, __by_value_t);` at the top of a body.
+_A_PARAMETER_COPIED = re.compile(
+    r"struct\s+(\w+)\s+(\w+)\s*;\s*\w+\s*\(\s*&\s*(\w+)\s*,\s*__by_value_(\w+)\s*\)\s*;"
+)
+
+
+def _parameters_whose_copies_throw(whole: str, classes: "dict[str, Class]") -> str:
+    """A function left where the copy of a parameter leaves by an exception.
+
+    C++ makes the parameter before the function is entered, so the body does
+    not run, and what is taken apart is the parameters made before it.
+    """
+
+    if not _COPIES_THAT_THROW:
+        return whole
+    bare = _without_literals(whole)
+    edits: "list[tuple[int, str]]" = []
+    copied: "list[tuple[str, str]]" = []
+    within = -1
+    for found in _A_PARAMETER_COPIED.finditer(bare):
+        held, name, into, given = found.groups()
+        if name != into or name != given or held not in classes:
+            continue
+        opening = _enclosing_brace(bare, found.start())
+        if opening != within:
+            within, copied = opening, []
+        if held in _COPIES_THAT_THROW:
+            before = bare[:opening].rstrip()
+            head = before[max(before.rfind(one) for one in ";}{") + 1:]
+            head = re.sub(r"^\s*#[^\n]*\n", "", head)
+            shape = re.match(r"\s*((?:[\w]+[\s*]+)+)\w+\s*\(", head)
+            answers = re.sub(
+                r"\b(?:static|inline|extern|const)\b", " ", shape.group(1) if shape else "void"
+            ).strip()
+            undone = " ".join(
+                _destructor_call(one, variable, classes)
+                for one, variable in reversed(copied)
+                if _find_method(one, "~", classes) is not None
+            )
+            if answers == "void":
+                leaves = "return;"
+            elif answers.startswith("struct") and "*" not in answers:
+                leaves = f"{{ static {answers} __py2bin_nothing; return __py2bin_nothing; }}"
+            else:
+                leaves = "return 0;"
+            edits.append((found.end(), f" if ({_THROWN}) {{ {undone} {leaves} }}"))
+        copied.append((held, name))
+    for at, written in reversed(edits):
+        whole = whole[:at] + written + whole[at:]
+    return whole
 
 
 #: The operators whose uses this follows: the call of an object, and its
@@ -18154,6 +21664,8 @@ def _member_classes(owner: str) -> "list[tuple[str, str]]":
     found: "list[tuple[str, str]]" = []
     for name, spelled in _CLASS_MEMBERS.get(owner, ()):
         bare = re.sub(r"\b(?:const|volatile|struct|class|mutable)\b", " ", spelled).strip()
+        if name.startswith(_UNBUILT):
+            continue
         if bare in _CLASS_NAMES and "*" not in spelled and "&" not in spelled:
             found.append((name, bare))
     return found
@@ -18249,7 +21761,9 @@ def _result_spelling(returns: str) -> str:
     with `return &(*(public: ostream *)0);`, which is not C.
     """
 
-    spelled = re.sub(r"\b(static|inline|virtual|extern)\b", "", returns)
+    spelled = re.sub(
+        r"\b(static|inline|virtual|extern|explicit|constexpr|friend)\b", "", returns
+    )
     spelled = re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", spelled)
     return spelled.strip()
 
@@ -18268,6 +21782,7 @@ def _result_types(text: str) -> "dict[str, str]":
         # have been. Made a pointer, `total += get(1)` added an address and
         # `get(2) = 99` pointed the temporary somewhere else.
         found[name] = spelled or name
+    found.update(dict.fromkeys(_BUILDS_THAT_THROW, "void"))
     return found
 
 
@@ -18624,6 +22139,35 @@ def _catch_binding(
     return f"{held} {named} = ({held}){_IN_FLIGHT}; "
 
 
+#: The name `throw held;` builds under where `held` may be moved from. See
+#: the C stage's `_RAISED_OUT`.
+_RAISED_OUT = "__py2bin_raised_out"
+
+
+def _a_local_left_behind(name: str, body: str, at: int) -> bool:
+    """Whether `name`, thrown at `at`, is an object the throw takes apart.
+
+    One declared inside the block being left, by value and not `const`. A
+    parameter is copied, and so is what a handler caught.
+    """
+
+    code = _without_literals(body)
+    for found in reversed(
+        list(
+            re.finditer(
+                rf"([^;{{}}]*[\w>])\s+{re.escape(name)}\s*(?=[;=({{,])", code[:at]
+            )
+        )
+    ):
+        ahead = found.group(1).split()
+        if ahead and ahead[0] in ("return", "throw", "delete", "else", "new", "goto"):
+            continue
+        if not _still_in_scope(code, found.end(), at):
+            continue
+        return "(" not in found.group(1) and not {"const", "static"} & set(ahead)
+    return False
+
+
 def _thrown(match: "re.Match[str]", landing: "_Landing", body: str) -> str:
     """What `throw expr;` becomes.
 
@@ -18689,7 +22233,19 @@ def _thrown(match: "re.Match[str]", landing: "_Landing", body: str) -> str:
         # string's own struct the pieces of an expression.
         declared = _built_one_member_at_a_time(
             named, local, spelled[braced.end(): -1], _LIFT_SCOPE[0]
-        ) or f"{named} {local} = {spelled[braced.end() - 1:]};"
+        )
+        opens = f"{named} {local}; {_FILLED_MARK}({local});"
+        if declared is not None and declared.startswith(opens):
+            # Built where it is kept, and nothing of it copied.
+            there = re.sub(
+                rf"(?<!\w){local}(?!\w)", "(*__py2bin_raised)", declared[len(opens):]
+            )
+            return (
+                f"{{ {named} *__py2bin_raised = ({named} *)malloc(sizeof({named})); "
+                f"{there} {_THROWN} = 1; {_KIND} = {_kind_id(named)}; "
+                f"{_IN_FLIGHT} = (long long)__py2bin_raised; {landing.leave()} }}"
+            )
+        declared = declared or f"{named} {local} = {spelled[braced.end() - 1:]};"
         return (
             f"{{ {declared} "
             f"{named} *__py2bin_raised = ({named} *)malloc(sizeof({named})); "
@@ -18698,13 +22254,24 @@ def _thrown(match: "re.Match[str]", landing: "_Landing", body: str) -> str:
             f"{_IN_FLIGHT} = (long long)__py2bin_raised; {landing.leave()} }}"
         )
     held = _deduced_type(spelled, body, match.start())
+    if held is None:
+        # `throw n * 100;` where `n` is what the function was given: its head
+        # is not in the body, and the text up to the function's end has both.
+        held = _deduced_type(spelled, _LIFT_SCOPE[0])
     if held is not None and held.replace("*", "").strip() in _CLASS_NAMES and "*" not in held:
         named = held.replace("*", "").strip()
+        # A local the throw leaves the scope of is moved from, as one
+        # returned is. Which name it goes under says so to the C stage.
+        raised = "__py2bin_raised"
+        if _A_NAME.fullmatch(spelled) and _a_local_left_behind(
+            spelled, body, match.start()
+        ):
+            raised = _RAISED_OUT
         return (
-            f"{{ {named} *__py2bin_raised = ({named} *)malloc(sizeof({named})); "
-            f"__py2bin_copy_into(__py2bin_raised, &({spelled})); "
+            f"{{ {named} *{raised} = ({named} *)malloc(sizeof({named})); "
+            f"__py2bin_copy_into({raised}, &({spelled})); "
             f"{_THROWN} = 1; {_KIND} = {_kind_id(named)}; "
-            f"{_IN_FLIGHT} = (long long)__py2bin_raised; {landing.leave()} }}"
+            f"{_IN_FLIGHT} = (long long){raised}; {landing.leave()} }}"
         )
     key = _thrown_key(spelled, held)
     if key is None:
@@ -18715,6 +22282,9 @@ def _thrown(match: "re.Match[str]", landing: "_Landing", body: str) -> str:
             f"is chosen by it; give it a type py2bin can read - a variable, "
             f"a cast, or a literal",
         )
+    # `throw short(3)`: C has the cast, and not the call that makes one. More
+    # than one word is `T(1)` in a template, copied for `long long`.
+    spelled = _MADE_OF_A_TYPE.sub(_made_a_cast, spelled, count=1)
     if key in _FLOATING:
         return (
             f"{{ {_IN_FLIGHT_REAL} = (double)({spelled}); "
@@ -18741,11 +22311,35 @@ _A_BRACED_THROW = re.compile(r"^([A-Za-z_]\w*)\s*\{")
 _FLOAT_LITERAL = re.compile(r"^[-+]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][-+]?\d+)?[fF]$")
 
 
+#: `short(`, `big(`, and the `long long (` a template's `T(` becomes.
+_MADE_OF_A_TYPE = re.compile(r"^\s*([A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*)\s*(?=\()")
+
+
+def _made_a_cast(found: "re.Match[str]") -> str:
+    """`short` in front of `(3)` as `(short)`, where the name is a type's."""
+
+    key = _kind_key(found.group(1))
+    if set(key.split()) <= _TYPE_WORDS | {"bool", "wchar_t"}:
+        return f"({found.group(1)})"
+    return found.group()
+
+
 def _thrown_key(spelled: str, held: "str | None") -> "str | None":
     """The type of a value that is not an object of a class, as a kind key."""
 
     if _FLOAT_LITERAL.match(spelled.strip()):
         return "float"
+    # `throw big(7)`: a number made one of the type written before it.
+    whole = spelled.strip()
+    made = _MADE_OF_A_TYPE.match(whole)
+    if (
+        made is not None
+        and whole.endswith(")")
+        and _paren_opening(_without_literals(whole), len(whole) - 1) == made.end()
+    ):
+        key = _kind_key(made.group(1))
+        if set(key.split()) <= _TYPE_WORDS | {"bool", "wchar_t"}:
+            return key
     if held is not None:
         return _kind_key(held)
     if spelled.strip() in _ENUMERATORS:
@@ -19159,7 +22753,12 @@ def _split_statements(
                 continue
             # Storage `new` took for an object whose constructor threw is
             # given back: C++ does, and the object was never built.
-            freed = f"free({held}); " if call.lstrip().startswith("new") else ""
+            # In a place of the program's own there is none to give back.
+            freed = (
+                f"free({held}); "
+                if call.lstrip().startswith("new") and _NEW_IN_A_PLACE.match(call) is None
+                else ""
+            )
             lifted.append(
                 f" {spelled} {held} = {call}; "
                 f"if ({_THROWN}) {{ {freed}{landing.leave()} }} "
@@ -19408,6 +23007,15 @@ def _statements(body: str) -> "list[str]":
     return found
 
 
+#: `new`, and the place it is given where it has one, up to the class.
+_NEW_AHEAD = r"\bnew\s*(?:\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*)?$"
+
+#: `new (place) T(` from its start, with the class it makes.
+_NEW_IN_A_PLACE = re.compile(
+    r"\s*new\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)\s*([A-Za-z_]\w*)\s*\("
+)
+
+
 def _throwing_calls(statement: str, throwing: "set[str]") -> "list[str]":
     """Each call to a function that can throw, outermost first, left to right.
 
@@ -19440,7 +23048,8 @@ def _throwing_calls(statement: str, throwing: "set[str]") -> "list[str]":
         begins = match.start()
         # `new R(1)` is lifted whole: the constructor runs on storage `new`
         # takes, and lifted alone `R(1)` left `new __py2bin_call_2` behind.
-        created = re.before(r"\bnew\s*$", code, begins)
+        # In a place of the program's own, that place goes with it.
+        created = re.before(_NEW_AHEAD, code, begins)
         if created is not None and not match.group(1):
             begins = created.start()
         found.append(statement[begins: close + 1])
@@ -19705,7 +23314,8 @@ def _innermost_first(calls: "list[str]", throwing: "set[str]") -> "list[str]":
             ahead = _innermost_first(on, throwing)
             inside = call.rstrip()[final[2] + 1: -1]
         else:
-            opening = call.find("(")
+            placed = _NEW_IN_A_PLACE.match(call)
+            opening = call.find("(") if placed is None else placed.end() - 1
             inside = call[opening + 1: -1] if opening >= 0 else ""
         nested = _throwing_calls(inside, throwing) if inside.strip() else []
         within = _innermost_first(nested, throwing)
@@ -19802,7 +23412,9 @@ def _result_of_the_overload(owner: "str | None", name: str, call: str) -> "str |
 
 
 def _call_result_type(call: str, throwing: "set[str]") -> str:
-    created = re.match(r"\s*new\s+([A-Za-z_]\w*)\s*\(", call)
+    created = re.match(
+        r"\s*new\s+([A-Za-z_]\w*)\s*\(", call
+    ) or _NEW_IN_A_PLACE.match(call)
     if created is not None:
         return f"{created.group(1)} *"
     called, indexed = _LIFT_OPERATORS[0]
@@ -19829,7 +23441,7 @@ def _call_result_type(call: str, throwing: "set[str]") -> str:
             answered = _METHOD_RESULT_TYPES.get((held, final[1]))
             if answered is not None:
                 return answered
-        return _CALL_RESULT_TYPES.get(final[1], "long")
+        return _CALL_RESULT_TYPES.get(final[1], _as_wide_as_a_pointer())
     name = head.replace("->", ".").split(".")[-1].split("::")[-1].strip()
     flat = head.replace("->", ".")
     if "." in flat:
@@ -19851,7 +23463,11 @@ def _call_result_type(call: str, throwing: "set[str]") -> str:
             answered = _result_through_the_bases(held, name, call)
             if answered is not None:
                 return answered
-    elif _LIFT_OWNER[0] is not None and "::" not in head:
+    elif (
+        _LIFT_OWNER[0] is not None
+        and "::" not in head
+        and not _means_the_outside(_LIFT_OWNER[0], name)
+    ):
         answered = _result_through_the_bases(_LIFT_OWNER[0], name, call)
         if answered is not None:
             return answered
@@ -19859,7 +23475,7 @@ def _call_result_type(call: str, throwing: "set[str]") -> str:
         answered = _result_of_the_overload(None, name, call)
         if answered is not None:
             return answered
-    return _CALL_RESULT_TYPES.get(name, "long")
+    return _CALL_RESULT_TYPES.get(name, _as_wide_as_a_pointer())
 
 
 #: What each call lifted so far in the function being rewritten is held as,
@@ -19953,7 +23569,16 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
         same = [p for p in overloaded[name] if _arity(p) == arity]
         if len(same) == 1:
             return str(arity)
-        return f"{arity}__" + "_".join(_parameter_types(parameters))
+        types = _parameter_types(parameters)
+        plain = f"{arity}__" + "_".join(types)
+        if sum(_parameter_types(p) == types for p in same) == 1:
+            return plain
+        # `f(const T &)` beside `f(T &&)`, `g(int *)` beside `g(const int *)`:
+        # the same types, told apart by how each is taken.
+        return plain + "__" + "".join(
+            kind + ("c" if fixed else "")
+            for kind, fixed in map(_how_it_is_taken, _split_arguments(parameters))
+        )
 
     for name, spelled in overloaded.items():
         seen = [suffix_of(name, parameters) for parameters in spelled]
@@ -20002,6 +23627,7 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
             one.group(1)
             for one in re.finditer(r"(?<![.\w>~])([A-Za-z_]\w*)\s*\(", inner)
             if one.group(1) in overloaded
+            and not _means_the_outside(head.group(2), one.group(1))
         }
         if named:
             members.append((head.end(), shut, named))
@@ -20038,11 +23664,31 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
         given = _call_arguments(whole, match.end() - 1)
         arity = len(given)
         same = [p for p in overloaded[name] if _arity(p) == arity]
-        if not same:
+        #: What each that may leave some out is handed for those.
+        left_out = {}
+        for order, parameters in enumerate(overloaded[name]):
+            values = _SHARED_DEFAULTS.get((name, order), [])
+            if _arity(parameters) == len(values) > arity and all(values[arity:]):
+                left_out[parameters] = values[arity:]
+        if not same and not left_out:
             return None
-        if len(same) == 1:
-            return f"{name}__{arity}("
+
+        def meant(parameters: str) -> str:
+            called = f"{name}__{suffix_of(name, parameters)}("
+            if parameters in left_out:
+                handed.append((match.end() - 1, left_out[parameters]))
+            return called
+
+        if len(same) + len(left_out) == 1:
+            return meant([*same, *left_out][0])
         wanted = [_deduced_type(value, whole, match.start()) for value in given]
+        ranked = _ranked_by_each_argument(
+            [*same, *left_out], given, wanted, whole, match.start(), above
+        )
+        if ranked is not None:
+            return meant(ranked)
+        if left_out:
+            wanted = [None]
         if any(item is None for item in wanted):
             raise CppTranslationError(
                 filename,
@@ -20090,7 +23736,252 @@ def _mangle_overloaded_functions(text: str, filename: str) -> str:
     # where it was declared, and handed one stretch of code at a time it was
     # looking in a fragment. A call whose line held a string literal saw no
     # declarations at all, and the overload could not be told apart.
-    return _sub_code(_A_CALL, text, rename)
+    handed: "list[tuple[int, list[str]]]" = []
+    asked = text
+    named = _sub_code(_A_CALL, text, rename)
+    if not handed:
+        return named
+    # The arguments the chosen ones were left, at the end of each call. The
+    # names were put in without moving an argument, so each call is found by
+    # which of the parentheses it opens.
+    order = {
+        at: count for count, at in enumerate(
+            index for index, char in enumerate(_without_literals(asked)) if char == "("
+        )
+    }
+    places = [
+        index for index, char in enumerate(_without_literals(named)) if char == "("
+    ]
+    for at, values in sorted(handed, reverse=True):
+        opening = places[order[at]]
+        shut = _closing_paren(named, opening)
+        ahead = ", " if named[opening + 1: shut].strip() else ""
+        named = named[:shut] + ahead + ", ".join(values) + named[shut:]
+    return named
+
+
+def _how_it_is_taken(parameter: str) -> "tuple[str, bool]":
+    """How a parameter takes its argument: `r` for `&&`, `l` for `&`, `v` by
+    value; and whether what it refers or points to is const."""
+
+    outside = _outside_angles(parameter)
+    kind = "r" if "&&" in outside else "l" if "&" in outside else "v"
+    ahead = outside.split("*")[0] if "*" in outside else outside
+    fixed = (kind != "v" or "*" in outside) and re.search(r"\bconst\b", ahead) is not None
+    return kind, fixed
+
+
+#: Where a conversion ranks: none, a promotion, a standard conversion, one
+#: through a class. A step up to a base and the like fall in between.
+_SAME, _PROMOTED, _CONVERTED, _THROUGH_A_CLASS = 0.0, 1.0, 2.0, 4.0
+
+
+def _ranked_by_each_argument(
+    candidates: "list[str]",
+    given: "list[str]",
+    wanted: "list[str | None]",
+    text: str,
+    at: int,
+    above: "dict[str, list[str]]",
+) -> "str | None":
+    """The parameter list C++ picks, or None where this cannot say.
+
+    One is better than another when no argument fits it worse and some
+    argument fits it better, which is not the same as the smaller sum.
+    """
+
+    if any(item is None for item in wanted):
+        # One nothing here can read decides nothing where every candidate
+        # takes it alike.
+        unread = [index for index, item in enumerate(wanted) if item is None]
+        for index in unread:
+            if len({
+                (_parameter_types(p)[index: index + 1] or [""])[0]
+                + "".join(map(str, _how_it_is_taken(_split_arguments(p)[index])))
+                for p in candidates
+            }) != 1:
+                return None
+    code = _without_literals(text)
+    fits: "list[tuple[list[float], str]]" = []
+    for parameters in candidates:
+        written = _split_arguments(parameters)
+        ranks: "list[float]" = []
+        for index, value in enumerate(given):
+            if wanted[index] is None:
+                ranks.append(_SAME)
+                continue
+            ranked = _rank_of_a_conversion(
+                value.strip(), wanted[index], _parameter_types(parameters)[index],
+                written[index], text, code, at, above,
+            )
+            if ranked is None:
+                break
+            ranks.append(ranked)
+        else:
+            fits.append((ranks, parameters))
+    best = [
+        parameters
+        for ranks, parameters in fits
+        if all(
+            other is ranks
+            or (
+                all(mine <= theirs for mine, theirs in zip(ranks, other))
+                and any(mine < theirs for mine, theirs in zip(ranks, other))
+            )
+            for other, _parameters in fits
+        )
+    ]
+    return best[0] if len(best) == 1 else None
+
+
+def _rank_of_a_conversion(
+    value: str,
+    given: str,
+    declared: str,
+    written: str,
+    text: str,
+    code: str,
+    at: int,
+    above: "dict[str, list[str]]",
+) -> "float | None":
+    """How far an argument is from a parameter, or None where it cannot go."""
+
+    kind, fixed = _how_it_is_taken(written)
+    held = _type_code(_alias_read_through(given))
+    if getattr(given, "answers_a_reference", False) and held.endswith("_p"):
+        held = held[:-2]
+    while value.startswith("(") and _closing_paren(value, 0) == len(value) - 1:
+        value = value[1:-1].strip()
+    value = "nullptr" if re.fullmatch(r"\(\s*void\s*\*\s*\)\s*0", value) else value
+    declared = _type_code(_alias_read_through(declared.replace("_p", " *").replace("_", " "))) if (
+        declared in _UNIT_TYPEDEFS
+    ) else declared
+    # An object with a name is what a `T &` binds to; anything made for the
+    # call - an answer, a sum, what `std::move` hands over - is not.
+    taken = value.startswith(_TAKEN)
+    named = not taken and not value.startswith(_OUR_NAMES_BEGIN) and (
+        value.isidentifier() and value not in ("nullptr", "true", "false", "this", "NULL")
+        and value not in (_ENUMERATORS or {})
+        or value.startswith("*")
+        or re.search(r"(?:\]|(?:\.|->)\s*[A-Za-z_]\w*)$", value) is not None
+        and _arithmetic_sides(value) is None
+        or getattr(given, "answers_a_reference", False)
+    )
+    const = points_at_const = None
+    if fixed or kind == "l" or "*" in given:
+        const, points_at_const, _spelled = _how_it_is_held(value, code, at)
+        if const is None and re.match(r"const\b", given) and "*" not in given:
+            const = True
+        if points_at_const is None:
+            points_at_const = re.match(r"const\b", given) is not None
+    pointer = declared.endswith("_p")
+    if kind == "r" and named:
+        return None
+    if kind == "l" and not fixed and (not named or const):
+        return None
+    # Between two that take the same type: an `&&` over a `const &` for what
+    # was made for the call, and the one that adds no `const`.
+    finer = 0.0
+    if kind == "l" and fixed and (not named or not const):
+        finer = 0.01
+    null = value in ("nullptr", "NULL") or value == "0"
+    if declared == held and not (null and value != "0"):
+        if pointer and not fixed and points_at_const and kind == "v":
+            return None
+        return _SAME + finer + (0.01 if pointer and fixed and not points_at_const else 0.0)
+    if null and pointer:
+        return _CONVERTED + finer
+    if value == "nullptr":
+        return _SAME if declared == "nullptr_t" else None
+    if kind == "l" and not fixed and not _steps_up(declared, held, above):
+        return None
+    stepped = _steps_up(declared, held, above)
+    if stepped:
+        return _CONVERTED + stepped / 100 + finer
+    arithmetic = (*_INTEGRAL_CODES, "float", "double", "long_double")
+    truth = declared in ("bool", "_Bool")
+    if held.endswith("_p"):
+        if declared == "void_p":
+            return None if points_at_const and not fixed else _CONVERTED + 0.5 + finer
+        if truth:
+            return _CONVERTED + 0.6 + finer
+    source = "int" if held in (set(_ENUMERATORS.values()) if _ENUMERATORS else ()) else held
+    if source in arithmetic and declared in arithmetic:
+        if (declared == "int" and (
+            source != held or source in (
+                "char", "short", "signed_char", "unsigned_char", "unsigned_short", "bool", "_Bool"
+            )
+        )) or (declared, source) == ("double", "float"):
+            return _PROMOTED + finer
+        if {declared, source} == {"bool", "_Bool"}:
+            return _SAME + finer
+        return _CONVERTED + finer
+    # Through a class: a constructor of what is wanted, or a conversion the
+    # argument's own class declares.
+    if _class_body_of(text, declared) is not None and held in _converts_from(declared, text, arithmetic):
+        return _THROUGH_A_CLASS + finer
+    if _class_body_of(text, held) is not None:
+        answers = _converts_to(held, text)
+        if declared in answers:
+            return _THROUGH_A_CLASS + finer
+        if declared in arithmetic and any(one in arithmetic for one in answers):
+            return _THROUGH_A_CLASS + 0.5 + finer
+    return None
+
+
+def _steps_up(base: str, derived: str, above: "dict[str, list[str]]") -> int:
+    """How many classes above `derived` the class `base` is, or 0."""
+
+    if base.endswith("_p") and derived.endswith("_p"):
+        base, derived = base[:-2], derived[:-2]
+    level, step = {derived}, 0
+    while level and step < 32:
+        level = {over for one in level for over in above.get(one, ())}
+        step += 1
+        if base in level:
+            return step
+    return 0
+
+
+def _converts_from(owner: str, text: str, arithmetic: "tuple[str, ...]") -> "set[str]":
+    """What one argument a constructor of `owner` takes, that is no `explicit` one."""
+
+    head = _class_body_of(text, owner)
+    body = _bodies_blanked(_without_literals(text[head.end(): _matching(text, head.end() - 1) - 1]))
+    found: "set[str]" = set()
+    for one in re.finditer(rf"(?<![\w~.>])(explicit\s+)?{re.escape(owner)}\s*\(([^()]*)\)", body):
+        listed = [part for part in _split_arguments(one.group(2)) if part.strip()]
+        if one.group(1) or not listed or any("=" not in part for part in listed[1:]):
+            continue
+        kind = _parameter_types(listed[0].split("=")[0])[0]
+        found.add(kind)
+        if kind in arithmetic:
+            found.update(arithmetic)
+    found.discard(owner)
+    return found
+
+
+def _converts_to(owner: str, text: str) -> "set[str]":
+    """What `operator T()` of a class, and of those above it, makes of it."""
+
+    found: "set[str]" = set()
+    waiting, seen = [owner], set()
+    while waiting:
+        name = waiting.pop()
+        head = _class_body_of(text, name) if name not in seen else None
+        seen.add(name)
+        if head is None:
+            continue
+        waiting.extend(_bases_of(head))
+        body = _bodies_blanked(_without_literals(text[head.end(): _matching(text, head.end() - 1) - 1]))
+        for one in re.finditer(r"(explicit\s+)?\boperator\s+([A-Za-z_][\w\s]*?(?:\s*[*&])*)\s*\(\s*\)", body):
+            if one.group(1) is None:
+                found.add(_type_code(one.group(2)))
+    return found
+
+
+#: What begins the name of everything this translator gives a name to.
+_OUR_NAMES_BEGIN = "__py2bin_"
 
 
 #: A call: a name and the parenthesis that opens its arguments. Not after a
@@ -21025,6 +24916,10 @@ _A_MOVE = re.compile(
 )
 
 
+#: What <algorithm> here calls the `std::move` that takes a range.
+_A_RANGE_MOVED = "__py2bin_move_range"
+
+
 #: A name, or a member reached through one: what needs no parentheses.
 _A_PLAIN_NAME = re.compile(
     r"^[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*$"
@@ -21036,7 +24931,9 @@ _A_PLAIN_NAME = re.compile(
 #: name this file declares or a word that begins one: `f(a && b)` is written
 #: exactly the same way and is two operands, not a declaration.
 _RVALUE_PARAMETER = re.compile(
-    r"(?<=[(,])(\s*(?:const\s+)?([A-Za-z_]\w*)\s*)&&(\s*[A-Za-z_]\w*\s*)(?=[,)])"
+    # And one to a pointer: `const char *&&a`, which is what a forwarded
+    # literal is taken as.
+    r"(?<=[(,])(\s*(?:const\s+)?([A-Za-z_]\w*)\s*(?:\*\s*)*)&&(\s*[A-Za-z_]\w*\s*)(?=[,)])"
 )
 
 
@@ -21060,23 +24957,219 @@ def _rvalue_references_to_references(text: str) -> str:
             return match.group(0)
         return f"{match.group(1)}&{match.group(3)}"
 
-    return _map_code(text, lambda part: _RVALUE_PARAMETER.sub(written, part))
+    text = _map_code(text, lambda part: _RVALUE_PARAMETER.sub(written, part))
+    text = _sub_code(_RVALUE_LOCAL, text, _a_name_for_an_answer)
+    while "\x00drop" in text:
+        # What followed the `=` is written already, in front of the name.
+        at = text.index("\x00drop")
+        end = _statement_end(_without_literals(text), at + len("\x00drop"))
+        text = text[:at] + text[end:]
+    return text
+
+
+#: `Num &&r = ` as a statement or in a loop's head.
+_RVALUE_LOCAL = re.compile(
+    r"(?<=[;{}(])(\s*(?:(?:const|unsigned|signed|long|short|struct)\s+)*([A-Za-z_]\w*)"
+    r"\s*(?:\*\s*)*)&&\s*([A-Za-z_]\w*)\s*=(?!=)"
+)
+
+
+def _a_name_for_an_answer(match: "re.Match[str]", whole: str) -> "str | None":
+    """`Num &&r = make();` as `Num &r = make();`, and `int &&n = 7;` as `int n = 7;`.
+
+    What is named lives as long as the name. An object a call answers is
+    given a place of its own already, and is named there; a number is one the
+    name holds itself - unless what is named is something that has a place,
+    which is then what the name is another name for.
+    """
+
+    spelled, named, name = match.groups()
+    if named not in _CLASS_NAMES and named not in _TYPE_WORDS:
+        return None
+    end = _statement_end(match.string, match.end())
+    value = whole[match.end(): end].strip() if end > 0 else ""
+    if not value or _A_PLAIN_NAME.match(value):
+        return f"{spelled}&{name} ="
+    answered = _deduced_type(value, whole, match.start())
+    if named in _CLASS_NAMES and "*" not in spelled:
+        if answered is None or "&" in answered:
+            return f"{spelled}&{name} ="
+        if _no_const(answered, " ").replace("struct ", "").strip() != named:
+            # Another class, which this one is a base of: named, not copied.
+            return f"{'' if 'const' in spelled else ' const '}{spelled.strip()} &{name} ="
+        if match.string[: match.start()].rstrip().endswith("("):
+            return f" const {spelled.strip()} &{name} ="
+        return f"{spelled}{name}__py2bin_held = {value}; {spelled.strip()} &{name} = {name}__py2bin_held\x00drop"
+    if named in _TYPE_WORDS or "*" in spelled:
+        if re.fullmatch(r"[-+]?[\d.]\S*|\"[^\"]*\"|'[^']*'|true|false|nullptr", value) or (
+            _has_a_loose_operator(match.string[match.end(): end])
+        ) or (value.endswith(")") and answered is not None and "&" not in answered):
+            return f"{spelled}{name} ="
+    return f"{spelled}&{name} ="
 
 
 #: The words that can stand in front of a call without declaring it.
 _WITHOUT_RETURNS = re.compile(r"\b(?:return|else|throw|co_return|case|new|delete)\b")
 
 
-def _strip_moves(text: str) -> str:
-    """`std::move(v)` becomes `(v)`.
+#: What is moved, where moving it could be told from leaving it alone: a
+#: name, a member, an element, or what a pointer reaches.
+_AN_OBJECT_MOVED = re.compile(
+    r"\*?\s*(?:this\s*->\s*)?[A-Za-z_]\w*"
+    r"(?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[[^\[\]]*\]|\s*\(\s*\))*"
+)
 
-    A move is permission to take what an object holds rather than copy it,
-    which is worth having when the copy is expensive. This subset has no
-    move constructor and no rvalue reference, so every one of these is a
-    copy - which is what the program would have done had it not asked, and
-    is right, only slower. Taken out here rather than declared as a
-    function, because a function answering `T &&` is a type the rest of
-    this does not have.
+
+def _worth_taking(moved: str, text: str, at: int) -> bool:
+    """Whether `std::move(moved)` has to say so to the passes below.
+
+    A number moved is a number copied, and so is a pointer. A call's answer
+    is a temporary, which is taken from whether anybody says so or not. And
+    a const object cannot be taken from: moving one is the copy.
+    """
+
+    if moved == "*this" or _AN_OBJECT_MOVED.fullmatch(moved) is None:
+        return False
+    fixed, _reached, spelled = _how_it_is_held(moved, _without_literals(text), at)
+    if fixed:
+        return False
+    if spelled is None:
+        return True
+    return not _moves_nothing(spelled)
+
+
+def _moves_nothing(spelled: str) -> bool:
+    """Whether a move of one of these is the copy: a number, or a pointer."""
+
+    plain = re.sub(r"\b(?:const|volatile|static)\b|&", " ", spelled).strip()
+    return "*" in _outside_angles(plain) or all(
+        word in _TYPE_WORDS for word in plain.split()
+    )
+
+
+def _named_in_full(spelled: str, text: str) -> str:
+    """What a name a class or the file gives a type stands for.
+
+    `using Handler = std::function<void(int)>;` inside a class: a function
+    written at the top of the file cannot say `Handler`.
+    """
+
+    for _step in range(4):
+        name = spelled.strip()
+        if not name.isidentifier() or name in _CLASS_NAMES or name in _TYPE_WORDS:
+            return spelled
+        found = re.search(
+            rf"(?<![.\w>])(?:using\s+{re.escape(name)}\s*=\s*([^;{{}}]+)"
+            rf"|typedef\s+([^;{{}}]*[\w>*&\s])(?<![\w]){re.escape(name)})\s*;",
+            text,
+        )
+        if found is None:
+            return spelled
+        spelled = re.sub(
+            r"^\s*(?:struct|class)\s+", "", (found.group(1) or found.group(2)).strip()
+        )
+    return spelled
+
+
+def _only_data(spelled: str, text: str, seen: "tuple[str, ...]" = ()) -> bool:
+    """Whether that is a struct of numbers and pointers and nothing more.
+
+    A move of one is the copy, as it is for a number.
+    """
+
+    name = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", spelled).strip()
+    if not name.isidentifier() or name in seen:
+        return False
+    head = re.search(
+        rf"(?<![.\w>])(?:struct|class)\s+{re.escape(name)}\s*\{{([^{{}}()]*)\}}", text
+    )
+    if head is None:
+        return False
+    for member in head.group(1).split(";"):
+        member = re.sub(r"\b(?:public|private|protected)\s*:", " ", member)
+        typed = re.match(
+            r"\s*((?:(?:const|unsigned|signed|long|short|struct)\s+)*[A-Za-z_]\w*)"
+            r"\s*([*]*)", member.partition("=")[0],
+        )
+        if not member.strip():
+            continue
+        if typed is None or "&" in member or "<" in member:
+            return False
+        if not typed.group(2) and not _moves_nothing(typed.group(1)) and not _only_data(
+            typed.group(1), text, (*seen, name)
+        ):
+            return False
+    return True
+
+
+_A_CAST_TO_TAKE = re.compile(r"(?<![.\w>])static_cast\s*<[^;{}()<>]*&&\s*>\s*\(")
+
+
+def _a_value_called(word: str, text: str, at: int) -> bool:
+    """Whether `word`, called at `at`, is a variable or a member in scope there.
+
+    `auto move = [&](int by) { x += by; };` and then `move(3)` is a call on
+    the lambda, whatever `using namespace std;` would have found further out.
+    Taken for the standard one it was only the 3, and nothing was called.
+    """
+
+    declared = re.compile(
+        rf"[\w>*&]\s+[*&]*{word}\s*(?:[=;,)\[]|\{{|:(?!:))"
+    )
+    for visible, here in _where_a_name_is_looked_up(text, at):
+        if declared.search(_WITHOUT_RETURNS.sub(" ", visible[:here])):
+            return True
+    owner = _enclosing_class(text, at)
+    for head in _CLASS_HEAD.finditer(text) if owner is not None else ():
+        if head.group(2) == owner:
+            # Wherever in the class it is written: a method is read as though
+            # it stood below every member.
+            body = text[head.end(): _matching(text, head.end() - 1) - 1]
+            return declared.search(_at_its_own_level(body)) is not None
+    return False
+
+
+def _with_the_hand_over(text: str, kinds: "Iterable[str]" = ()) -> str:
+    """`text` with the function `std::move` is written as defined in it.
+
+    One for each of `kinds`, where the templates have been written out.
+    """
+
+    if kinds:
+        code = _without_literals(text)
+        for kind in kinds:
+            name = f"{_TAKEN}__{kind}"
+            if re.search(rf"&\s*{name}\s*\([^()]*\)\s*\{{", code):
+                continue
+            head = next((h for h in _CLASS_HEAD.finditer(code) if h.group(2) == kind), None)
+            if head is None:
+                continue
+            after = code.find(";", _matching(code, head.end() - 1)) + 1
+            text = (
+                f"{text[:after]}\nstatic {kind} &{name}({kind} &__taken) "
+                f"{{ return __taken; }}\n{text[after:]}"
+            )
+            code = _without_literals(text)
+        return text
+    if _TAKEN_TEMPLATE in text:
+        return text
+    first = re.search(r"(?m)^[ \t]*(?=[A-Za-z_])", _without_literals(text))
+    start = first.end() if first is not None else 0
+    return text[:start] + _TAKEN_TEMPLATE + text[start:]
+
+
+def _strip_moves(text: str) -> str:
+    """`std::move(v)` becomes `v`, said to be free to take from.
+
+    A move is permission to take what an object holds rather than copy it.
+    What is asked is only settled where a copy would be made, and which
+    place that is - a parameter taken by value, an element a container
+    builds, a member - is plain in the C and hard to read here. So the
+    permission is carried down to it: a function that answers its argument
+    by reference, which every pass below reads as the call it is. The C
+    stage asks, of each copy, whether what it copies from came through one,
+    and moves where the class has a move. Where nothing can turn on it the
+    move is taken out here, as `std::forward` is.
     """
 
     # Without the qualifier too, where the file has said `using namespace
@@ -21085,6 +25178,8 @@ def _strip_moves(text: str) -> str:
     # call to a function nothing declares - whose answer had no type, so the
     # constructor it was handed to could not be chosen.
     pattern = _A_MOVE
+    # `static_cast<T &&>(x)` is what `std::move` is defined as.
+    text = _map_code(text, lambda part: _A_CAST_TO_TAKE.sub("std::move(", part))
     bare = _without_literals(text)
     if re.search(r"\busing\s+namespace\s+std\s*;", bare):
         unqualified = [
@@ -21100,21 +25195,39 @@ def _strip_moves(text: str) -> str:
                 r"\s*(?:<[^<>;{}]*>\s*)?\("
             )
     searched = 0
+    marked = False
     while True:
         bare = _without_literals(text)
         found = pattern.search(bare, searched)
-        if found is None:
-            return text
-        close = _closing_paren(bare, found.end() - 1)
-        if close < 0:
-            return text
+        close = _closing_paren(bare, found.end() - 1) if found is not None else -1
+        if found is None or close < 0:
+            if not marked:
+                return text
+            # In front of the first thing the file declares, on its line: a
+            # line of its own would put every one after it a line further on
+            # than the file has it.
+            first = re.search(r"(?m)^[ \t]*(?=[A-Za-z_])", bare)
+            start = first.end() if first is not None else 0
+            return text[:start] + _TAKEN_TEMPLATE + text[start:]
         inside = text[found.end(): close]
+        bare_word = re.match(r"(?:move|forward)\b", found.group(0))
+        if bare_word is not None and _a_value_called(
+            bare_word.group(0), text, found.start()
+        ):
+            searched = found.end()
+            continue
+        if len(_split_arguments(inside)) == 3 and "move" in found.group(0) and (
+            _A_RANGE_MOVED in text
+        ):
+            text = text[:found.start()] + _A_RANGE_MOVED + text[found.end() - 1:]
+            continue
         if len(_split_arguments(inside)) != 1:
             # `std::move(first, last, out)` is <algorithm>'s, which moves a
             # range: three arguments, and nothing like the cast. With the
             # name taken off it was `(first, last, out)` - a comma expression
-            # that does nothing, where the program had asked for a copy. Left
-            # as the call it is, which is refused by name if nothing has it.
+            # that does nothing, where the program had asked for a copy. The
+            # header's own name for it above, where the header is here; left
+            # as the call it is otherwise, and refused by name.
             searched = found.end()
             continue
         # Parenthesised only where it has to be. A name is one already, and
@@ -21125,6 +25238,9 @@ def _strip_moves(text: str) -> str:
             if _A_PLAIN_NAME.match(inside.strip())
             else f"({inside})"
         )
+        if "move" in found.group(0) and _worth_taking(inside.strip(), text, found.start()):
+            kept = f"{_TAKEN}({inside.strip()})"
+            marked = True
         text = text[:found.start()] + kept + text[close + 1:]
 
 
@@ -21427,6 +25543,20 @@ def _held_at_the_front(
     return "1"
 
 
+def _same_spelled_type(one: str, other: str) -> bool:
+    """Whether two types are one, a template spelled or already named."""
+
+    def named(spelled: str) -> str:
+        shaped = re.match(r"^([A-Za-z_]\w*)<(.*)>$", spelled)
+        if shaped is None:
+            return spelled
+        return _instantiated_name(
+            shaped.group(1), _split_template_arguments(shaped.group(2))
+        )
+
+    return named(one) == named(other)
+
+
 def _rewrite_if_constexpr(text: str, filename: str) -> str:
     """Keep the arm `if constexpr` chooses and remove the other.
 
@@ -21462,6 +25592,29 @@ def _rewrite_if_constexpr(text: str, filename: str) -> str:
         # And of a holder made from a holder of another class: whether the
         # one is where the other starts, so that a pointer to either is a
         # pointer to both. Where it is not, that is said here.
+        # And of what `emplace` is handed: whether it is one element, which
+        # is looked for before anything is built.
+        condition = re.sub(
+            r"\b__py2bin_is_one_of\s*\(([^()]*)\)",
+            lambda asked: "1" if len(
+                parts := [
+                    re.sub(r"\b(?:const|volatile|struct)\b|&|\s", "", one)
+                    for one in _split_template_arguments(asked.group(1))
+                ]
+            ) == 2 and _same_spelled_type(*parts) else "0",
+            condition,
+        )
+        # And whether it is a key and what goes with it.
+        condition = re.sub(
+            r"\b__py2bin_begins_with\s*\(([^()]*)\)",
+            lambda asked: "1" if len(
+                parts := [
+                    re.sub(r"\b(?:const|volatile|struct)\b|&|\s", "", one)
+                    for one in _split_template_arguments(asked.group(1))
+                ]
+            ) == 3 and _same_spelled_type(*parts[:2]) else "0",
+            condition,
+        )
         condition = re.sub(
             r"\b__py2bin_held_at_the_front\s*\(([^(),]*),([^(),]*)\)",
             lambda asked: _held_at_the_front(
@@ -22075,9 +26228,13 @@ def _rewrite_variant_alternatives(text: str) -> str:
         if closing < 0:
             continue
         inside = text[found.end(): closing].strip()
-        declared = re.search(
-            rf"(?<![.\w>])variant\s*<([^<>]*)>\s*{re.escape(inside)}\b", bare
-        )
+        # The nearest above: a `v` in another block is another variant.
+        declared = None
+        for declared in re.finditer(
+            rf"(?<![.\w>])variant\s*<([^<>]*)>\s*[&*]?\s*{re.escape(inside)}\b",
+            bare[: found.start()],
+        ):
+            pass
         if declared is None:
             continue
         alternatives = [
@@ -22091,7 +26248,7 @@ def _rewrite_variant_alternatives(text: str) -> str:
         out.append(
             f"(({inside}).__tag == {where})"
             if found.group(1) == "holds_alternative"
-            else f"({inside}).__{where}"
+            else f"({inside}).__unbuilt_{where}"
         )
         at = closing + 1
     out.append(text[at:])
@@ -22592,7 +26749,7 @@ def _rewrite_tuple_get(text: str) -> str:
     not this.
     """
 
-    if not re.search(r"(?<![.\w>])(?:class|struct)\s+tuple\b", text):
+    if not re.search(r"(?<![.\w>])(?:class|struct)\s+(?:tuple|variant)\b", text):
         return text
     out: "list[str]" = []
     at = 0
@@ -22610,6 +26767,8 @@ def _rewrite_tuple_get(text: str) -> str:
         held = _deduced_type(inside, text, found.start()) or ""
         if re.match(r"\s*(?:const\s+)?pair(?:\b|__)", held) and found.group(1) in ("0", "1"):
             out.append(f"({inside}).{'first' if found.group(1) == '0' else 'second'}")
+        elif re.match(r"\s*(?:const\s+)?variant(?:\b|__)", held):
+            out.append(f"({inside}).{_UNBUILT}{found.group(1)}")
         else:
             out.append(f"({inside}).__{found.group(1)}")
         at = closing + 1
@@ -22720,6 +26879,15 @@ def _takes_insert(text: str, name: str) -> bool:
     return False
 
 
+def _takes_characters(text: str, name: str) -> bool:
+    """Whether that class is built from the characters of a literal."""
+
+    return any(
+        len(one) == 1 and re.match(r"\s*const\s+(?:char|wchar_t)\s*\*", one[0])
+        for one in _parameter_lists(text, name, name)
+    )
+
+
 def _takes_push_back(text: str, name: str) -> bool:
     """Whether that class declares `push_back`, so a list can fill it."""
 
@@ -22734,6 +26902,83 @@ def _takes_push_back(text: str, name: str) -> bool:
             re.search(r"(?<![.\w>])push_back\s*\(", text[head.end(): closing - 1])
         )
     return False
+
+
+def _filled_from_a_list(
+    text: str, held: str, named: str, values: "list[str]"
+) -> str:
+    """`held named{values};` for a container that takes `push_back`.
+
+    Room for exactly as many first, where the container has room to speak
+    of, which is how much C++ takes. And the elements of a list are objects
+    of their own, laid out in an array and copied out of it, which a class
+    the program wrote may say something about: those are written out so.
+    """
+
+    room = (
+        f"{named}.reserve({len(values)}); "
+        if values and _parameter_lists(text, held, "reserve")
+        else ""
+    )
+    kinds = {
+        re.sub(r"\bconst\b|&|[A-Za-z_]\w*\s*$", " ", one[0]).strip()
+        for one in _parameter_lists(text, held, "push_back")
+        if len(one) == 1
+    }
+    kind = next(iter(kinds)) if len(kinds) == 1 else ""
+    if (
+        re.fullmatch(r"[A-Za-z_]\w*", kind)
+        and kind not in _classes_shipped()
+        and not any(one.startswith("{") for one in values)
+        and any(head.group(2) == kind for head in _CLASS_HEAD.finditer(text))
+        and re.search(
+            rf"(?<![\w~:]){kind}\s*\(\s*(?:const\s+)?{kind}\s*&|~\s*{kind}\s*\(", text
+        )
+    ):
+        kept = f"__listed_{named}"
+        return (
+            f"{held} {named}; {room}{{ {kind} {kept}[{len(values)}] = "
+            f"{{{', '.join(values)}}}; for (int {kept}_at = 0; {kept}_at < "
+            f"{len(values)}; ++{kept}_at) {{ {named}.push_back({kept}[{kept}_at]); }} }}"
+        )
+    return f"{held} {named}; {room}" + " ".join(
+        f"{named}.push_back({one});" for one in values
+    )
+
+
+def _filled_by_inserting(
+    text: str, held: str, named: str, values: "list[str]"
+) -> "str | None":
+    """`held named{values};` for a container that takes `insert`.
+
+    A pair per entry is a map, and what the pair means is the value the key
+    stands for: `table[key] = value`, which is what a fresh map does with
+    that list. A plain value is a set's, and that is what `insert` takes.
+    """
+
+    filled = []
+    # Unless the container has no subscript to fill: a set of pairs is handed
+    # a pair per element, and each is an element - written as `s[5] = 5` it
+    # was indexed with what it holds. A map is told by `at`, which looks a
+    # key up: a set has no `at` - here or in C++ - though it has a positional
+    # `[]`.
+    keyed = bool(_parameter_lists(text, held, "at"))
+    for one in values:
+        if one.startswith("{") and one.endswith("}") and keyed:
+            parts = _split_arguments(one[1:-1])
+            if len(parts) != 2:
+                return None
+            filled.append(f"{named}[{parts[0].strip()}] = {parts[1].strip()};")
+        else:
+            filled.append(f"{named}.insert({one});")
+    if not filled:
+        return None
+    return f"{held} {named}; " + " ".join(filled)
+
+
+#: Whether a `static` container has been given what its braces list, by the
+#: container's name.
+_LISTED_SUFFIX = "__py2bin_listed"
 
 
 def _rewrite_list_initialisers(text: str) -> str:
@@ -22794,39 +27039,46 @@ def _rewrite_list_initialisers(text: str) -> str:
                 if one.strip()
             ]
             held, named = found.group(1), found.group(2)
-            if filling == "push_back":
-                written = f"{held} {named}; " + " ".join(
-                    f"{named}.push_back({one});" for one in values
+            # `static vector<int> seen{0};` in a function is filled on the
+            # first call, and is the same container on every one after it.
+            # Written without the word, it was a new one each time.
+            around = _enclosing_brace(bare, found.start())
+            once = (
+                "static " if around >= 0
+                and re.search(r"(?<!\w)static(?!\w)", bare[found.start(): found.start(1)])
+                and _opens_a_block(bare, around)
+                else ""
+            )
+            others = others and f" {once}{others.lstrip()}"
+            only = (
+                re.sub(
+                    r"\b(?:const|volatile|struct)\b|&", " ",
+                    _what_is_copied(_deduced_type(values[0], text, found.start()) or ""),
+                ).strip()
+                if len(values) == 1 and not values[0].startswith("{")
+                else ""
+            )
+            if only == held:
+                # `vector<int> kept{given};` - one value, and it is another
+                # of the same class: a copy of it, not a list holding it.
+                change = (
+                    found.start(), rest + 1, f"{once}{held} {named}({values[0]});{others}"
                 )
+                break
+            if filling == "push_back":
+                written = _filled_from_a_list(text, held, named, values)
             else:
-                # A pair per entry is a map, and what the pair means is the
-                # value the key stands for: `table[key] = value`, which is
-                # what a fresh map does with that list. A plain value is a
-                # set's, and that is what `insert` takes.
-                filled = []
-                # Unless the container has no subscript to fill: a set of
-                # pairs is handed a pair per element, and each is an element
-                # - written as `s[5] = 5` it was indexed with what it holds.
-                # A map is told by `at`, which looks a key up: a set has no
-                # `at` - here or in C++ - though it has a positional `[]`.
-                keyed = bool(_parameter_lists(text, held, "at"))
-                for one in values:
-                    if one.startswith("{") and one.endswith("}") and not keyed:
-                        filled.append(f"{named}.insert({one});")
-                        continue
-                    if one.startswith("{") and one.endswith("}"):
-                        parts = _split_arguments(one[1:-1])
-                        if len(parts) != 2:
-                            filled = []
-                            break
-                        filled.append(
-                            f"{named}[{parts[0].strip()}] = {parts[1].strip()};"
-                        )
-                    else:
-                        filled.append(f"{named}.insert({one});")
-                if not filled:
+                inserted = _filled_by_inserting(text, held, named, values)
+                if inserted is None:
                     continue
-                written = f"{held} {named}; " + " ".join(filled)
+                written = inserted
+            if once:
+                declared, fills = written.split(";", 1)
+                listed = f"{named}{_LISTED_SUFFIX}"
+                written = f"static {declared};" + (
+                    f" static int {listed} = 0; if (!{listed}) {{ {listed} = 1;{fills} }}"
+                    if fills.strip() else ""
+                )
             change = (found.start(), rest + 1, written + others)
             break
         if change is None:
@@ -22834,6 +27086,220 @@ def _rewrite_list_initialisers(text: str) -> str:
         start, end, written = change
         text = text[:start] + written + text[end:]
     return text
+
+
+#: `static int id = `, `static const char *name = `: a static of a type C has
+#: itself, given a value.
+_A_STATIC_VALUE = re.compile(
+    r"(?<![\w.>])static\s+((?:(?:const|volatile|unsigned|signed|long|short|struct|enum)\s+)*"
+    r"[A-Za-z_]\w*(?:\s+(?:const|int|long|double|char))*)"
+    r"(\s*(?:\*\s*(?:const\b\s*)?)*&?\s*)(?<![\w])([A-Za-z_]\w*)\s*=(?!=)"
+)
+
+
+#: `static Bag kept = ` or `static Bag kept(`: a static object given a value.
+_A_STATIC_OBJECT = re.compile(
+    r"(?<![\w.>])static\s+((?:const\s+)?([A-Za-z_]\w*))\s+([A-Za-z_]\w*)\s*(=(?!=)|\()"
+)
+
+#: The object itself, declared in the block that builds it.
+_ONCE_SUFFIX = "__py2bin_once"
+
+#: The statement that has the end of the program take it apart.
+_KEPT_SUFFIX = "__py2bin_kept"
+
+#: What a value is made of where nothing is run for it and no object is read.
+_NOTHING_TO_RUN = re.compile(
+    r"\b(?:true|false|nullptr|NULL)\b|\w*\"[^\"\n]*\"|\w*'[^'\n]*'|\b\d[\w.]*|[-+,.\s]"
+)
+
+
+def _static_objects_built_once(text: str) -> str:
+    """`static Bag kept = fill();` in a function, built the first time it is met.
+
+    Built in a block of its own that runs once, by whatever builds the same
+    declaration without `static`. Everything a value needs - the call it comes
+    from, what that is handed, an arm of a conditional - then runs once with
+    it, and the name the rest of the function uses is a reference to it.
+    """
+
+    bare = _without_literals(text)
+    classes: "set[str] | None" = None
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _A_STATIC_OBJECT.finditer(bare):
+        if classes is None:
+            classes = {head.group(2) for head in _CLASS_HEAD.finditer(text)}
+        spelled, held, _name, opened = found.groups()
+        if held == "auto" or held not in classes:
+            continue
+        end = _statement_end(bare, found.end() if opened == "=" else found.end() - 1)
+        if end < 0 or bare[end] != ";":
+            continue
+        written: "list[str]" = []
+        waiting = False
+        for part in _split_arguments(text[found.start(3): end]):
+            one = re.match(r"\s*([A-Za-z_]\w*)\s*(.*)$", part, re.S)
+            value = one.group(2).strip() if one is not None else "*"
+            blanked = _without_literals(value)
+            inside = value[1:].strip() if value.startswith("=") else value[1:-1].strip()
+            if value and (
+                value[0] not in "=(" or not inside
+                or value[0] == "(" and _closing_paren(blanked, 0) + 1 != len(value)
+            ):
+                # Something else under the same type: a pointer, an array.
+                written = []
+                break
+            name = one.group(1)
+            listed = inside.startswith("{")
+            if not _NOTHING_TO_RUN.sub("", re.sub(r"[{}]", "", inside) if listed else inside):
+                written.append(f"static {spelled} {name}{' ' if value else ''}{value};")
+                continue
+            waiting = True
+            room, kept = f"{name}{_ONCE_SUFFIX}", f"{name}{_BUILT_SUFFIX}"
+            written.append(
+                f"static {spelled} *{kept} = 0; if (!{kept}) {{ {spelled} {room} {value}; "
+                f"{room}{_KEPT_SUFFIX}; {kept} = &{room}; }} {spelled} &{name} = *{kept};"
+            )
+        if not waiting or not written:
+            continue
+        around = _enclosing_brace(bare, found.start())
+        if around < 0 or not _opens_a_block(bare, around):
+            continue
+        edits.append((found.start(), end + 1, " ".join(written)))
+    for start, end, made in reversed(edits):
+        text = text[:start] + made + text[end:]
+    return text
+
+
+def _statics_worked_out_once(text: str) -> str:
+    """`static int id = next();` in a function, worked out on its first call.
+
+    C gives a static its value before the program starts, and takes none it
+    would have to run something for. C++ works the value out when the
+    declaration is first reached, and never again: what keeps that is written
+    out beside it, as it is for an object with a constructor.
+    """
+
+    if "static" not in text:
+        return text
+    text = _static_objects_built_once(text)
+    bare = _without_literals(text)
+    classes: "set[str] | None" = None
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _A_STATIC_VALUE.finditer(bare):
+        end = _statement_end(bare, found.end())
+        if end < 0 or bare[end] != ";":
+            continue
+        around = -1
+        written: "list[str]" = []
+        spelled, reached, _name = found.groups()
+        if "auto" in spelled.split():
+            # Asked again once what the value answers is known.
+            continue
+        waiting = False
+        for part in _split_arguments(text[found.start(2): end]):
+            one = re.match(
+                r"\s*((?:\*\s*(?:const\b\s*)?)*&?)\s*([A-Za-z_]\w*)\s*(?:=(?!=)\s*(.*))?$",
+                part, re.S,
+            )
+            if one is None:
+                written = []
+                break
+            stars, name, value = one.groups()
+            if value is None or value.startswith("{"):
+                if value is not None:
+                    written = []
+                    break
+                written.append(f"static {spelled} {stars}{name};")
+                continue
+            if classes is None:
+                classes = {head.group(2) for head in _CLASS_HEAD.finditer(text)}
+            if "*" not in stars and spelled.split()[-1] in classes and "&" not in stars:
+                written = []
+                break
+            if around < 0:
+                around = _enclosing_brace(bare, found.start())
+                if around < 0 or not _opens_a_block(bare, around):
+                    written = []
+                    break
+            settled = "*" not in stars and "&" not in stars and re.match(
+                r"const\b(?!.*\b(?:double|float)\b)", spelled
+            ) is not None
+            if not _known_only_when_run(
+                value, text, bare, around, found.start(), settled
+            ):
+                written.append(f"static {spelled} {stars}{name} = {value.strip()};")
+                continue
+            waiting = True
+            if "&" in stars:
+                # A reference: the object it names is found once.
+                kept = f"{name}{_BUILT_SUFFIX}"
+                held = f"{spelled} *{stars.replace('&', '').strip()}"
+                written.append(
+                    f"static {held}{kept} = 0; if (!{kept}) {{ {kept} = &({value.strip()}); }} "
+                    f"{spelled} {stars}{name} = *{kept};"
+                )
+                continue
+            # What is worked out is stored, so nothing here is `const` to C:
+            # neither the value nor, last of all, the pointer.
+            plain = spelled if "*" in stars else _no_const(spelled, " ").strip()
+            stars = re.sub(r"\bconst\b\s*$", "", stars.strip())
+            guard = f"{name}{_BUILT_SUFFIX}"
+            written.append(
+                f"static {plain} {stars}{name}; static int {guard} = 0; "
+                f"if (!{guard}) {{ {name} = {value.strip()}; {guard} = 1; }}"
+            )
+        if waiting and written:
+            edits.append((found.start(), end + 1, " ".join(written)))
+    for start, end, made in reversed(edits):
+        text = text[:start] + made + text[end:]
+    return text
+
+
+def _known_only_when_run(
+    value: str, text: str, bare: str, around: int, at: int, settled: bool
+) -> bool:
+    """Whether a static's `value`, written at `at`, is one C cannot settle.
+
+    A call, a `new`, and what something this function declares holds, or
+    something outside it - unless that is a constant and the static is a
+    whole one itself, which is `settled`.
+    """
+
+    plain = _without_literals(value)
+    if re.search(r"(?<!\w)new(?!\w)", plain):
+        return True
+    for call in re.finditer(r"([A-Za-z_]\w*)\s*\(", plain):
+        name = call.group(1)
+        if name in _SETTLED_WHILE_COMPILING or name in _LEADS_A_TYPE or _names_a_type(name):
+            continue
+        if re.search(rf"(?m)^[ \t]*#[ \t]*define[ \t]+{re.escape(name)}\b", text):
+            continue
+        return True
+    for word in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)(?!\w|\s*\()", plain):
+        name = word.group(1)
+        if name in ("true", "false", "nullptr", "NULL", "sizeof", "const", "struct"):
+            continue
+        if name == "this":
+            return True
+        before = plain[: word.start()].rstrip()
+        own = re.search(rf"(?<![\w.>]){re.escape(name)}\s*[=;,\[({{]", bare[around:at])
+        if before.endswith("&") and not before.endswith("&&") and own is None and (
+            _enclosing_class(text, at) is None
+        ):
+            # Where something of the file's is, which never changes.
+            continue
+        held = _deduced_type(name, text, at)
+        if held is None or getattr(held, "array", 0) or _names_a_type(name):
+            continue
+        if re.match(r"\s*(?:const|constexpr)\b(?!.*\*\s*$)", str(held)):
+            # A whole constant of the file can still be one of the function's,
+            # which counts things and labels cases. Anywhere else C wants the
+            # number itself.
+            if own is None and settled:
+                continue
+        return True
+    return False
 
 
 #: `static_assert(cond, "why")` and its one-argument form.
@@ -22883,6 +27349,51 @@ def _check_static_asserts(
         if ends < len(bare) and bare[ends] == ";":
             ends += 1
         text = text[: found.start()] + text[ends:]
+    return text
+
+
+def _constants_ahead_of_copies(text: str) -> str:
+    """`static constexpr int n = 2; T a[n];` in a template, `n` before the copies.
+
+    The constant was taken out of the pattern and put in front of it, and the
+    copies are written in front of that. One that is only a number is put
+    ahead of the first of them that counts with it.
+    """
+
+    bare = _without_literals(text)
+    moved: "list[tuple[int, int, int]]" = []
+    for found in re.finditer(
+        rf"\benum\s+{_CONSTANT_ENUM}\w*\s*\{{\s*(\w+)\s*=\s*[-+*/%()\d\s]+\}}\s*;"
+        rf"(?:\s*typedef\s+enum\s+\w+\s+\w+\s*;)?",
+        bare,
+    ):
+        if _depth_at(bare, found.start()) != 0:
+            continue
+        used = re.search(rf"\[\s*{found.group(1)}\s*\]", bare[: found.start()])
+        if used is None:
+            continue
+        head = next(
+            (
+                one for one in _CLASS_HEAD.finditer(bare)
+                if one.end() <= used.start() < _matching(bare, one.end() - 1)
+                and _depth_at(bare, one.start()) == 0
+            ),
+            None,
+        )
+        if head is not None:
+            moved.append((found.start(), found.end(), head.start()))
+    while moved:
+        start, end, to = moved.pop()
+        taken = " ".join(text[start:end].split())
+        text = f"{text[:start]}{chr(10) * text.count(chr(10), start, end)}{text[end:]}"
+        text = f"{text[:to]}{taken} {text[to:]}"
+        # What is still to be moved stands ahead of this one, and what it
+        # moves ahead of is ahead of both.
+        shift = len(taken) + 1
+        moved = [
+            (one + shift, two + shift, three + (shift if three > to else 0))
+            for one, two, three in moved
+        ]
     return text
 
 
@@ -23394,7 +27905,6 @@ def _definitions(text: str) -> "tuple[tuple[str, str, str, int], ...]":
     return tuple(out)
 
 
-@functools.lru_cache(maxsize=64)
 def _marked(*what: object) -> int:
     """A number for the name of a temporary, read off where it is made.
 
@@ -23406,6 +27916,7 @@ def _marked(*what: object) -> int:
     return zlib.crc32(repr(what).encode())
 
 
+@functools.lru_cache(maxsize=64)
 def _without_literals(text: str) -> str:
     """The text with every literal blanked, for scanning rather than editing.
 
@@ -23532,7 +28043,14 @@ def _could_start_a_declaration(text: str, at: int) -> bool:
     cut = -1
     for char in ";,(){}\x00":
         cut = max(cut, text.rfind(char, cut + 1, at))
-    return all(word in _LEADS_A_TYPE for word in text[cut + 1: at].split())
+    between = text[cut + 1: at]
+    if ":" in between:
+        # `private: map<int, int> items;` - a label, and then a member.
+        between = _ACCESS_SAID.sub(" ", between)
+    return all(word in _LEADS_A_TYPE for word in between.split())
+
+
+_ACCESS_SAID = re.compile(r"\b(?:public|private|protected)\s*:(?!:)")
 
 
 def _this_qualified(
@@ -23594,10 +28112,52 @@ def _slot_key(method: "Method") -> "tuple[str, int]":
 
     C++ says a matching signature, and py2bin tells signatures apart by how
     many arguments they take (see :func:`_c_name`), so the same key serves
-    both and an overload cannot silently take an override's slot.
+    both and an overload cannot silently take an override's slot. Where some
+    class has two of one name and number - a visitor's `visit(Circle &)` and
+    `visit(Square &)` - the types are part of it as well.
     """
 
-    return (method.name, _arity(method.parameters))
+    key = (method.name, _arity(method.parameters))
+    if key in _SLOTS_BY_TYPE:
+        return (*key, "_".join(_parameter_types(method.parameters)))
+    return key
+
+
+#: The virtuals told apart by the types they take, as (name, arity).
+_SLOTS_BY_TYPE: "set[tuple[str, int]]" = set()
+
+
+def _slots_told_by_type(classes: "dict[str, Class]") -> "set[tuple[str, int]]":
+    """Each virtual's name and arity that one class has for several types."""
+
+    virtuals = {
+        (method.name, _arity(method.parameters))
+        for found in classes.values()
+        for method in found.methods
+        if method.virtual and method.name != "~"
+    }
+    several: "set[tuple[str, int]]" = set()
+    for found in classes.values():
+        taken: "dict[tuple[str, int], str]" = {}
+        for method in found.methods:
+            key = (method.name, _arity(method.parameters))
+            if key in virtuals:
+                types = "_".join(_parameter_types(method.parameters))
+                if taken.setdefault(key, types) != types:
+                    several.add(key)
+    return several
+
+
+def _slot_called(
+    owner: str, method: str, count: int, spelled: str, classes: "dict[str, Class]"
+) -> "tuple[str, int]":
+    """The slot of the member of `owner` whose C name is `spelled`."""
+
+    if (method, count) in _SLOTS_BY_TYPE and owner in classes:
+        for one in _overload_set(owner, method, classes):
+            if _c_name(owner, method, _suffix_of(owner, one, classes)) == spelled:
+                return _slot_key(one)
+    return (method, count)
 
 
 def _is_polymorphic(name: str, classes: "dict[str, Class]") -> bool:
@@ -23797,6 +28357,134 @@ def _vptr_carrier(name: str, classes: "dict[str, Class]") -> str:
     return seen
 
 
+#: What the C stage reads at the end of a function's name, and at the start
+#: of a pointer's. See `_ALL_IN_PLACE` and `_OWNED` there.
+_ALL_IN_PLACE = "__py2bin_in_place_all"
+_OWNED = "__owned_"
+
+
+def _takes_an_object(
+    provider: str, method: "Method | None", classes: "dict[str, Class]"
+) -> bool:
+    """Whether a method in a table takes an object by value.
+
+    Not one whose table a platform fills: that is called as the platform
+    calls, and a struct there is passed as its bytes.
+    """
+
+    return (
+        method is not None
+        and not _is_platform_slot(provider, method, classes)
+        and bool(_by_value_objects(method.parameters, classes))
+    )
+
+
+def _places_taking_objects(
+    method: "Method", count: int, classes: "dict[str, Class]"
+) -> "list[int]":
+    """Which of a method's `count` C parameters after `this` are objects.
+
+    Counted from the end: where the answer is an object there is a parameter
+    for that in front of the ones the program wrote.
+    """
+
+    declared = [one for one in _split_arguments(method.parameters) if one.strip()]
+    lead = count - len(declared)
+    return [
+        lead + index
+        for index, one in enumerate(declared)
+        if _by_value_objects(one, classes)
+    ]
+
+
+def _hand_over_to_tables(whole: str, classes: "dict[str, Class]") -> str:
+    """A virtual call given an object by value, made through a function.
+
+    Which function runs is not known where the call is written, so neither
+    is where its parameter would be. What C++ says of the call is the same
+    whichever runs: the object is made for it - copied from one that goes on
+    living, moved from one that may be taken from, and a temporary is the
+    parameter itself. So the call is to a function written here that takes
+    the object by value, as any function does, and hands on the one it has.
+    """
+
+    made: "dict[tuple[str, str], str]" = {}
+    pieces: "list[str]" = []
+    heads: "list[str]" = []
+    at = first = 0
+    bare = _without_literals(whole)
+    for cast in _A_DISPATCH_CAST.finditer(bare):
+        if cast.start() < at:
+            continue
+        shut = _closing_paren(bare, cast.end() - 1)
+        whole_shut = _closing_paren(bare, cast.start())
+        if shut < 0 or whole_shut < 0 or not bare[whole_shut + 1:].lstrip().startswith("("):
+            continue
+        method = _dispatched_declaration(bare, cast, shut, whole_shut)
+        reached = re.search(r"\)\s*->\s*([\w.>-]+\[\d+\])\s*\)\s*\)$", bare[shut: whole_shut + 1])
+        if method is None or reached is None or not _by_value_objects(
+            method.parameters, classes
+        ) or "__stdcall" in cast.group(0):
+            continue
+        types = [one.strip() for one in _split_arguments(bare[cast.end(): shut])]
+        objects = [
+            one + 1 for one in _places_taking_objects(method, len(types) - 1, classes)
+        ]
+        kind = bare[cast.start() + 2: cast.end()]
+        result = kind[: kind.rindex("(", 0, kind.rindex("("))].strip()
+        key = (bare[cast.start(): shut], reached.group(1))
+        if key not in made:
+            made[key] = f"__py2bin_through_{len(made) + 1}"
+            names = [f"__given_{place}" for place in range(len(types))]
+            taken = ", ".join(
+                f"{one} {_HANDED_BY_VALUE if place in objects else ''}{names[place]}"
+                for place, one in enumerate(types)
+            )
+            held = {
+                place: re.sub(r"\b(?:const|struct)\b|\*", " ", types[place]).strip()
+                for place in objects
+            }
+            entry = " ".join(
+                f"struct {held[place]} {names[place]}; "
+                + _copied_in(
+                    held[place], names[place], _HANDED_BY_VALUE + names[place], classes
+                )
+                for place in objects
+            )
+            undone = " ".join(
+                _destructor_call(held[place], names[place], classes)
+                for place in reversed(objects)
+                if _find_method(held[place], "~", classes) is not None
+            )
+            called = (
+                f"{whole[cast.start(): shut + 1]})(({names[0]})->{reached.group(1)}))("
+                + ", ".join(
+                    f"&{name}" if place in objects else name
+                    for place, name in enumerate(names)
+                )
+                + ")"
+            )
+            body = (
+                f"{entry} {called}; {undone}"
+                if result == "void"
+                else f"{entry} {result} __answered = {called}; {undone} return __answered;"
+            )
+            heads.append(f"static {result} {made[key]}({taken}) {{ {body} }}\n")
+            first = first or cast.start()
+        pieces.append(whole[at: cast.start()])
+        pieces.append(made[key])
+        at = whole_shut + 1
+    if not made:
+        return whole
+    anchor = _start_of_the_top_level_item(_bodies_blanked(bare), first)
+    out = "".join(pieces) + whole[at:]
+    return out[:anchor] + "".join(heads) + out[anchor:]
+
+
+#: What names the pointer a parameter taken by value arrives as.
+_HANDED_BY_VALUE = "__by_value_"
+
+
 def _vtable_name(name: str) -> str:
     return f"{name}__vtable"
 
@@ -23814,6 +28502,13 @@ def _emit_vtables(order: "list[str]", classes: "dict[str, Class]") -> str:
         return ""
     lines: list[str] = []
     seen: set[str] = set()
+
+    def entry(provider: str, key, method: "Method | None") -> str:
+        suffix = _suffix_of(provider, method, classes) if method else None
+        return f"(void *){_c_name(provider, key[0], suffix)}" + (
+            _ALL_IN_PLACE if _takes_an_object(provider, method, classes) else ""
+        )
+
     for name in polymorphic:
         for key in _virtual_slots(name, classes):
             provider = _slot_provider(name, key, classes)
@@ -23843,14 +28538,7 @@ def _emit_vtables(order: "list[str]", classes: "dict[str, Class]") -> str:
                 entries.append("0")
                 continue
             declared = _slot_method(provider, key, classes)
-            entries.append(
-                "(void *)"
-                + _c_name(
-                    provider,
-                    key[0],
-                    _suffix_of(provider, declared, classes) if declared else None,
-                )
-            )
+            entries.append(entry(provider, key, declared))
         held = ", ".join(entries) or "0"
         lines.append(
             f"static void *{_vtable_name(name)}[{max(len(slots), 1)}] = {{ {held} }};"
@@ -23862,6 +28550,63 @@ def _emit_vtables(order: "list[str]", classes: "dict[str, Class]") -> str:
 
 def _mixin_vtable_name(name: str, mixin: str) -> str:
     return f"{name}__vtable__{mixin}"
+
+
+def _later_tables(
+    name: str, classes: "dict[str, Class]"
+) -> "list[tuple[str, str, str]]":
+    """Each base after a first one that has a table of its own.
+
+    As the base, where it sits in the object, and what this class's table for
+    it is named after. However far up it was written: with `B : A, M` and
+    `C : B`, a `C` holds an `M` that is reached through a table too, and what
+    `C` overrides of it is what that table has to name. Where a base is
+    shared, only the ones written on the class itself.
+    """
+
+    found: "list[tuple[str, str, str]]" = []
+    used: "set[str]" = set()
+
+    def read(seen: str, ahead: str) -> None:
+        held = classes.get(seen)
+        if held is None:
+            return
+        steps = [
+            (mixin, f"__base{index + 1}")
+            for index, mixin in enumerate(held.mixins)
+            if mixin not in held.virtual_bases
+        ]
+        for mixin, step in steps:
+            if _is_polymorphic(mixin, classes):
+                label = mixin
+                if label in used:
+                    label = f"{mixin}__{(ahead + step).replace('.', '_')}"
+                used.add(label)
+                found.append((mixin, ahead + step, label))
+        if ahead or not _shared_bases(name, classes):
+            if held.base and held.base not in held.virtual_bases:
+                read(held.base, f"{ahead}__base.")
+            for mixin, step in steps:
+                read(mixin, f"{ahead}{step}.")
+
+    read(name, "")
+    return found
+
+
+def _slot_further_on(
+    holds: str, key: "tuple[str, int]", classes: "dict[str, Class]"
+) -> "tuple[str, str] | None":
+    """The later base whose table holds this slot, and where it sits.
+
+    None where the class's own table does, or none.
+    """
+
+    if key in _virtual_slots(holds, classes) or _shared_bases(holds, classes):
+        return None
+    for mixin, path, _label in _later_tables(holds, classes):
+        if key in _virtual_slots(mixin, classes):
+            return mixin, path
+    return None
 
 
 def _offset_of(name: str, member: str) -> str:
@@ -23891,23 +28636,19 @@ def _second_base_tables(
     found = classes.get(name)
     if found is None:
         return []
-    reached = [
-        (mixin, f"__base{index + 1}")
-        for index, mixin in enumerate(found.mixins)
-        if mixin not in found.virtual_bases
-    ]
+    reached = _later_tables(name, classes)
     # A shared base is reached through a pointer, and what arrives at a call
     # through it is the address of the one object everything shares. Which is
     # not the address of this one - so it wants the same treatment a second
     # base wants, and for the same reason.
     reached += [
-        (shared, _vbase_storage(shared))
+        (shared, _vbase_storage(shared), shared)
         for shared in _shared_bases(name, classes)
     ]
     if not reached:
         return []
     lines: "list[str]" = []
-    for mixin, member in reached:
+    for mixin, member, label in reached:
         if not _is_polymorphic(mixin, classes):
             continue
         entries: "list[str]" = []
@@ -23922,6 +28663,9 @@ def _second_base_tables(
                 # through the base itself: it already takes what arrives, and
                 # moving the pointer first would take it somewhere else.
                 provider = None
+            if provider is not None and not _derives_from(provider, mixin, classes):
+                # Another base's method of the same name overrides nothing here.
+                provider = None
             if provider is not None:
                 method = _slot_method(provider, key, classes)
                 if method is None:
@@ -23930,7 +28674,9 @@ def _second_base_tables(
                 # A virtual destructor's slot is spelled `~`, which is not
                 # something a C identifier may hold.
                 spelt = re.sub(r"[^A-Za-z0-9_]", "", key[0]) or "dtor"
-                thunk = f"{name}__thunk__{mixin}__{spelt}"
+                thunk = f"{name}__thunk__{label}__{spelt}"
+                if len(key) > 2:
+                    thunk += f"__{key[2]}"
                 result, parameters = _c_signature(provider, method, classes)
                 spelled = [
                     one.strip()
@@ -23938,11 +28684,21 @@ def _second_base_tables(
                     if one.strip()
                 ]
                 rest = spelled[1:]
+                # An object taken by value was made for whichever function
+                # the table names, and is that one's to have.
+                objects = (
+                    _places_taking_objects(method, len(rest), classes)
+                    if _takes_an_object(provider, method, classes)
+                    else ()
+                )
+                names = [
+                    f"{_OWNED if at in objects else ''}a{at}" for at in range(len(rest))
+                ]
                 head = ", ".join(
                     [f"struct {mixin} *__self"]
-                    + [f"{one} a{at}" for at, one in enumerate(rest)]
+                    + [f"{one} {named}" for one, named in zip(rest, names)]
                 )
-                passed = "".join(f", a{at}" for at in range(len(rest)))
+                passed = "".join(f", {named}" for named in names)
                 answer = "" if result.strip() in ("", "void") else "return "
                 symbol = _c_name(
                     provider, key[0], _suffix_of(provider, method, classes)
@@ -23952,10 +28708,18 @@ def _second_base_tables(
                     if _is_platform_slot(provider, method, classes)
                     else ""
                 )
+                # Back to the whole object, and on to the part of it that the
+                # class with the override is, where that is not the first.
+                onward = _subobject_path(name, provider, classes) or ""
+                at_provider = (
+                    f" + {_offset_of(name, onward)}"
+                    if re.search(r"__base\d", onward)
+                    else ""
+                )
                 lines.append(
                     f"static {result} {convention}{thunk}({head}) {{ "
                     f"{answer}{symbol}(({spelled[0]})((char *)__self - "
-                    f"{_offset_of(name, member)}){passed}); }}"
+                    f"{_offset_of(name, member)}{at_provider}){passed}); }}"
                 )
                 entries.append(f"(void *){thunk}")
                 continue
@@ -23965,18 +28729,15 @@ def _second_base_tables(
                 entries.append("0")
                 continue
             method = _slot_method(provider, key, classes)
+            suffix = _suffix_of(provider, method, classes) if method else None
             entries.append(
-                "(void *)"
-                + _c_name(
-                    provider,
-                    key[0],
-                    _suffix_of(provider, method, classes) if method else None,
-                )
+                f"(void *){_c_name(provider, key[0], suffix)}"
+                + (_ALL_IN_PLACE if _takes_an_object(provider, method, classes) else "")
             )
         slots = _virtual_slots(mixin, classes)
         held = ", ".join(entries) or "0"
         lines.append(
-            f"static void *{_mixin_vtable_name(name, mixin)}"
+            f"static void *{_mixin_vtable_name(name, label)}"
             f"[{max(len(slots), 1)}] = {{ {held} }};"
         )
     return lines
@@ -24050,7 +28811,24 @@ def _emit_class(found: Class, classes: "dict[str, Class]") -> str:
         # class below it - which is what lets a base pointer find the table of
         # whatever the object turned out to be.
         lines.append("    void **__vptr;")
+    held_already = ""
     for member in found.members:
+        if member.within:
+            held = _member_class(member, classes)
+            if held is not None and (
+                held in _OWNING or _destructor_call(held, "it", classes)
+            ):
+                raise CppTranslationError(
+                    "", 0,
+                    f"the anonymous union in {found.name} holds `{member.name}`, "
+                    f"a {held}, which is built and taken apart by the program "
+                    f"rather than by the class; py2bin does not do that yet",
+                )
+            if member.within != held_already:
+                lines.append(f"    {member.within};")
+            held_already = member.within
+            continue
+        held_already = ""
         if member.ctype.endswith("\x00fn"):
             spelled = member.ctype[: -len("\x00fn")]
             if _NAME_HERE in spelled:
@@ -24093,17 +28871,13 @@ def _method_declarations(
                 continue
             spelled = _c_name(name, method.name, _suffix_of(name, method, classes))
             result, parameters = _c_signature(name, method, classes)
+            # What it answers by value, which its C says nothing of. Here and
+            # not only where a body is written out: a pure virtual has none.
+            returned = _returns_object(method, classes)
+            if returned:
+                _ANSWERED_BY_VALUE[spelled] = returned
             lines.append(f"{result.replace('&', '*')} {spelled}({parameters}) {{ }}")
     return "\n".join(lines)
-
-def _emit_methods(found: Class, classes: "dict[str, Class]", unit: str = "") -> str:
-    out = []
-    for method in found.methods:
-        if not method.body:
-            continue  # declared here, defined outside; emitted with that body
-        out.append(_emit_one(found, method, classes, unit))
-    return "\n".join(out)
-
 
 def _returns_object(method: Method, classes: "dict[str, Class]") -> str | None:
     """The class a method returns by value, if it returns one."""
@@ -24152,6 +28926,51 @@ def _copy_constructor(held: str, classes: "dict[str, Class]") -> "str | None":
     """
 
     return held if _user_copy_constructor(held, classes) is not None else None
+
+
+#: `V b = (*V__op_inc(`, an operator's answer reached and not yet copied.
+_FROM_AN_ANSWER = re.compile(
+    r"(?<![.\w>])(?:struct\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*=\s*"
+    r"((?:\(\s*)*)\*\s*([A-Za-z_]\w*?)__(op_\w+?)(?:__\w+)?\s*\("
+)
+
+
+def _copies_of_what_is_answered(body: str, classes: "dict[str, Class]") -> str:
+    """`V b = ++a;` and `V b = a += c;`: a copy of what the operator answers.
+
+    It answers where the object is, and by here that is what the C says. A
+    struct is given its bytes by an initialiser and nothing more: no copy
+    constructor ran, and nothing took the object apart again.
+    """
+
+    bare = _without_literals(body)
+    out: "list[str]" = []
+    at = 0
+    for found in _FROM_AN_ANSWER.finditer(bare):
+        held, name, opened, owner, method = found.groups()
+        if found.start() < at or held not in classes or owner not in classes:
+            continue
+        end = _statement_end(bare, found.start(3))
+        close = _closing_paren(bare, found.end() - 1)
+        if end < 0 or close < 0 or bare[end] != ";":
+            continue
+        if re.sub(r"\s", "", bare[close + 1: end]) != ")" * opened.count("("):
+            continue
+        provider = _find_method(owner, method, classes)
+        answered = {
+            _no_const(one.returns.replace("&", " "), " ").replace("struct ", "").strip()
+            for one in (_overload_set(provider, method, classes) if provider else ())
+        }
+        if answered != {held}:
+            continue
+        address = body[bare.index("*", found.end(2)) + 1: close + 1].strip()
+        out.append(
+            f"{body[at: found.start()]}struct {held} {name}; "
+            f"{_copied_in(held, name, address, classes)}"
+        )
+        at = end + 1
+    out.append(body[at:])
+    return "".join(out)
 
 
 def _copied_in(held: str, into: str, source: str, classes) -> str:
@@ -24228,10 +29047,18 @@ def _user_copy_assignment(name: str, classes: "dict[str, Class]") -> "Method | N
     return None
 
 
+#: What the headers call a member that is room for an object and not an
+#: object: `optional`'s, where the value goes once there is one. What builds
+#: it and takes it apart is the class it is in.
+_UNBUILT = "__unbuilt_"
+
+
 def _member_class(member: "Member", classes: "dict[str, Class]") -> "str | None":
     """The class a member holds by value, if it holds one."""
 
     if member.reference or "*" in member.ctype or member.ctype.endswith("\x00fn"):
+        return None
+    if member.name.startswith(_UNBUILT):
         return None
     held = re.sub(
         r"\b(?:const|volatile|struct|class)\b", " ", member.ctype
@@ -24252,7 +29079,9 @@ def _owning_classes(classes: "dict[str, Class]") -> "set[str]":
     a reference, print a line - is what a copy is. One with a table pointer:
     a copy is an object of its own class whatever it was copied from, and
     copying the pointer made a `Base` that answered virtual calls as the
-    `Derived` it was sliced from. And one holding or deriving from either,
+    `Derived` it was sliced from. One with a destructor: handed over as a
+    temporary it is one object, and copied byte by byte on the way it was two
+    that were each taken apart. And one holding or deriving from any of these,
     because the copy C++ writes for it copies those parts by their code.
     """
 
@@ -24270,7 +29099,15 @@ def _owning_classes(classes: "dict[str, Class]") -> "set[str]":
             or _user_copy_assignment(name, classes) is not None
             or _declares_its_copy(name, _COPIES_ITSELF, classes)
             or _declares_its_copy(name, _ASSIGNS_ITSELF, classes)
+            # One with a move of its own beside a copy that is C++'s.
+            or _declares_its_copy(name, _MOVE_ASSIGN, classes)
+            or any(
+                one.name == "" and re.search(rf"\bint\s+{_MOVING}\w*\s*$", one.parameters)
+                for one in found.methods
+            )
             or _is_polymorphic(name, classes)
+            # One that is taken apart by code: how many of it there are shows.
+            or _find_method(name, "~", classes) is not None
         )
         if not result:
             result = any(
@@ -24341,6 +29178,330 @@ def _assign_function_name(name: str, classes: "dict[str, Class]") -> str:
     return _implicit_assign_name(name)
 
 
+#: The members a class of py2bin's own moves with: one that builds an object
+#: out of another, and one that moves another over an object already built.
+_MOVES_ITSELF = "__py2bin_move_from"
+_MOVES_OVER_ITSELF = "__py2bin_move_over"
+
+#: What stands in a class whose move constructor, or copy, was declared
+#: `= default`: a member that is never called and says that it was.
+_MOVES_BY_DEFAULT = "__py2bin_moves_by_default"
+_COPIES_BY_DEFAULT = "__py2bin_copies_by_default"
+
+#: In front of a container's member that takes from what it is handed, where
+#: the one of the plain name copies.
+_TAKING = "__taking_"
+
+
+@dataclass
+class _Moves:
+    """How an object of one class is moved: the functions, and their code."""
+
+    build: str
+    over: str
+    #: Whether building by a move is said, or known, never to throw.
+    sure: bool
+    code: str = ""
+
+
+def _parts_first(
+    order: "list[str]", classes: "dict[str, Class]"
+) -> "list[str]":
+    """`order`, with each class after the ones it is made of.
+
+    A copy of a template stands where the template does, which is ahead of
+    the class it was given: `pair<int, Buf>` before `Buf`.
+    """
+
+    placed: "dict[str, None]" = {}
+    going: "set[str]" = set()
+
+    def place(name: str) -> None:
+        if name in placed or name in going or name not in classes:
+            return
+        going.add(name)
+        found = classes[name]
+        for base, _step, _shared in _base_steps(found, classes):
+            place(base)
+        for member in found.members:
+            held = _member_class(member, classes)
+            if held is not None:
+                place(held)
+        placed[name] = None
+
+    for name in order:
+        place(name)
+    return list(placed)
+
+
+def _classes_that_move(
+    order: "list[str]", classes: "dict[str, Class]"
+) -> "dict[str, _Moves]":
+    """What moves an object of each class that has a move of its own.
+
+    A move its author wrote, one a class of py2bin's own has, or the one C++
+    writes: a class that declares no copy, no assignment and no destructor
+    is moved part by part, and that is something of its own as soon as one
+    of the parts is moved by code. Any other class is not here, and a move
+    of one is the copy it is in C++.
+    """
+
+    moves: "dict[str, _Moves]" = {}
+    for name in _parts_first(order, classes):
+        if name not in _OWNING:
+            continue
+        found = classes[name]
+        written = next(
+            (
+                one for one in found.methods
+                if one.name == "" and re.search(rf"\bint\s+{_MOVING}\w*\s*$", one.parameters)
+            ),
+            None,
+        )
+        over = next(
+            (one for one in found.methods if one.name == _MOVE_ASSIGN), None
+        )
+        copies = _copy_function_name(name, classes)
+        assigns = _assign_function_name(name, classes)
+        if written is not None or over is not None:
+            code = ""
+            build = copies
+            if written is not None:
+                build = f"{name}__py2bin_moved"
+                code = (
+                    f"static void {build}(struct {name} *this, struct {name} *__from) "
+                    f"{{ {_c_name(name, '', _suffix_of(name, written, classes))}"
+                    f"(this, __from, 0); }}\n"
+                )
+            moves[name] = _Moves(
+                build,
+                assigns if over is None
+                else _c_name(name, _MOVE_ASSIGN, _suffix_of(name, over, classes)),
+                written is not None and written.parameters.rstrip().endswith(_SURELY),
+                code,
+            )
+            continue
+        if _declares_its_copy(name, _MOVES_ITSELF, classes):
+            moves[name] = _Moves(
+                _c_name(name, _MOVES_ITSELF),
+                _c_name(name, _MOVES_OVER_ITSELF)
+                if _declares_its_copy(name, _MOVES_OVER_ITSELF, classes)
+                else assigns,
+                True,
+            )
+            continue
+        if not (
+            _declares_its_copy(name, _MOVES_BY_DEFAULT, classes)
+            or _declares_its_copy(name, _MOVES_BY_DEFAULT + _IN_AN_ASSIGNMENT, classes)
+        ) and (
+            _user_copy_constructor(name, classes) is not None
+            or _user_copy_assignment(name, classes) is not None
+            or _declares_its_copy(name, _COPIES_ITSELF, classes)
+            or _declares_its_copy(name, _COPIES_BY_DEFAULT, classes)
+            or _declares_its_copy(name, _COPIES_BY_DEFAULT + _IN_AN_ASSIGNMENT, classes)
+            # One written for the class by this translator stands at no line.
+            or any(one.name == "~" and one.line for one in found.methods)
+        ):
+            continue
+        implicit = _implicit_moves(
+            found, classes, moves,
+            asked=any(
+                _declares_its_copy(name, _MOVES_BY_DEFAULT + where, classes)
+                for where in ("", _IN_AN_ASSIGNMENT)
+            ),
+        )
+        if implicit is not None:
+            # Beside a copy of the author's own, only the one asked for.
+            if not _declares_its_copy(name, _MOVES_BY_DEFAULT, classes) and (
+                _user_copy_constructor(name, classes) is not None
+            ):
+                implicit.build = copies
+            if not _declares_its_copy(
+                name, _MOVES_BY_DEFAULT + _IN_AN_ASSIGNMENT, classes
+            ) and _user_copy_assignment(name, classes) is not None:
+                implicit.over = assigns
+            moves[name] = implicit
+    return moves
+
+
+def _implicit_moves(
+    found: "Class",
+    classes: "dict[str, Class]",
+    moves: "dict[str, _Moves]",
+    asked: bool = False,
+) -> "_Moves | None":
+    """The move constructor and move assignment C++ writes for a class.
+
+    Laid out as `_emit_implicit_copies` lays out the copies, and for the
+    same reasons: the bytes first, then each part that is built by code of
+    its own, over its share of them. A part with no move is copied.
+    """
+
+    name = found.name
+    if _shared_bases(name, classes):
+        return None
+    parts: "list[tuple[str, str, bool]]" = [
+        (base, step, False)
+        for base, step, shared in _base_steps(found, classes)
+        if not shared
+    ]
+    for member in found.members:
+        held = _member_class(member, classes)
+        if held is not None:
+            parts.append((held, member.name, bool(member.array.strip())))
+    # One the author asked for is there whatever the parts do: moving a class
+    # of numbers takes their bytes, and does not run its copy constructor.
+    if not asked and not any(held in moves for held, _step, _array in parts):
+        return None
+    build, over = f"{name}__py2bin_moved", f"{name}__py2bin_moved_over"
+    head = f"(struct {name} *this, struct {name} *__from) {{"
+    whole = (
+        f"    for (__i = 0; __i < sizeof(struct {name}); __i++) "
+        "((unsigned char *)this)[__i] = ((unsigned char *)__from)[__i];"
+    )
+
+    def each(held: str, step: str, array: bool, called: str) -> str:
+        if not array:
+            return f"    {called}(&this->{step}, &__from->{step});"
+        return (
+            f"    for (__i = 0; __i < sizeof(this->{step}) / sizeof(struct {held}); "
+            f"__i++) {called}(((struct {held} *)this->{step}) + __i, "
+            f"((struct {held} *)__from->{step}) + __i);"
+        )
+
+    building = [f"static void {build}{head}", "    unsigned long __i;", whole]
+    for held, step, array in parts:
+        if held in _OWNING:
+            building.append(each(
+                held, step, array,
+                moves[held].build if held in moves
+                else _copy_function_name(held, classes),
+            ))
+    building.extend("    " + one for one in _table_pointer_lines(found, classes))
+    building.append("}")
+    assigning = [f"static struct {name} *{over}{head}", "    unsigned long __i;"]
+    by_code = {step for held, step, _array in parts if held in _OWNING}
+    for held, step, array in parts:
+        if held in _OWNING:
+            assigning.append(each(
+                held, step, array,
+                moves[held].over if held in moves
+                else _assign_function_name(held, classes),
+            ))
+        elif step not in {one.name for one in found.members}:
+            assigning.append(f"    this->{step} = __from->{step};")
+    for member in found.members:
+        if member.name in by_code:
+            continue
+        if member.array.strip():
+            assigning.append(
+                f"    for (__i = 0; __i < sizeof(this->{member.name}); __i++) "
+                f"((unsigned char *)this->{member.name})[__i] = "
+                f"((unsigned char *)__from->{member.name})[__i];"
+            )
+        else:
+            assigning.append(f"    this->{member.name} = __from->{member.name};")
+    assigning.extend(["    return this;", "}"])
+    sure = all(
+        moves[held].sure
+        if held in moves
+        else held not in _OWNING or _user_copy_constructor(held, classes) is None
+        for held, _step, _array in parts
+    )
+    return _Moves(build, over, sure, "\n".join([*building, *assigning]) + "\n")
+
+
+def _moving_lines(
+    order: "list[str]", classes: "dict[str, Class]", moves: "dict[str, _Moves]"
+) -> "tuple[str, str]":
+    """What tells the C stage how each class moves, and the code it calls."""
+
+    told: "list[str]" = []
+    code: "list[str]" = []
+    for name, how in moves.items():
+        passed = f"{name}__py2bin_passed"
+        placed = f"{name}__py2bin_placed"
+        copies = _copy_function_name(name, classes)
+        code.append(how.code)
+        code.append(
+            f"static void {passed}(struct {name} *this, struct {name} *__from) {{ "
+            f"if ((unsigned long long)__from & 1) {{ {how.build}(this, "
+            f"(struct {name} *)((unsigned long long)__from - 1)); return; }} "
+            f"{copies}(this, __from); }}\n"
+        )
+        told.append(
+            f"#pragma py2bin moves {name} {how.build} {how.over} "
+            f"{'sure' if how.sure else 'unsure'} {passed}\n"
+        )
+        written = _user_copy_constructor(name, classes)
+        if written is not None:
+            code.append(
+                f"static struct {name} *{placed}(void *__at, struct {name} *__from) "
+                f"{{ {how.build}((struct {name} *)__at, __from); "
+                f"return (struct {name} *)__at; }}\n"
+            )
+            told.append(
+                f"#pragma py2bin taking "
+                f"{_c_name(name, 'place', _suffix_of(name, written, classes))} "
+                f"at1 {placed}\n"
+            )
+        # `new T(std::move(other))`, by the author's constructor or by the copy
+        # C++ writes for a class that has none.
+        fresh = f"{name}__py2bin_newly"
+        code.append(
+            f"static struct {name} *{fresh}(struct {name} *__from) {{ "
+            f"struct {name} *__at; __at = (struct {name} *)malloc(sizeof(struct {name})); "
+            f"if (__at) {{ {how.build}(__at, __from); }} return __at; }}\n"
+        )
+        told.append(
+            "#pragma py2bin taking "
+            + (
+                _c_name(name, "new", _suffix_of(name, written, classes))
+                if written is not None else _c_name(name, "new_copy")
+            )
+            + f" at0 {fresh}\n"
+        )
+    for name in order:
+        for taking in classes[name].methods:
+            if not taking.name.startswith(_TAKING):
+                continue
+            wanted = _shape_of(taking.parameters)
+            for other in classes[name].methods:
+                if other.name != taking.name[len(_TAKING):]:
+                    continue
+                if _shape_of(other.parameters) != wanted:
+                    continue
+                theirs = [one.strip() for one in _split_at_the_top(other.parameters)]
+                ours = [one.strip() for one in _split_at_the_top(taking.parameters)]
+                place = next(
+                    (n for n, pair in enumerate(zip(ours, theirs)) if pair[0] != pair[1]),
+                    None,
+                )
+                if place is None:
+                    continue
+                room = 1 if _returns_object(taking, classes) is not None else 0
+                told.append(
+                    "#pragma py2bin taking "
+                    f"{_c_name(name, other.name, _suffix_of(name, other, classes))} "
+                    f"at{place + 1 + room} "
+                    f"{_c_name(name, taking.name, _suffix_of(name, taking, classes))}\n"
+                )
+    return "".join(told), "".join(code)
+
+
+def _shape_of(parameters: str) -> "tuple[str, ...]":
+    """A parameter list as its types, with no `const` and no names."""
+
+    return tuple(
+        re.sub(
+            r"\s+", "",
+            re.sub(r"[A-Za-z_]\w*\s*$", "", re.sub(r"\bconst\b", " ", one).strip()),
+        )
+        for one in _split_at_the_top(parameters)
+        if one.strip()
+    )
+
+
 def _emit_implicit_copies(found: "Class", classes: "dict[str, Class]") -> str:
     """The copy constructor and copy assignment C++ writes, where it writes one.
 
@@ -24385,15 +29546,42 @@ def _emit_implicit_copies(found: "Class", classes: "dict[str, Class]") -> str:
             f"    for (__i = 0; __i < sizeof(struct {name}); __i++) "
             "((unsigned char *)this)[__i] = ((unsigned char *)__from)[__i];",
         ]
+        #: What takes apart the parts built so far, the last one first: what
+        #: C++ does where the copy of the next one leaves by an exception.
+        undone = ""
+
+        def left_by_throwing(held: str, before: str = "") -> str:
+            if held not in _COPIES_THAT_THROW:
+                return ""
+            return f" if ({_THROWN}) {{ {before}{undone}return; }}"
+
         for base, step in bases:
             if base in _OWNING:
                 lines.append(
                     f"    {_copy_function_name(base, classes)}"
-                    f"(&this->{step}, &__from->{step});"
+                    f"(&this->{step}, &__from->{step});{left_by_throwing(base)}"
                 )
+            undone = f"{_destructor_call(base, f'this->{step}', classes)} {undone}"
         for member in found.members:
             held = _member_class(member, classes)
-            if held is None or held not in _OWNING:
+            if held is None:
+                continue
+            each = (
+                f"((struct {held} *)this->{member.name})[__i]"
+                if member.array.strip() else f"this->{member.name}"
+            )
+            taken_apart = _destructor_call(held, each, classes)
+            if taken_apart and member.array.strip():
+                backwards = f"while (__i > 0) {{ __i--; {taken_apart} }} "
+                whole = (
+                    f"__i = sizeof(this->{member.name}) / sizeof(struct {held}); "
+                    f"{backwards}"
+                )
+            else:
+                backwards = ""
+                whole = f"{taken_apart} " if taken_apart else ""
+            if held not in _OWNING:
+                undone = whole + undone
                 continue
             copies = _copy_function_name(held, classes)
             if member.array.strip():
@@ -24403,10 +29591,17 @@ def _emit_implicit_copies(found: "Class", classes: "dict[str, Class]") -> str:
                     f"((struct {held} *)this->{member.name}) + __i, "
                     f"((struct {held} *)__from->{member.name}) + __i);"
                 )
+                if held in _COPIES_THAT_THROW:
+                    lines[-1] = (
+                        lines[-1].replace(f"{copies}(", f"{{ {copies}(", 1)
+                        + f"{left_by_throwing(held, backwards)} }}"
+                    )
             else:
                 lines.append(
                     f"    {copies}(&this->{member.name}, &__from->{member.name});"
+                    f"{left_by_throwing(held)}"
                 )
+            undone = whole + undone
         lines.extend("    " + one for one in _table_pointer_lines(found, classes))
         lines.append("}")
         out.append("\n".join(lines))
@@ -24481,20 +29676,16 @@ def _table_pointer_lines(found: "Class", classes: "dict[str, Class]") -> "list[s
     # And one for each base after the first that has a table of its own. A
     # pointer to that subobject is what a call through it is given, so what
     # it reads has to be the table written for this class.
-    for index, mixin in enumerate(found.mixins):
-        if mixin in found.virtual_bases:
-            continue
+    for mixin, path, label in _later_tables(found.name, classes):
         # And not one whose pointer lives in a base everything shares: that
         # is the one set above, and writing this class's table for the mixin
         # into it would say the object is a mixin.
         if _vptr_carrier(mixin, classes) in _shared_bases(found.name, classes):
             continue
-        if _is_polymorphic(mixin, classes):
-            calls.append(
-                f"this->__base{index + 1}."
-                f"{_vptr_path(mixin, classes)} = "
-                f"{_mixin_vtable_name(found.name, mixin)};"
-            )
+        calls.append(
+            f"this->{path}.{_vptr_path(mixin, classes)} = "
+            f"{_mixin_vtable_name(found.name, label)};"
+        )
     return calls
 
 def _emit_one(
@@ -24573,7 +29764,9 @@ def _emit_one(
     if method.name == "":
         listed = set(re.findall(rf"{_MEMBER_INIT}\s*\(\s*([A-Za-z_]\w*)", body))
         braced = _braced_meanings(found, classes, listed, f"{unit}\n{body}")
-        body = _with_list_members(body, braced)
+        body = _with_list_members(
+            body, braced, {one.name: one.ctype.strip() for one in found.members}
+        )
     body = _this_qualified(body, found, classes, _shadowing(body, method.parameters))
     if references:
         body = _deref_references(body, references, classes)
@@ -24590,7 +29783,9 @@ def _emit_one(
     # put in front of the unit, a parameter named `o` lost to any other `o`
     # declared anywhere in the file.
     scope = f"{unit}\n{method.parameters};" if method.parameters else unit
-    body = _bare_method_calls(body, found, classes, scope)
+    body = _bare_method_calls(
+        body, found, classes, scope, _returns_object(method, classes) or None
+    )
     if method.name == "" and _DELEGATE_INIT in body:
         body = _delegated_arguments_converted(body, found, classes, scope)
     known = {"this": found.name}
@@ -24698,6 +29893,12 @@ def _emit_one(
                     rf"\g<1>{referred})",
                     body,
                 )
+    # Its references are pointers in the body by now, and `S(const S &o) :
+    # S(o.n)` hands on `o->n`: read with the parameters as the body has them.
+    as_given = (
+        f"{unit}\n{_references_to_pointers(method.parameters)};"
+        if method.parameters else unit
+    )
     if (
         method.name == ""
         and _DELEGATE_INIT in body
@@ -24705,9 +29906,9 @@ def _emit_one(
     ):
         # `P() : P(1, 2) {}` - the other constructor builds every part of
         # the object, and this one builds none of them itself.
-        body = _delegating_initialiser(body, found, classes, unit)
+        body = _delegating_initialiser(body, found, classes, as_given)
     elif method.name == "":
-        body = _delegating_initialiser(body, found, classes, unit)
+        body = _delegating_initialiser(body, found, classes, as_given)
         body, prepared = _initialiser_preparations(body)
         body, base_arguments = _base_initialiser(body, found)
         body, member_arguments = _member_initialisers(body)
@@ -24735,12 +29936,13 @@ def _emit_one(
                 written, base_arguments = base_arguments, ""
             if written is not None:
                 shared_arguments[shared] = written
-        # `int n = 7;` written on the member, put in before the subobjects so
-        # that it ends up after them: a member of class type has to be built
-        # before anything assigns to it. An initialiser list naming the same
-        # member is applied by the pass below and overwrites this, which is
-        # the order C++ gives the two.
-        body = _open_with_member_values(
+        # `int n = 7;` written on the member, given to it when its turn
+        # comes: a member of class type has to be built before anything
+        # assigns to it. One the list names has its value from there.
+        member_arguments.update(_built_where_declared(
+            found, classes, member_arguments, f"{unit}\n{body}"
+        ))
+        declared_values = _open_with_member_values(
             body, found, classes, member_arguments, unit
         )
         body = _open_with_subobjects(
@@ -24751,10 +29953,20 @@ def _emit_one(
                 for name, held in references.items()
                 if _class_named(held or "") in classes
             },
+            declared_values,
         )
         body = _undone_subobjects(body, found, classes)
     elif method.name == "~":
         body = _close_with_subobjects(body, found, classes)
+        # An object being taken apart is one of this class again: what a
+        # derived class added is gone, and so are its overrides. Not where a
+        # base is shared, whose table says where the whole object stands.
+        if any(
+            found.name in _every_base(one, classes) for one in classes
+        ) and not _shared_bases(found.name, classes):
+            opening = body.index("{") + 1
+            tables = " ".join(_table_pointer_lines(found, classes))
+            body = f"{body[:opening]} {tables} {body[opening:]}"
     if copied and method.name == "":
         # Declared and then assigned, not initialised: py2bin's C takes
         # `o = *p;` and not `struct V o = *p;`.
@@ -24785,7 +29997,9 @@ def _emit_one(
         # A reference is a pointer that the language follows for you. The
         # callee hands back the address; every call site follows it.
         returns = returns.replace("&", "*")
-        body = _return_the_address(body, references)
+        body = _return_the_address(
+            _return_what_an_answer_holds(body, classes), references
+        )
     for member in found.members:
         if not member.reference:
             continue
@@ -24944,6 +30158,26 @@ def _address_a_returned_object(body: str, held: str, text: str = "") -> str:
             body,
         ):
             return f"return &{value};"
+        # Or one at file scope, which neither the body nor the parameters
+        # name again: `string &settings() { return stored; }`.
+        opened = text.find("{")
+        if (
+            opened >= 0
+            and not re.search(rf"\b{re.escape(value)}\b", text[:opened])
+            and not re.search(
+                rf"(?<![.\w>])[A-Za-z_]\w*[\s*]+{re.escape(value)}\s*[;=\[]",
+                re.sub(r"\breturn\b[^;]*;", ";", body),
+            )
+            and any(
+                _depth_at(text, one.start()) == 0
+                for one in re.finditer(
+                    rf"(?<![.\w>])(?:struct\s+)?{re.escape(held)}\s+"
+                    rf"{re.escape(value)}\s*[;=({{]",
+                    text,
+                )
+            )
+        ):
+            return f"return &{value};"
         return match.group(0)
 
     return re.sub(r"\breturn\s+([^;]+);", written, body)
@@ -24962,6 +30196,33 @@ def _a_stream_chain(value: str) -> bool:
         elif depth == 0 and bare.startswith(("<<", ">>"), index):
             return not bare.startswith(("<<=", ">>="), index)
     return False
+
+
+#: `return *__py2bin_value_1;` - what a call answered, followed.
+_A_FOLLOWED_ANSWER = re.compile(r"\breturn\s*\*\s*(__py2bin_(?:value|holder)_\d+)\s*;")
+
+
+def _return_what_an_answer_holds(body: str, classes: "dict[str, Class]") -> str:
+    """`return *items.back();` through the element's own `operator*`.
+
+    What `back` answers is kept in a pointer ahead of the `return`, and the
+    star left on it reached the holder rather than what it holds.
+    """
+
+    def written(match: "re.Match[str]") -> str:
+        kept = re.search(
+            rf"\bstruct\s+([A-Za-z_]\w*)\s*\*\s*{match.group(1)}\s*=\s*&", body
+        )
+        provider = (
+            _find_method(kept.group(1), _DEREFERENCE, classes)
+            if kept is not None and kept.group(1) in classes
+            else None
+        )
+        if provider is None:
+            return match.group(0)
+        return f"return *{_c_name(provider, _DEREFERENCE)}({match.group(1)});"
+
+    return _A_FOLLOWED_ANSWER.sub(written, body)
 
 
 def _return_the_address(body: str, references: "dict[str, str]" = {}) -> str:
@@ -24998,7 +30259,9 @@ def _return_the_address(body: str, references: "dict[str, str]" = {}) -> str:
             rf"(?<![.\w>])\*\s*{re.escape(value)}\s*[=;,)]", body
         ):
             return f"return {value};"
-        return f"return &({value});"
+        # `return a < b ? a : b;`: each arm has an address, and the value
+        # chosen between them has none.
+        return f"return {_address_over_a_conditional(value)};"
 
     return re.sub(
         r"\breturn\s+([^;]+);",
@@ -25043,15 +30306,21 @@ def _elide_returns(
         return body
     # Only a class with a constructor of its own: the placement form runs one,
     # and an aggregate or a class with none has nothing for it to call.
-    if classes is None or held not in classes or _find_method(held, "", classes) is None:
+    if classes is None or held not in classes:
         return body
-    if not thrown:
+    # Except one whose members are filled in one at a time, which runs none.
+    runs_none = _find_method(held, "", classes) is None
+    if runs_none and _FILLED_MARK not in body:
+        return body
+    if not thrown and not runs_none:
         body = _EMPTY_RETURN.sub(f"return {held}();", body)
     code = _without_literals(body)
     # One temporary, built in the return itself.
     out: "list[str]" = []
     at = 0
     for found in re.finditer(rf"\breturn\s+{re.escape(held)}\s*([({{])", code):
+        if runs_none:
+            break
         opener = found.end() - 1
         try:
             closing = (
@@ -25073,12 +30342,10 @@ def _elide_returns(
         at = end
     out.append(body[at:])
     body = "".join(out)
-    if thrown:
-        return body
     # The same, after the pass that names temporaries has been through:
     # `V __py2bin_temp_1(0); return __py2bin_temp_1;` is still one object
     # built to be handed back.
-    body = _sub_code(
+    body = body if thrown else _sub_code(
         re.compile(
             rf"(?<![\w.>]){re.escape(held)}\s+(__py2bin_temp_\d+)\s*\(([^;]*)\)\s*;"
             r"\s*return\s+\1\s*;"
@@ -25089,51 +30356,167 @@ def _elide_returns(
         ),
     )
     code = _without_literals(body)
-    # One local, named by every return there is.
-    answers = re.findall(r"\breturn\b\s*([^;]*);", code)
-    named = {one.strip() for one in answers}
-    if len(named) != 1:
+    # A local that every return within its scope names. The last declared
+    # first, so nothing still to be looked at has moved.
+    named = {
+        one.group(1)
+        for one in re.finditer(r"\breturn\s+([A-Za-z_]\w*)\s*;", code)
+    } - set(parameters or ())
+    for local in sorted(named):
+        for declared in reversed(
+            list(
+                re.finditer(
+                    rf"(?<![\w.>]){re.escape(held)}\s+{re.escape(local)}\s*"
+                    rf"(?:\((?P<paren>[^;]*)\)|\{{(?P<brace>[^;]*)\}}"
+                    rf"|=\s*{re.escape(held)}\s*\((?P<made>[^;]*)\)"
+                    rf"|=\s*(?P<from>[^;]*?))?\s*;",
+                    _without_literals(body),
+                )
+            )
+        ):
+            body = _built_in_the_room(body, declared, local, held, classes, thrown)
+    return body
+
+
+#: `v[1]`, `o`, `it->second` - an object that is there already, named.
+_AN_OBJECT_THERE = re.compile(r"\**\s*[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[[^\[\]]*\])*")
+
+
+def _built_in_the_room(
+    body: str,
+    declared: "re.Match[str]",
+    local: str,
+    held: str,
+    classes: "dict[str, Class]",
+    thrown: bool = False,
+) -> str:
+    """`body` with the local `declared` built in the caller's room, if it can be.
+
+    Where every `return` in the scope of a local names it, the local is the
+    answer. Leaving its scope any other way has to take it apart: by falling
+    off the end of the block, which is written here, and not by a `break`, a
+    `continue` or a `goto`, which would have to be too.
+
+    With an exception in flight it leaves by a `return` of nothing, and the
+    local is taken apart on the way: it is marked as a part of the answer,
+    which is an object of this scope until the answer is given.
+    """
+
+    code = _without_literals(body)
+    end = declared.end()
+    depth = 0
+    shut = len(code)
+    for one in re.finditer(r"[{}]", code[end:]):
+        depth += 1 if one.group() == "{" else -1
+        if depth < 0:
+            shut = end + one.start()
+            break
+    scope = code[end:shut]
+    answers = re.findall(r"\breturn\b\s*([^;]*);", scope)
+    if thrown:
+        if (
+            [one.strip() for one in answers if one.strip()] != [local]
+            or not re.search(rf"\breturn\s+{re.escape(local)}\s*;\s*$", scope)
+        ):
+            return body
+    elif not answers or {one.strip() for one in answers} != {local}:
         return body
-    local = next(iter(named))
-    if not _A_NAME.fullmatch(local) or local in (parameters or ()):
+    # Its own name again, inside: which one a return there names is not
+    # asked.
+    if re.search(rf"(?<![\w.>]){re.escape(held)}\s+{re.escape(local)}\b", scope):
         return body
-    opening = code.find("{")
-    declared = re.search(
-        rf"(?<![\w.>]){re.escape(held)}\s+{re.escape(local)}\s*"
-        rf"(?:\((?P<paren>[^;]*)\)|\{{(?P<brace>[^;]*)\}}|=\s*{re.escape(held)}\s*\((?P<made>[^;]*)\))?\s*;",
-        code,
-    )
-    if declared is None or _depth_at(code, declared.start()) != 1:
-        return body
-    # Not one assigned to as a whole after it is declared: that is what a
-    # conditional's split leaves - `string id; if (c) { id = ...; }` - and
-    # assigned through as a reference, the room was never written. Nor one
-    # something else builds, marked as such right after its declaration.
-    if re.search(rf"(?<![\w.>]){re.escape(local)}\s*=(?!=)", code[declared.end():]):
-        return body
-    if re.match(rf"\s*{_FILLED_MARK}\s*\(", code[declared.end():]):
+    # Not one assigned to as a whole after it is declared with nothing to
+    # build it from: that is what a conditional's split leaves - `string id;
+    # if (c) { id = ...; }` - and assigned through as a reference, the room
+    # was never written.
+    if not any(declared.groupdict().values()) and re.search(
+        rf"(?<![\w.>]){re.escape(local)}\s*=(?!=)", scope
+    ):
         return body
     if declared.group("brace") is not None and not any(
         one.name == "" and one.parameters.strip() for one in classes[held].methods
     ):
         return body
-    arguments = next(
-        (
-            body[declared.start(group): declared.end(group)]
-            for group in ("paren", "brace", "made")
-            if declared.group(group) is not None
-        ),
-        "",
-    )
-    body = (
-        body[: declared.start()]
-        + f"{held} &{local} = *__ret; new (__ret) {held}({arguments});"
-        + body[declared.end():]
-    )
-    return _sub_code(
+    undone = ""
+    if _depth_at(code, declared.start()) != 1 and not re.search(
+        rf"\breturn\s+{re.escape(local)}\s*;\s*$", scope
+    ):
+        if re.search(r"\b(?:break|continue|goto|case|default)\b", scope):
+            return body
+        # What is declared after it is taken apart before it is, and where
+        # that is done is written later than this.
+        if any(
+            found.group(1) in classes
+            for found in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s+[A-Za-z_]\w*\s*[;=({]", scope)
+        ):
+            return body
+        if _find_method(held, "~", classes) is not None:
+            undone = f" {local}.~{held}(); "
+    if re.match(rf"\s*{_FILLED_MARK}\s*\(", scope):
+        # What a call answers, which it builds where it is told to: here.
+        filled = re.match(
+            rf"\s*{_FILLED_MARK}\s*\(\s*{re.escape(local)}\s*\)\s*;"
+            # Or a list, its members one at a time.
+            rf"(?=\s*(?:[A-Za-z_]\w*\s*\(\s*&\s*{re.escape(local)}\s*[,)]"
+            rf"|new\s*\(\(void \*\)&{re.escape(local)}\.|{re.escape(local)}(?:\.\w+|\[\w+\])+ = "
+            rf"|__py2bin_copy_into\(&{re.escape(local)}\.|for \(unsigned long __at_))",
+            scope,
+        )
+        if filled is None and thrown and re.search(
+            rf"\b(?:{_BUILT_MARK}\s*\(\s*{re.escape(local)}\s*\)"
+            rf"|{cpp_parts.PART}\s*\(\s*{re.escape(local)}\b)",
+            scope,
+        ):
+            # The same list, with a test after each member that can throw.
+            filled = re.match(
+                rf"\s*{_FILLED_MARK}\s*\(\s*{re.escape(local)}\s*\)\s*;", scope
+            )
+        if filled is None:
+            return body
+        built = ""
+        end += filled.end()
+    elif _find_method(held, "", classes) is None:
+        return body
+    elif declared.group("from") is not None:
+        source = body[declared.start("from"): declared.end("from")].strip()
+        if not (
+            source.startswith(_TAKEN) or _AN_OBJECT_THERE.fullmatch(source)
+        ) or source in ("this", "*this", "nullptr", "NULL", "true", "false"):
+            return body
+        built = f" new (__ret) {held}({source});"
+    else:
+        built = " new (__ret) {}({});".format(
+            held,
+            next(
+                (
+                    body[declared.start(group): declared.end(group)]
+                    for group in ("paren", "brace", "made")
+                    if declared.group(group) is not None
+                ),
+                "",
+            ),
+        )
+    inside = _sub_code(
         re.compile(rf"\breturn\s+{re.escape(local)}\s*;"),
-        body,
+        body[end:shut],
         lambda match, whole: "return;",
+    )
+    if thrown and _find_method(held, "~", classes) is not None:
+        stands = f" {cpp_parts.PART}((*__ret), {held});"
+        inside, marked = re.subn(
+            rf"\s*{_BUILT_MARK}\s*\(\s*{re.escape(local)}\s*\)\s*;", stands, inside
+        )
+        if not marked:
+            inside = stands + inside
+        inside = re.sub(
+            r"\breturn\s*;\s*$", f"{_EXPIRED_MARK}((*__ret)); return;", inside
+        )
+    return (
+        body[: declared.start()]
+        + f"{held} &{local} = *__ret;{built}"
+        + inside
+        + undone
+        + body[shut:]
     )
 
 
@@ -25223,7 +30606,11 @@ def _subobjects(found: Class, classes: "dict[str, Class]") -> "list[tuple[str, s
             parts.append((base, f"&this->{step}"))
     for member in found.members:
         held = member.ctype.replace("*", "").strip()
-        if "*" not in member.ctype and held in classes:
+        if (
+            "*" not in member.ctype
+            and held in classes
+            and not member.name.startswith(_UNBUILT)
+        ):
             parts.append((held, f"&this->{member.name}"))
     return parts
 
@@ -25343,7 +30730,11 @@ def _delegated_arguments_converted(
                 spelled is not None
                 and _class_named(_no_const(spelled, " ").replace("&", " ").strip())
                 != held
-                and _constructs_from(held, spelled, classes)
+                and (
+                    _constructs_from(held, spelled, classes)
+                    or _is_a_null(value, spelled)
+                    and _null_constructor(held, classes) is not None
+                )
             ):
                 value = f"{held}({value})"
         written.append(value)
@@ -25445,18 +30836,63 @@ def _base_initialiser(body: str, found: Class) -> "tuple[str, str | None]":
 
 
 
+def _built_where_declared(
+    found: Class,
+    classes: "dict[str, Class]",
+    named: "dict[str, str]",
+    scope: str,
+) -> "dict[str, str]":
+    """What builds each member of class type given a value where it is declared.
+
+    `P p = P(1, 2);` and `string s = "x";` build the member once, from what is
+    written, where the initialiser list says nothing of it - and are the only
+    way to build one whose class has no constructor taking nothing. Only what
+    is plainly such a value: another object, or a call that may answer one,
+    is assigned as it was.
+    """
+
+    held = {member.name: member for member in found.members}
+    built: "dict[str, str]" = {}
+    for name, value in found.member_values:
+        member = held.get(name)
+        if name in named or member is None or member.array or member.reference:
+            continue
+        kind = member.ctype.strip()
+        if kind not in classes or value.startswith("{"):
+            continue
+        bare = _without_literals(value)
+        opened = re.match(rf"{re.escape(kind)}\s*\(", bare)
+        if opened is not None and _closing_paren(bare, opened.end() - 1) == len(bare) - 1:
+            inside = value[opened.end(): -1].strip()
+        else:
+            opened, inside = None, value
+        given = [one.strip() for one in _split_arguments(inside) if one.strip()]
+        if "(" in _without_literals(inside) or not given:
+            continue
+        qualified = _this_qualified(inside, found, classes)
+        typed = _deduced_type(qualified, scope) if len(given) == 1 else None
+        if len(given) == 1 and (
+            typed is None or _class_named(typed) in classes and "*" not in typed
+        ):
+            continue
+        if _constructor_taking(_find_method(kind, "", classes) or kind, len(given), classes):
+            built[name] = qualified
+    return built
+
+
 def _open_with_member_values(
     body: str,
     found: Class,
     classes: "dict[str, Class]",
     named: "dict[str, str] | None" = None,
     unit: str = "",
-) -> str:
-    """Assign what each member was given where it was declared.
+) -> "dict[str, str]":
+    """What assigns each member what it was given where it was declared.
 
-    Put in after the subobjects are constructed and before anything the
-    constructor's own body does: a member of class type has to exist before
-    it can be assigned to, and what the author wrote has to win.
+    By the member's name, for the pass that builds the subobjects to put in
+    where the member's turn comes: a member of class type has to exist before
+    it can be assigned to, what is declared after it may read it, and what
+    the constructor's own body does has to win.
     """
 
     # Only the members the initialiser list did not name: C++ applies a
@@ -25468,17 +30904,35 @@ def _open_with_member_values(
         if name not in (named or {})
     ]
     if not values:
-        return body
+        return {}
     held = {member.name: member for member in found.members}
-    written = []
+    written: "dict[str, str]" = {}
     for name, value in values:
         member = held.get(name)
+        # `string n = string("xy", 2);` builds the member from what the call
+        # takes; C++ makes no other string on the way.
+        kind = member.ctype.strip() if member is not None and not member.array else ""
+        opened = re.match(rf"{re.escape(kind)}\s*\(", value) if kind in classes else None
+        if opened is not None and (
+            _closing_paren(_without_literals(value), opened.end() - 1) == len(value) - 1
+        ):
+            value = value[opened.end(): -1].strip()
+            handed = [one.strip() for one in _split_arguments(value) if one.strip()]
+            if not handed:
+                continue
+            if len(handed) > 1:
+                owner = _find_method(kind, "", classes) or kind
+                suffix = _call_suffix(owner, "", classes, handed, body)
+                written[name] = (
+                    f"{_c_name(owner, '', suffix)}(&this->{name}, {', '.join(handed)});"
+                )
+                continue
         # A member declared above may stand in the value - `int b = a + 1;`
         # - and the pass that points bare names at `this` read the body,
         # not this: the value was taken off its declaration before it ran.
         value = _this_qualified(value, found, classes)
         if member is not None and member.array:
-            written.append(_array_member_filled(member, value, found, classes))
+            written[name] = _array_member_filled(member, value, found, classes)
             continue
         if member is not None and member.reference:
             raise CppTranslationError(
@@ -25519,11 +30973,9 @@ def _open_with_member_values(
                 # one-argument constructors by the value's type.
                 owner = _find_method(kind, "", classes) or kind
                 suffix = _call_suffix(owner, "", classes, [value], body)
-                written.append(
-                    f"{_c_name(owner, '', suffix)}(&this->{name}, {value});"
-                )
+                written[name] = f"{_c_name(owner, '', suffix)}(&this->{name}, {value});"
                 continue
-            written.append(f"this->{name} = {value};")
+            written[name] = f"this->{name} = {value};"
             continue
         # A brace list is not an expression in C, so it cannot be assigned.
         # Written as an object that is initialised with it and then copied,
@@ -25539,7 +30991,7 @@ def _open_with_member_values(
             # A pointer to a function is carried with the name's place marked
             # and cannot be spelled in front of another name; it is a pointer,
             # and a pointer is assigned to.
-            written.append(f"this->{name} = {inside or '0'};")
+            written[name] = f"this->{name} = {inside or '0'};"
             continue
         arguments = [one.strip() for one in _split_arguments(inside) if one.strip()]
         kind = member.ctype.replace("*", "").strip()
@@ -25549,17 +31001,13 @@ def _open_with_member_values(
             and _same_class(arguments[0], kind, f"{unit}\n{body}", classes)
         ):
             # `Point p_{other_};` - a copy, which is an assignment in C.
-            written.append(f"this->{name} = {arguments[0]};")
+            written[name] = f"this->{name} = {arguments[0]};"
             continue
-        written.append(
+        written[name] = (
             f"{{ {member.ctype} __py2bin_init_{name} = {{{inside or '0'}}};"
             f" this->{name} = __py2bin_init_{name}; }}"
         )
-    if not written:
-        return body
-    spelled = " ".join(written)
-    opening = body.find("{")
-    return body[:opening + 1] + " " + spelled + body[opening + 1:]
+    return written
 
 
 def _array_member_filled(
@@ -25742,24 +31190,28 @@ def _braced_meanings(
 
 
 def _with_list_members(
-    body: str, braced: "dict[str, tuple[str, list[str]]]"
+    body: str,
+    braced: "dict[str, tuple[str, list[str]]]",
+    held: "dict[str, str]",
 ) -> str:
     """`std::vector<int> v_{1, 2, 3};` - the pushes it means, first in the body.
 
     Written as C++ against the bare member name, ahead of the pass that
     points names at `this` and the one that turns a call on a member into C,
     so both treat them exactly as they treat what the author wrote in the
-    body. The subobjects and the plain values are put in above them later,
-    so the vector is built before it is pushed to. A delegating constructor
+    body. The vector is built by the first of what is written, and an entry
+    says so, as for one the constructor's own list gives braces to: a member
+    built after it may ask how many it holds. A delegating constructor
     gets none: C++ leaves the members' own initialisers to the constructor
     it delegates to.
     """
 
     pushes = " ".join(
-        f"{name}.push_back({one});"
+        f"new ((void *)&this->{name}) {held[name]}(); "
+        + " ".join(f"{name}.push_back({one});" for one in arguments)
+        + f" {_MEMBER_INIT}({name}, {cpp_braced_members.BUILT_THERE});"
         for name, (meaning, arguments) in braced.items()
         if meaning == "list"
-        for one in arguments
     )
     if not pushes or _DELEGATE_INIT in body:
         return body
@@ -25829,10 +31281,6 @@ _AFTER_STATIC = re.compile(r"\bstatic\b[\w\s]*$")
 #: What the flag guarding a static local's constructor is called.
 _BUILT_SUFFIX = "__py2bin_built"
 
-#: And the one guarding a static local's members, when its list is written
-#: out one member at a time. See `_rewrite_brace_initialisers`.
-_LISTED_SUFFIX = "__py2bin_listed"
-
 
 def _undone_subobjects(body: str, found: Class, classes: "dict[str, Class]") -> str:
     """The exception pass's markers for what a constructor takes apart, as calls.
@@ -25866,6 +31314,56 @@ def _undone_subobjects(body: str, found: Class, classes: "dict[str, Class]") -> 
     return re.sub(rf"{_BASE_UNDO}\s*\(\s*\)\s*;", base, body)
 
 
+#: The classes whose default constructor is one this translator wrote, since
+#: C++ would have; and the copies of a class template whose own could not be
+#: run. Of either, one that holds something that cannot be built from nothing
+#: has no default constructor in C++: an object of it is always built from
+#: something - `P p{N(1), 2};`.
+_WRITTEN_FROM_NOTHING: "set[str]" = set()
+_LEFT_UNBUILT: "set[str]" = set()
+
+
+def _never_from_nothing(name: str, classes: "dict[str, Class]") -> bool:
+    """Whether C++ writes no default constructor for this class either."""
+
+    if name in _LEFT_UNBUILT:
+        return True
+    if name not in _WRITTEN_FROM_NOTHING:
+        return False
+    # A member given its value where it is declared needs nothing more:
+    # `Range r{1, 2};` in the class.
+    given = {f"&this->{member}" for member, _value in classes[name].member_values}
+    return any(
+        address not in given
+        and held in classes
+        and _not_built_from_nothing(held, classes)
+        for held, address in _subobjects(classes[name], classes)
+    )
+
+
+def _not_built_from_nothing(name: str, classes: "dict[str, Class]") -> bool:
+    """Whether an object of this class needs to be given something."""
+
+    methods = classes[name].methods
+    if any(m.name == "" and not m.parameters for m in methods):
+        return _never_from_nothing(name, classes)
+    return (
+        any(m.name == "" and m.parameters for m in methods)
+        and _with_what_was_left_out(name, [], classes) is None
+    )
+
+
+def _all_zeros(place: str) -> str:
+    """What stands there built from nothing, which for a plain member of any
+    shape is every byte of it zero."""
+
+    return (
+        f"{{ unsigned char *__py2bin_to = (unsigned char *)&{place}; "
+        f"unsigned long __py2bin_at; for (__py2bin_at = 0; __py2bin_at < "
+        f"sizeof({place}); __py2bin_at++) __py2bin_to[__py2bin_at] = 0; }}"
+    )
+
+
 def _open_with_subobjects(
     body: str,
     found: Class,
@@ -25875,8 +31373,11 @@ def _open_with_subobjects(
     scope: str = "",
     prepared: "dict[str, str] | None" = None,
     class_references: "set[str] | frozenset[str]" = frozenset(),
+    declared_values: "dict[str, str] | None" = None,
 ) -> str:
     named = dict(member_arguments or {})
+    #: What a member the list does not name was given where it is declared.
+    unnamed = dict(declared_values or {})
     #: What was written in front of each initialiser, put back in front of
     #: the subobject it builds. See `_initialiser_preparations`.
     ahead = dict(prepared or {})
@@ -25893,7 +31394,7 @@ def _open_with_subobjects(
     # Which overload builds a member is read off what the list passed, and
     # that is usually a parameter - declared in a head this body does not
     # hold. `Person(string n) : name(n)` picked the `const char *` one.
-    reading = f"{body}\n{reading_ahead}\n{scope}"
+    reading = f"{body}\n{reading_ahead}\n{scope}\nstruct {found.name} *this;"
     calls = []
     #: Which of the addresses below name a base rather than a member. A base
     #: shares this object's shared bases and is built with the form that does
@@ -26005,7 +31506,48 @@ def _open_with_subobjects(
         lines.extend(after)
         return lines
 
+    #: The members in the order they are declared, which is the order each has
+    #: its turn: one built from another reads what is already there.
+    order = [member.name for member in found.members]
+    reached = 0
+
+    def up_to(place: int) -> None:
+        """Give the plain members declared before that place their values."""
+
+        nonlocal reached
+        for name in order[reached:place]:
+            value = named.pop(name, None)
+            if value is not None:
+                calls.extend(before(name))
+                if not value.strip():
+                    # `k()`, and `k(rest...)` with nothing in the pack.
+                    calls.append(_all_zeros(f"this->{name}"))
+                elif value != cpp_braced_members.BUILT_THERE:
+                    # A reference to an object is carried as its address.
+                    held = "*" if value.strip() in class_references and not any(
+                        member.reference for member in found.members if member.name == name
+                    ) else ""
+                    calls.append(f"this->{name} = {held}{value};")
+            elif name in unnamed:
+                calls.append(unnamed.pop(name))
+        reached = max(reached, place)
+
+    # The pointer to the table goes in after the base constructor, which set
+    # it to *its* table, and before the members, which may be built from what
+    # a virtual call answers. Overwriting it here is what C++ means by the
+    # object becoming its own type as construction proceeds, and it is why a
+    # virtual call made from a base constructor reaches the base's version.
+    table = _table_pointer_lines(found, classes)
     for held, address in _subobjects(found, classes):
+        if address not in base_addresses:
+            calls.extend(table)
+            table = []
+            stands = address[len("&this->"):]
+            if stands in order:
+                up_to(order.index(stands))
+                if named.get(stands) == cpp_braced_members.BUILT_THERE:
+                    up_to(order.index(stands) + 1)
+                    continue
         if base_arguments is not None and address == "&this->__base":
             # Named in the initialiser list, so it is built with what was
             # written there rather than with nothing.
@@ -26045,8 +31587,20 @@ def _open_with_subobjects(
                 if arguments.strip()
                 else []
             )
+            # What a call answered by reference, held under a name of this
+            # translator's own: a pointer to the object, and its address.
+            referring = (
+                len(given) == 1
+                and given[0].startswith(_VALUE_PREFIX)
+                and re.search(
+                    rf"\b{re.escape(held)}\s*[*&]\s*{re.escape(given[0])}\s*=",
+                    reading_ahead,
+                )
+                is not None
+            )
             if len(given) == 1 and (
-                _same_class(given[0], held, reading, classes)
+                referring
+                or _same_class(given[0], held, reading, classes)
                 or not _constructor_taking(held, 1, classes)
             ):
                 # `Person(string n) : name(n)` names the copy constructor,
@@ -26061,7 +31615,7 @@ def _open_with_subobjects(
                 # source - and `&x` of it was the address of the pointer.
                 source = (
                     given[0]
-                    if given[0] in class_references
+                    if referring or given[0] in class_references
                     else f"&{given[0]}"
                 )
                 calls.append(
@@ -26070,9 +31624,17 @@ def _open_with_subobjects(
                 continue
             calls.extend(built(held, address, given, arguments))
             continue
-        if any(m.name == "" and m.parameters for m in classes[held].methods) and not any(
-            m.name == "" and not m.parameters for m in classes[held].methods
-        ) and _with_what_was_left_out(held, [], classes) is None:
+        if _not_built_from_nothing(held, classes):
+            if found.name in _INSTANTIATED or found.name.startswith(
+                "__py2bin_lambda_"
+            ):
+                # A member of a template is written only where it is used,
+                # and nothing can use this one. Nor is a closure built from
+                # nothing: what it captured is copied in where it is made.
+                _LEFT_UNBUILT.add(found.name)
+            if _never_from_nothing(found.name, classes):
+                # Never run: a declaration that would is refused.
+                continue
             raise CppTranslationError(
                 "<c++>", 0,
                 f"{found.name} holds a {held}, whose only constructor takes "
@@ -26081,14 +31643,9 @@ def _open_with_subobjects(
                 f"constructor taking nothing, or hold a pointer",
             )
         calls.extend(built(held, address, [], ""))
-    # After the base constructor, which set the pointer to *its* table.
-    # Overwriting it here is what C++ means by the object becoming its own
-    # type as construction proceeds, and it is why a virtual call made from a
-    # base constructor reaches the base's version.
-    calls.extend(_table_pointer_lines(found, classes))
-    # Whatever the list named that is not a subobject is an ordinary member,
-    # and an ordinary member is assigned to. After the constructions, because
-    # one of them may be what it is assigned from.
+    calls.extend(table)
+    up_to(len(order))
+    # Whatever the list named that is no member of this class's own.
     for name, value in named.items():
         calls.extend(before(name))
         calls.append(f"this->{name} = {value};")
@@ -26260,7 +31817,9 @@ def _answer_into_the_space(body: str, answering: "list[str]") -> str:
     return "".join(out)
 
 
-def _name_the_receiver(body: str, method: str, through_a_table: bool = False) -> str:
+def _name_the_receiver(
+    body: str, method: str, through_a_table: bool = False, reached_only: bool = False
+) -> str:
     """`name().c_str()` becomes `this->name().c_str()`.
 
     Only where the answer is used as an object: something reached on it, or
@@ -26276,7 +31835,8 @@ def _name_the_receiver(body: str, method: str, through_a_table: bool = False) ->
 
     Scanned rather than substituted because what follows the *closing* paren
     is the question, and the arguments in between may hold parens of their
-    own.
+    own. `reached_only` is for a method that answers a reference: anywhere
+    but in front of a `.` its call is an expression already.
     """
 
     bare = _without_literals(body)
@@ -26289,6 +31849,8 @@ def _name_the_receiver(body: str, method: str, through_a_table: bool = False) ->
         if close < 0:
             continue
         after = bare[close + 1:].lstrip()
+        if reached_only and not re.match(r"\.\s*[A-Za-z_]\w*\s*\(", after):
+            continue
         if not after.startswith((".", "->", "<<", ">>")):
             # Or where the answer is a value something is built from: the
             # whole of a declaration's initialiser, `V got = make(k);`. Every
@@ -26328,9 +31890,12 @@ def _name_the_receiver(body: str, method: str, through_a_table: bool = False) ->
 
 
 def _bare_method_calls(
-    body: str, owner: Class, classes: "dict[str, Class]", scope: str = ""
+    body: str, owner: Class, classes: "dict[str, Class]", scope: str = "",
+    wanted: "str | None" = None,
 ) -> str:
     """`sum()` inside a member is a call on `this`, and C has no such thing.
+
+    `wanted` is the class the member answers an object of, where it does.
 
     Written out here rather than left to the `this->` pass above, which points
     *names* at the object: a call is the name plus its argument list, and the
@@ -26348,11 +31913,31 @@ def _bare_method_calls(
     # it is an ordinary method call and every pass below knows the shape.
     for method in _reachable_methods(owner.name, classes):
         provider = _find_method(owner.name, method, classes)
-        if provider is None:
+        if provider is None or _means_the_outside(owner.name, method):
             continue
         member = _method_by_name(provider, method, classes)
-        if member is None or _returns_object(member, classes) is None:
+        if member is None:
             continue
+        by_reference = (
+            _returns_reference(member) and _plain_name(member.returns) in classes
+        )
+        if _returns_object(member, classes) is None and not by_reference:
+            continue
+        if (
+            wanted is not None
+            and not by_reference
+            and _returns_object(member, classes) != wanted
+            and method.isidentifier()
+            and not _is_shared(provider, method, classes)
+        ):
+            # `return make(k);` where `make` answers another class, which
+            # the answer is built from: not the caller's room handed on.
+            body = _map_code(
+                body,
+                lambda part, n=method: re.sub(
+                    rf"\breturn\s+(?={re.escape(n)}\s*\()", "return this->", part
+                ),
+            )
         if _is_shared(provider, method, classes):
             # A static member is never given the object, so it has no
             # receiver to give back. Named `this->escapeJson(state)` here, it
@@ -26365,11 +31950,12 @@ def _bare_method_calls(
             method,
             _is_polymorphic(owner.name, classes)
             and any(key[0] == method for key in _virtual_slots(owner.name, classes)),
+            by_reference,
         )
 
     for method in sorted(_reachable_methods(owner.name, classes), key=len, reverse=True):
         provider = _find_method(owner.name, method, classes)
-        if provider is None:
+        if provider is None or _means_the_outside(owner.name, method):
             continue
         reached = "this"
         if provider != owner.name:
@@ -26423,10 +32009,11 @@ def _dispatched_here(
     shared = _is_shared(provider, method, classes)
 
     def chosen(given: "list[str]"):
-        through = virtual(given) if virtual is not None else ""
-        if through:
-            return through, _dispatch_receiver(static, classes, "this")
         name = direct if isinstance(direct, str) else direct(given)
+        key = _slot_called(provider, method, len(given), name, classes)
+        through = virtual(given, key) if virtual is not None else ""
+        if through:
+            return through, _dispatch_receiver(static, classes, "this", key)
         return name, ("" if shared else reached)
 
     return chosen
@@ -26495,7 +32082,8 @@ def _type_code(spelled: str) -> str:
     table = _fixed_width_types()
     spread: "list[str]" = []
     for word in words:
-        held = table.get(word)
+        # The unit's own names for one as well: `typedef long long big;`.
+        held = table.get(word) or _UNIT_TYPEDEFS.get(word)
         spread.extend(held.split() if held is not None else [word])
     # And one spelling for each fundamental type: `unsigned` is `unsigned
     # int`, `long int` is `long`. Coded as written, `cout << u` on an
@@ -26524,11 +32112,11 @@ def _fixed_width_types() -> "dict[str, str]":
 
     global _FIXED_WIDTH
     if _FIXED_WIDTH is None:
-        from .c_frontend import _TYPEDEFS
+        from .c_frontend import typedefs_for
 
         _FIXED_WIDTH = {
             name: str(held)
-            for name, held in _TYPEDEFS.items()
+            for name, held in typedefs_for(_UNIT_TARGET).items()
             if str(held) != name
         }
     return _FIXED_WIDTH
@@ -26738,7 +32326,7 @@ def _chosen_overload(
         # in the unit and not in the block, so `hello.begin() + 1` asked of a
         # scope alone reads as the `1`. Anything else goes to the whole text
         # with a position, which is what it was always read from.
-        _argument_type(value, text, before, nearer)
+        _alias_read_through(_argument_type(value, text, before, nearer))
         for value in given
     ]
     if any(item is None for item in wanted):
@@ -26780,6 +32368,14 @@ def _chosen_overload(
         index
         for index, one in enumerate(given)
         if one.strip() in ("0", "nullptr")
+        # Or one a function that forwards was given.
+        or (
+            codes[index] == "void_p"
+            and not any(
+                _parameter_types(m.parameters)[index: index + 1] == ["void_p"]
+                for m in candidates
+            )
+        )
     ]
     if nulls:
         pointed = [
@@ -26892,6 +32488,25 @@ def _narrowed_by_what_is_known(
     return fits[0] if len(fits) == 1 else None
 
 
+def _alias_read_through(held: "str | None") -> "str | None":
+    """The type a name the unit gives a fundamental one stands for.
+
+    `typedef long long big;` in a function: `cout << wide[4]` on a `big *`
+    prints a `long long`, and no overload is written for a `big`.
+    """
+
+    if held is None or not _UNIT_TYPEDEFS:
+        return held
+    read = re.sub(
+        r"[A-Za-z_]\w*", lambda word: _UNIT_TYPEDEFS.get(word.group(), word.group()), held
+    )
+    if read == held:
+        return held
+    answer = _ReadType(read)
+    vars(answer).update(getattr(held, "__dict__", {}))
+    return answer
+
+
 def _call_suffix(
     owner: str,
     method: str,
@@ -26921,7 +32536,7 @@ def _call_suffix(
         # in the unit and not in the block, so `hello.begin() + 1` asked of a
         # scope alone reads as the `1`. Anything else goes to the whole text
         # with a position, which is what it was always read from.
-        _argument_type(value, text, before, nearer)
+        _alias_read_through(_argument_type(value, text, before, nearer))
         for value in given
     ]
     plausible = _without_objects_for_foreign_names(set_of, given, wanted, text, classes)
@@ -27101,12 +32716,15 @@ def _operands_are_not_objects(
     pieces: "list[str]" = []
     depth = 0
     start = 0
-    for index, letter in enumerate(bare.replace("->", "  ")):
+    # The `:` of a conditional parts two operands as its `?` does, and the
+    # `::` of a qualified name parts nothing.
+    parted = bare.replace("->", "  ").replace("::", "  ")
+    for index, letter in enumerate(parted):
         if letter in "([":
             depth += 1
         elif letter in ")]":
             depth -= 1
-        elif depth == 0 and letter in _AN_OPERATOR:
+        elif depth == 0 and (letter == ":" or letter in _AN_OPERATOR):
             pieces.append(value[start:index])
             start = index + 1
     pieces.append(value[start:])
@@ -27656,7 +33274,12 @@ def _class_added_to(
         )
     elif after.group(2) is not None:
         element = _element_of(held, classes) if held is not None else None
-        if element is None and held is not None:
+        if held in classes and re.search(
+            r"\*\s*(?:const\s*)?$", _declaration_above(body, name, at) or ""
+        ):
+            # A pointer to several of them: `"-" + s[0]`.
+            element = held
+        if element not in classes:
             # No container at all: `"+" + t.names[1]` where `names` is an
             # array of strings in a struct, which is known by the class its
             # elements are. The whole subscript is asked, so that `"a" +
@@ -27821,6 +33444,115 @@ def _hoist_prefix_object_operator(
     return body, False
 
 
+#: `*p + ` where the star is not a product's, and `+ *q`: an operand reached
+#: through a pointer, on the left of an operator and on the right of one.
+_A_STAR_ON_THE_LEFT = re.compile(
+    r"((?:[(,;{}=!?:]|&&|\|\||<<|\breturn\b|^)\s*)\*\s*([A-Za-z_]\w*)"
+    r"(?=\s*(?:[-+/%|^&*](?![=+\->&|])|<<|>>))"
+)
+_A_STAR_ON_THE_RIGHT = re.compile(
+    r"((?<![-+/%|^&*<>=(,])\s*[-+/%|^]\s*)\*\s*([A-Za-z_]\w*)\b(?!\s*(?:[\[(.]|->|\+\+|--))"
+)
+
+
+def _stars_as_elements(
+    body: str,
+    classes: "dict[str, Class]",
+    known: "dict[str, str]",
+    pointers: "set[str]",
+    referenced: "set[str]",
+) -> str:
+    """`*p + *q` on objects as `p[0] + q[0]`, which is what they are.
+
+    The passes that give an operator's answer room read an element of what a
+    pointer reaches, and nothing with a star in front of it. Only where the
+    class has an operator answering an object: a number is left as it is.
+    """
+
+    if "*" not in body:
+        return body
+    answering: "dict[str, bool]" = {}
+
+    def one(match: "re.Match[str]") -> str:
+        name = match.group(2)
+        held = known.get(name)
+        if held not in classes or name not in pointers or name in referenced:
+            return match.group(0)
+        if held not in answering:
+            answering[held] = any(
+                (owner := _find_method(held, method, classes)) is not None
+                and _method_named_returning(owner, method, classes) is not None
+                for symbol, method in _OPERATOR_NAMES.items()
+                if symbol not in ("[]", "()", "=")
+            )
+        return f"{match.group(1)}{name}[0]" if answering[held] else match.group(0)
+
+    return _map_code(
+        body,
+        lambda part: _A_STAR_ON_THE_RIGHT.sub(one, _A_STAR_ON_THE_LEFT.sub(one, part)),
+    )
+
+
+#: `(*held)->name +` and `table[key] +`: an operand on the left that is an
+#: object no name reaches.
+_AN_OPERAND_REACHED = re.compile(
+    r"(?:[(,;{}=?:]|<<|&&|\|\||\breturn\b)\s*"
+    r"(\(\s*\*\s*[A-Za-z_]\w*\s*\)\s*->\s*[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*"
+    r"|([A-Za-z_]\w*)\s*\[[^\[\];]*\])\s*([-+*/%&|^])(?![=&|+\->])"
+)
+
+
+def _operands_given_names(
+    body: str,
+    classes: "dict[str, Class]",
+    known: "dict[str, str]",
+    pointers: "set[str]",
+    counter: "list[int]",
+    scope: str,
+) -> str:
+    """`held->name + "!"` where `held` is a holder reached by a reference.
+
+    The operator answers an object, which needs a declaration to fill, and
+    the passes that write one read a name on the left. So what is reached is
+    bound to one, as a reference would be.
+    """
+
+    at = 0
+    for _round in range(_HOIST_ROUNDS):
+        bare = _without_literals(body)
+        found = _AN_OPERAND_REACHED.search(bare, at)
+        if found is None:
+            return body
+        at = found.end(1)
+        indexed = found.group(2)
+        if indexed is not None and (
+            indexed in pointers
+            or known.get(indexed) not in classes
+        ):
+            continue
+        spelled = body[found.start(1): found.end(1)]
+        read = _deduced_type(spelled, scope, found.start(1))
+        held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+        if held not in classes:
+            continue
+        name = _OPERATOR_NAMES[found.group(3)]
+        owner = _find_method(held, name, classes)
+        if owner is None or _method_named_returning(owner, name, classes) is None:
+            continue
+        begins = _statement_start(body, found.start(1))
+        while begins < len(body) and body[begins] in " \t\n":
+            begins += 1
+        counter[0] += 1
+        made = f"{_OPERATOR_PREFIX}{counter[0]}"
+        bound = f"{held} &{made} = {spelled}; "
+        body = (
+            body[:begins] + bound + body[begins: found.start(1)] + made
+            + body[found.end(1):]
+        )
+        at = begins + len(bound)
+    return body
+
+
 def _hoist_object_operators(
     body: str,
     classes: "dict[str, Class]",
@@ -27845,6 +33577,7 @@ def _hoist_object_operators(
     # still has a literal to name.
     if not known and '"' not in body:
         return body
+    body = _stars_as_elements(body, classes, known, pointers, referenced)
     for _round in range(_HOIST_ROUNDS):
         found = None
         # A member of a known object is an operand too: `b.name + "#"`, and
@@ -27942,6 +33675,7 @@ def _hoist_object_operators(
         counter[0] += 1
         made = f"{_OPERATOR_PREFIX}{counter[0]}"
         known[made] = held
+        begins = _ahead_of_what_comes_later(body, begins, at, end)
         body = (
             body[:begins]
             + f"{held} {made} = {body[at:end].strip()}; "
@@ -27955,7 +33689,8 @@ def _hoist_object_operators(
 #: `(held).m()` - parentheses around a single name, with a member reached
 #: through them.
 _AROUND_A_NAME = re.compile(
-    r"(?<![\w)\]])\(\s*([A-Za-z_]\w*)\s*\)(?=\s*(?:\.|->))"
+    # Nor what `dynamic_cast<D *>(p)` is a cast of.
+    r"(?<![\w)\]])(?<!\*>)\(\s*([A-Za-z_]\w*)\s*\)(?=\s*(?:\.|->))"
 )
 
 #: What the pass above calls what it writes. Its own prefix, so a temporary
@@ -28280,10 +34015,15 @@ def _free_value_initialisers(
     # ends so it can go.
     return re.sub(r"\x00drop[^;]*;", ";", body), filled
 
-#: `_CALL_ON`, with a subscript allowed at any step of the receiver.
+#: `struct V name;`, an object of the scope it stands in.
+_A_DECLARED_OBJECT = re.compile(r"(?<![\w.>])struct\s+([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*;")
+
+#: `_CALL_ON`, with a subscript allowed at any step of the receiver - or
+#: `(*held)->m()`, which is what a reference to a holder has become.
 _CALL_ON_AN_ELEMENT = re.compile(
     r"(?<![.\w>])((?:this\s*->\s*)?[A-Za-z_]\w*(?:\s*\[[^\[\];]*\])*"
-    r"(?:\s*(?:\.|->)\s*[A-Za-z_]\w*(?:\s*\[[^\[\];]*\])*)*?)"
+    r"(?:\s*(?:\.|->)\s*[A-Za-z_]\w*(?:\s*\[[^\[\];]*\])*)*?"
+    r"|\(\s*\*\s*[A-Za-z_]\w*\s*\)(?=\s*->))"
     r"\s*(\.|->)\s*([A-Za-z_]\w*)\s*\("
 )
 
@@ -28320,6 +34060,339 @@ def _in_a_loop_condition(body: str, at: int) -> bool:
             clauses += 1
         index -= 1
     return False
+
+
+#: `Num __py2bin_temp_2(1);`, `vector__int __py2bin_brace_1;` and what fills
+#: that one - something already written ahead of the statement it is used in.
+_WRITTEN_AHEAD = re.compile(
+    r"\s*(?:(?:const\s+)?[A-Za-z_]\w*\s*[&*]?\s*)?(?<!\w)"
+    r"(__py2bin_(?:temp|value|brace|operand|call|holder)_\d+)\s*(?=[;({=.\[])"
+)
+
+
+def _ahead_of_what_comes_later(body: str, start: int, first: int, close: int) -> int:
+    """Where what `body[first:close]` makes is declared, in its statement at `start`.
+
+    Ahead of what is already written for anything to the right of it.
+    `next().minus(Num(1))` makes what the method is called on before the
+    argument - C++17 says so - and two arguments are made in the order they
+    are written; but each kind of temporary is written out by a pass of its
+    own, and the one that ran second put its own behind the other's.
+    """
+
+    if first <= start:
+        return start
+    at = start
+    while True:
+        end = at
+        while end > 0 and body[end - 1] in " \t\n":
+            end -= 1
+        if end == 0 or body[end - 1] != ";":
+            return at
+        begins = _statement_start(body, end - 1)
+        ahead = _WRITTEN_AHEAD.match(body, begins)
+        if ahead is None or ahead.end() > end:
+            return at
+        name = re.compile(rf"(?<!\w){re.escape(ahead.group(1))}(?!\w)")
+        if name.search(body, start, close) is not None or (
+            name.search(body, close) is None and name.search(body, at, start) is None
+        ):
+            return at
+        at = begins
+
+
+def _class_past_members(
+    held: "str | None", steps: "list[str]", classes: "dict[str, Class]"
+) -> "tuple[str, bool] | None":
+    """The class of `x.a->b` where `x` is a `held`, and whether it is a pointer."""
+
+    pointer = False
+    for step in steps:
+        if held not in classes:
+            return None
+        member = next(
+            (one for one in _reachable_members(classes[held], classes)
+             if one[0].name == step),
+            None,
+        )
+        if member is None or member[0].ctype.count("*") > 1:
+            return None
+        pointer = "*" in member[0].ctype
+        held = _class_named(re.sub(
+            r"\b(?:const|volatile|struct)\b|[*&]", " ", member[0].ctype
+        ).strip())
+    return (held, pointer) if held in classes else None
+
+
+#: `->name(`: a method called through an arrow.
+_CALLED_THROUGH_AN_ARROW = re.compile(r"(->)\s*([A-Za-z_]\w*)\s*\(")
+
+
+def _name_a_reached_pointer(
+    body: str,
+    classes: "dict[str, Class]",
+    known: "dict[str, str]",
+    counter: "list[int]",
+    scope: str,
+) -> "str | None":
+    """`find(1)->name()` and `node->next->name()`, the pointer given a name.
+
+    A method that answers an object is given room for it by what it is called
+    on, which has to be a name. The pointer a call answers is one once it is
+    kept, and so is the one a member holds - asked for once, before anything
+    the method is handed is made.
+    """
+
+    if "->" not in body:
+        return None
+    bare = _without_literals(body)
+    text = f"{body}\n{scope}"
+    for found in _CALLED_THROUGH_AN_ARROW.finditer(bare):
+        arrow = found.start(1)
+        receiver = _receiver_before(bare, arrow)
+        if not receiver or receiver.isidentifier() or receiver == "this":
+            continue
+        first = bare.rfind(receiver, 0, arrow)
+        if first < 0 or re.match(
+            # What C is told to do with a type, and what is no value.
+            r"(?:sizeof|return|new|delete|throw|if|while|for|switch)\b", receiver
+        ):
+            continue
+        # The members at the end of it, read from their classes; what they are
+        # members of, from the names this scope knows or from the text.
+        stem = re.match(
+            r"(.*?)((?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)$", receiver, re.S
+        )
+        steps = re.findall(r"[A-Za-z_]\w*", stem.group(2))
+        spelled = re.sub(r"\s*(->|\.)\s*", r"\1", stem.group(1).strip())
+        while steps and f"{spelled}->{steps[0]}" in known:
+            spelled = f"{spelled}->{steps.pop(0)}"
+        held, pointer = known.get(spelled), False
+        if held is None:
+            read = re.sub(
+                r"\b(?:const|volatile|struct)\b|&", " ",
+                _deduced_type(body[first: first + len(stem.group(1))].strip(), text, first)
+                or "",
+            ).strip()
+            if read.count("*") > 1:
+                continue
+            held, pointer = read.replace("*", " ").strip(), "*" in read
+        elif not steps:
+            continue
+        if held not in classes:
+            continue
+        reached = _class_past_members(held, steps, classes) if steps else (held, pointer)
+        if reached is None or not reached[1]:
+            continue
+        called = found.group(2)
+        owner = _find_method(reached[0], called, classes)
+        if owner is None or not any(
+            _returns_object(one, classes) is not None
+            or (_returns_reference(one) and _class_named(
+                re.sub(r"\b(?:const|volatile|struct)\b|&", " ", one.returns).strip()
+            ) in classes)
+            for one in _overload_set(owner, called, classes)
+        ):
+            continue
+        if _in_a_loop_condition(body, first):
+            continue
+        counter[0] += 1
+        name = f"{_VALUE_PREFIX}{counter[0]}"
+        known[name] = reached[0]
+        start = _ahead_of_what_comes_later(
+            body, _statement_start(body, first), first, arrow
+        )
+        return (
+            f"{body[:start]}{reached[0]} *{name} = {body[first:arrow].strip()}; "
+            f"{body[start:first]}{name}{body[arrow:]}"
+        )
+    return None
+
+
+#: `V all[2]`: a declaration of several, however many and whatever they hold.
+_SEVERAL_DECLARED = re.compile(r"(?<![.\w>])([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\[")
+
+
+def _objects_by_name(
+    body: str,
+    classes: "dict[str, Class]",
+    known: "dict[str, str]",
+    pointers: "set[str]",
+    referenced: "set[str]",
+    arrays: "dict[str, str]",
+) -> "dict[str, str]":
+    """The names that are one object here, or a reference to one.
+
+    Not a pointer to one, nor several of them: `p++` and `p[1]` on those are
+    C's own, whatever the class has of the same spelling. What this body
+    declares a name to be is what it is, whoever else uses it.
+    """
+
+    found: "dict[str, str]" = {}
+    for name, held in known.items():
+        if name in arrays or (name in pointers and name not in referenced):
+            continue
+        steps = re.findall(r"[A-Za-z_]\w*", name)
+        if len(steps) > 1 and _several_of_them(known.get(steps[0]), steps[1:], classes):
+            continue
+        found[name] = held
+    bare = _without_literals(body)
+    for pattern in (_SEVERAL_DECLARED, _OBJECT_POINTER):
+        for match in pattern.finditer(bare):
+            if match.group(1) in classes:
+                found.pop(match.group(2), None)
+    for pattern in (_OBJECT, _VALUE_INIT, _ANY_INIT):
+        for match in pattern.finditer(bare):
+            if match.group(1) in classes:
+                found[match.group(2)] = match.group(1)
+    for match in _LOCAL_REFERENCE.finditer(bare):
+        held = _no_const(match.group(1), "").strip()
+        if held in classes and _could_start_a_declaration(bare, match.start()):
+            found[match.group(2)] = held
+    return found
+
+
+def _several_of_them(
+    held: "str | None", steps: "list[str]", classes: "dict[str, Class]"
+) -> bool:
+    """Whether the member `x.a.b` reaches from a `held` is an array."""
+
+    for number, step in enumerate(steps):
+        if held not in classes:
+            return False
+        member = next(
+            (one for one in _reachable_members(classes[held], classes)
+             if one[0].name == step),
+            None,
+        )
+        if member is None:
+            return False
+        if number == len(steps) - 1:
+            return bool(member[0].array.strip())
+        held = _class_named(re.sub(
+            r"\b(?:const|volatile|struct)\b|[*&]", " ", member[0].ctype
+        ).strip())
+    return False
+
+
+#: `at++`, `this->at++`, `held.at--` and `(*p)++`.
+_AN_INCREMENT_AFTER = re.compile(
+    r"(?<![.\w>])(?:\(\s*\*\s*([A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*)\s*\)"
+    r"|([A-Za-z_]\w*)((?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*))\s*(\+\+|--)(?!\s*[\w(])"
+)
+
+
+def _increments_as_calls(
+    body: str,
+    classes: "dict[str, Class]",
+    objects: "dict[str, str]",
+    known: "dict[str, str]",
+) -> str:
+    """`at++` as the method call it is, where the class answers an object.
+
+    What it answers is the object as it was, which needs somewhere to be put
+    wherever it is written: alone, in a loop's head, or under a `*` that is
+    asked of the old one - `*at++` reads where `at` was and moves it on. Read
+    as a sign beside a name, the star was put to `at` first, and the program
+    counted up what was there and never moved.
+    """
+
+    bare = _without_literals(body)
+    out: "list[str]" = []
+    at = 0
+    for found in _AN_INCREMENT_AFTER.finditer(bare):
+        starred, root, steps, sign = found.groups()
+        if starred is not None:
+            if starred in objects:
+                # A `*` of the class's own, answering whatever that answers.
+                continue
+            held, reached = known.get(starred), f"{starred}->"
+            named = re.findall(r"[A-Za-z_]\w*", starred)
+            if len(named) > 1:
+                past = _class_past_members(known.get(named[0]), named[1:], classes)
+                held = past[0] if past is not None and past[1] else None
+            elif held is None:
+                held = _class_named((_deduced_type(starred, body) or "").replace("*", " ").strip())
+        else:
+            held = objects.get(root)
+            named = re.findall(r"[A-Za-z_]\w*", steps)
+            if named:
+                holder = held or known.get(root)
+                past = _class_past_members(holder, named, classes)
+                held = (
+                    past[0]
+                    if past is not None and not past[1]
+                    and not _several_of_them(holder, named, classes)
+                    else None
+                )
+            reached = f"{body[found.start(2): found.end(3)].rstrip()}."
+        method = "op_inc_post" if sign == "++" else "op_dec_post"
+        owner = _find_method(held, method, classes) if held in classes else None
+        if owner is None or not _method_named(owner, method, classes, returns_object=True):
+            continue
+        out.append(f"{body[at: found.start()]}{reached}{method}()")
+        at = found.end()
+    out.append(body[at:])
+    return "".join(out)
+
+
+def _subscripts_answering_objects(
+    body: str,
+    classes: "dict[str, Class]",
+    objects: "dict[str, str]",
+    known: "dict[str, str]",
+) -> str:
+    """`a[2]` as the method call it is, where `operator[]` answers an object.
+
+    Not a reference to one, which is an address and is written where it
+    stands: an object needs somewhere to be put, and the passes that give a
+    method's answer a place read a call. `objects` is what
+    `_objects_by_name` answers: `p[2]` on a pointer is what C says it is, and
+    `(*p)[2]` is asked of the object it reaches.
+    """
+
+    starred = {
+        name: held for name, held in {**_declared_objects(body, classes), **known}.items()
+        if name not in objects and "*" in body
+    }
+    for name, held in [*objects.items(), *starred.items()]:
+        owner = _find_method(held, "op_index", classes) if held in classes else None
+        if owner is None:
+            continue
+        forms = _overload_set(owner, "op_index", classes)
+        if not forms or any(
+            "&" in one.returns or _returns_object(one, classes) is None for one in forms
+        ):
+            continue
+        at = 0
+        pattern = re.compile(
+            rf"(?<![\w.>]){re.escape(name)}\s*\["
+            if name in objects
+            else rf"(?<![\w\s)\]])\s*\(\s*\*\s*{re.escape(name)}\s*\)\s*\["
+        )
+        reached = f"{name}." if name in objects else f"{name}->"
+        while True:
+            bare = _without_literals(body)
+            found = pattern.search(bare, at)
+            if found is None:
+                break
+            at = found.end()
+            declared = name in objects and re.search(
+                r"([A-Za-z_]\w*)[\s*&]+$", bare[: found.start()]
+            )
+            if declared and (
+                declared.group(1) in classes or declared.group(1) in _ARITHMETIC_WORDS
+            ):
+                continue
+            close = _closing_bracket(bare, found.end() - 1)
+            if close < 0:
+                continue
+            start = len(body[: found.end()]) - len(found.group(0).lstrip())
+            body = (
+                f"{body[:start]}{reached}op_index("
+                f"{body[found.end(): close]}){body[close + 1:]}"
+            )
+    return body
 
 
 def _hoist_value_returns(
@@ -28398,7 +34471,7 @@ def _hoist_value_returns(
             # the call inside one was given the space for the other's
             # answer. Inside a class its own member is the one meant.
             provider = _find_method(own, method_name, classes)
-            if provider is None:
+            if provider is None or _means_the_outside(own, method_name):
                 continue
             answers = {
                 _returns_object(one, classes)
@@ -28430,6 +34503,10 @@ def _hoist_value_returns(
     def settled(text: str, match: "re.Match[str]", close: int) -> bool:
         """Whether this call still needs somewhere to write its answer."""
 
+        # `Scale f(3);` builds the object; the calls on it come after.
+        declared = re.search(r"(?<![.\w>])([A-Za-z_]\w*)\s+$", text[: match.start()])
+        if declared is not None and declared.group(1) in classes:
+            return False
         return not _already_a_declaration(text, match)
 
     # `Rect::name()` inside a class derived from `Rect` is, by here, the call
@@ -28523,6 +34600,17 @@ def _hoist_value_returns(
             receiver, _reach, method = match.groups()
             receiver = re.sub(r"\s+", "", receiver)
             holds = known.get(receiver) or paths.get(receiver)
+            starred = receiver.startswith("(")
+            if starred:
+                holds = known.get(receiver[2:-1])
+                ahead = re.search(r"([A-Za-z_]\w*|[)\]])\s*$", body[: match.start()])
+                if (
+                    holds is None
+                    or _arrow_target(holds, classes) is None
+                    # `f (*x)->m()`: the argument list of a call.
+                    or (ahead is not None and ahead.group(1) not in _NOT_A_TYPE)
+                ):
+                    continue
             if holds is None and "[" in receiver:
                 # An element - of an array of objects, or what a container's
                 # subscript reaches - is a receiver as much as a name is:
@@ -28536,7 +34624,7 @@ def _hoist_value_returns(
                 holds = read if read in classes else None
             if holds is None:
                 continue
-            owner = _find_method(holds, method, classes)
+            owner = None if starred else _find_method(holds, method, classes)
             if owner is not None and _reach == "->" and receiver in known:
                 # An arrow on a holder whose own class has a method of that
                 # name too: `got->value()` on an `optional<Item>` is
@@ -28607,16 +34695,26 @@ def _hoist_value_returns(
                 # its `const`: `const string &name() const` is how a getter
                 # is written, and read as `const string` it named no class -
                 # so `s.name()[1]` indexed the struct itself.
+                if "*" in member.returns:
+                    # `v.back()->go()` on a container of pointers: what the
+                    # reference reaches is a pointer, kept as one where an
+                    # arrow follows it and no object to hold where none does.
+                    ending = _closing_paren(body, match.end() - 1)
+                    if member.returns.count("*") > 1 or not re.match(
+                        r"\s*->", body[ending + 1:]
+                    ):
+                        continue
                 declared = re.sub(
                     r"\b(?:const|volatile)\b", " ", member.returns
                 ).replace("&", "").replace("*", "").strip()
                 if declared not in classes:
                     continue
-                by_reference = True
+                by_reference = "*" not in member.returns
+                a_pointer = not by_reference
             elif declared is None:
                 continue
             else:
-                by_reference = False
+                by_reference = a_pointer = False
             close = _closing_paren(body, match.end() - 1)
             if close < 0:
                 continue
@@ -28658,7 +34756,9 @@ def _hoist_value_returns(
                     counter[0] += 1
                     name = f"{_VALUE_PREFIX}{counter[0]}"
                     known[name] = holds
-                    start = _statement_start(body, match.start())
+                    start = _ahead_of_what_comes_later(
+                        body, _statement_start(body, match.start()), match.start(), close
+                    )
                     body = (
                         body[:start]
                         + f"{holds} &{name} = {body[match.start(1): match.end(1)]}; "
@@ -28668,19 +34768,28 @@ def _hoist_value_returns(
                     )
                     renamed = True
                     break
-            found = (match, close, declared, by_reference, False)
+            found = (
+                match, close, f"{declared} *" if a_pointer else declared,
+                by_reference, False,
+            )
             break
         if renamed:
             continue
         if found is None:
             found = self_standing(body)
         if found is None:
-            return body
+            named = _name_a_reached_pointer(body, classes, known, counter, scope)
+            if named is None:
+                return body
+            body = named
+            continue
         match, close, held, by_reference, dereference = found
         counter[0] += 1
         name = f"{_VALUE_PREFIX}{counter[0]}"
-        known[name] = held
-        start = _statement_start(body, match.start())
+        known[name] = held.removesuffix(" *")
+        start = _ahead_of_what_comes_later(
+            body, _statement_start(body, match.start()), match.start(), close + 1
+        )
         call = body[match.start(): close + 1]
         if dereference:
             call = f"(*{call})"
@@ -29124,6 +35233,77 @@ def _inherited_constructors(text: str) -> str:
 _LEFT_NUMBER_OPERATOR = "__py2bin_number_"
 
 
+def _numbers_made_operands(text: str) -> str:
+    """`1 + n` where only `operator+(const Num &, const Num &)` is written.
+
+    C++ makes a `Num` of the number, by the constructor that takes one. A
+    literal is all that is read here, and only where no operator of that
+    name takes a number on its left.
+    """
+
+    bare = _without_literals(text)
+    both: "set[tuple[str, str]]" = set()
+    number: "set[tuple[str, str]]" = set()
+    for match in _FREE_OPERATOR.finditer(bare):
+        if _depth_at(bare, match.start()) != 0:
+            continue
+        parts = [
+            [
+                word for word in one.replace("&", " ").split()
+                if word not in ("const", "volatile", "struct")
+            ]
+            for one in _split_arguments(match.group(3)) if "*" not in one
+        ]
+        if len(parts) != 2 or not all(parts) or len(parts[1]) != 2:
+            continue
+        if parts[0][0] == parts[1][0]:
+            both.add((match.group(2), parts[1][0]))
+        else:
+            number.add((match.group(2), parts[1][0]))
+    edits: "list[tuple[int, int, str]]" = []
+    for symbol, owner in sorted(both - number):
+        if symbol not in ("+", "-", "*", "/", "%"):
+            continue
+        head = _class_body_of(bare, owner)
+        if head is None:
+            continue
+        # A constructor's own list may still stand in front of its body.
+        built = _at_its_own_level(bare[head.end(): _matching(bare, head.end() - 1) - 1])
+        words = "|".join(sorted(_ARITHMETIC_WORDS))
+        if re.search(
+            rf"(?<![\w~.>]){re.escape(owner)}\s*\(\s*(?:(?:const|{words})\s+)+&?\s*\w+\s*\)",
+            built,
+        ) is None or re.search(
+            rf"\bexplicit\s+(?:constexpr\s+)?{re.escape(owner)}\s*\(", built
+        ):
+            continue
+        for use in re.finditer(
+            r"(?<![\w.])((?:\d[\w.]*|\.\d\w*))\s*" + re.escape(symbol)
+            + r"(?![=" + re.escape(symbol) + r"])\s*([A-Za-z_]\w*)(?!\w)",
+            bare,
+        ):
+            ahead = bare[: use.start()].rstrip()
+            if not re.search(r"(?:[(,;{}=?:]|\breturn|<<)$", ahead):
+                continue
+            at = use.end()
+            if use.group(2) == owner:
+                if not bare[at:].lstrip().startswith("("):
+                    continue
+                at = _closing_paren(bare, bare.index("(", at)) + 1
+                if at <= 0:
+                    continue
+            else:
+                held = _deduced_type(use.group(2), text, use.start())
+                if held is None or "*" in held or _class_named(held.replace("&", " ")) != owner:
+                    continue
+            if not re.match(r"\s*(?:[),;}:?]|<<|[+\-](?![+\-=]))", bare[at:]):
+                continue
+            edits.append((use.start(1), use.end(1), f"{owner}({use.group(1)})"))
+    for start, end, written in sorted(set(edits), reverse=True):
+        text = text[:start] + written + text[end:]
+    return text
+
+
 def _number_first_operators(text: str) -> str:
     """`Vec2 operator*(double k, const Vec2 &v)` and `2.0 * a`.
 
@@ -29409,6 +35589,91 @@ def _lift_friends(text: str) -> str:
 _A_LOOP_KEYWORD = re.compile(r"(?<![.\w>])(while|for)\s*\(")
 
 
+class _Answering(set):
+    """The names that answer an object, and what each name's parameters are."""
+
+    #: Of every function taking an object: its parameter lists, each a list
+    #: saying of each parameter whether it is an object.
+    taking: "dict[str, list[list[bool]]]" = {}
+
+
+#: `look(const T &t) {` - a head, or a declaration.
+_A_HEAD = re.compile(
+    r"(?<![\w])([A-Za-z_]\w*)\s*\(([^(){};]*)\)\s*"
+    r"(?:const\b\s*)?(?:override\b\s*)?(?:final\b\s*)?(?:=\s*0\s*)?[;{]"
+)
+
+
+#: `unsigned long n`, `T &t`, `vector<int> v` - one parameter.
+_A_PARAMETER = re.compile(
+    r"\s*(?:(?:unsigned|signed|long|short)\s+)*([A-Za-z_][\w:]*(?:\s*<.*>)?)"
+    r"([&*\s]*)([A-Za-z_]\w*)?\s*(?:\[[^\]]*\]\s*)*",
+    re.S,
+)
+
+
+def _functions_taking_objects(text: str) -> "dict[str, list[list[bool]]]":
+    """Each function and method with an object among its parameters."""
+
+    found: "dict[str, list[list[bool]]]" = {}
+    for head in _A_HEAD.finditer(_without_literals(text)):
+        parts = [one.strip() for one in _split_arguments(head.group(2)) if one.strip()]
+        kinds: "list[bool]" = []
+        for part in parts:
+            words = re.sub(r"\b(?:const|volatile|struct)\b", " ", part.partition("=")[0])
+            typed = _A_PARAMETER.fullmatch(words)
+            named = _class_named(typed.group(1)) if typed is not None else ""
+            if typed is None or (
+                typed.group(3) is None
+                and named not in _CLASS_NAMES
+                and typed.group(1) not in _ARITHMETIC_WORDS
+            ):
+                break  # `look(k);` and `return look(k + 1);` are calls
+            kinds.append("*" not in typed.group(2) and (
+                named in _CLASS_NAMES or typed.group(1) in _CLASS_NAMES
+            ))
+        else:
+            if parts:
+                found.setdefault(head.group(1), []).append(kinds)
+    return {name: lists for name, lists in found.items() if any(map(any, lists))}
+
+
+def _converts_an_argument(
+    bare: str, head: str, called: "re.Match[str]", answering: "set[str]",
+    text: str, at: int,
+) -> bool:
+    """Whether that call builds an object from what it is handed.
+
+    `look(i)` where `look` takes a `const T &`. Only where what is handed is
+    known not to be an object, and no function of that name takes it as it
+    is.
+    """
+
+    lists = getattr(answering, "taking", {}).get(called.group(1))
+    if not lists or bare[called.end() - 1] != "(":
+        return False
+    shut = _closing_paren(bare, called.end() - 1)
+    if shut < 0:
+        return False
+    given = [one.strip() for one in _split_arguments(head[called.end(): shut]) if one.strip()]
+    for index, value in enumerate(given):
+        fitting = [one for one in lists if len(one) >= len(given)]
+        if not fitting or not all(one[index] for one in fitting):
+            continue
+        typed = next(
+            (named for pattern, named in _LITERAL_TYPES if pattern.match(value)),
+            None,
+        ) or (_deduced_type(value, text, at) if text else None)
+        if typed is None:
+            continue
+        words = re.sub(r"\b(?:const|volatile)\b|&", " ", typed).split()
+        if words and all(
+            one.strip("*") in _ARITHMETIC_WORDS or not one.strip("*") for one in words
+        ):
+            return True
+    return False
+
+
 def _names_answering_objects(text: str) -> "set[str]":
     """Every function, method and operator here that answers a class by value."""
 
@@ -29425,7 +35690,43 @@ def _names_answering_objects(text: str) -> "set[str]":
     # And an operator that can throw, under the name it was given: its call
     # is lifted to a statement of its own to be tested after, whatever it
     # answers, so it stands where an object made would.
-    return found | _OPERATORS_NAMED
+    answering = _Answering(found | _OPERATORS_NAMED)
+    answering.taking = _functions_taking_objects(text)
+    answering.referring = _names_answering_references(text)
+    return answering
+
+
+def _names_answering_references(text: str) -> "set[str]":
+    """Every function and method of the program's that answers an object by reference.
+
+    What one answers is named ahead of its statement, as an object made is.
+    py2bin's own - `back`, `at` - are left out: nothing can be seen of when
+    one of those runs.
+    """
+
+    classes = "|".join(re.escape(one) for one in sorted(_CLASS_NAMES, key=len, reverse=True))
+    if not classes:
+        return set()
+    bare = _without_literals(text)
+    shipped = _classes_shipped()
+    own: "list[tuple[int, int]]" = []
+    for head in _CLASS_HEAD.finditer(bare):
+        named = head.group(2)
+        if named.split("__")[0] in shipped or named in shipped or named.startswith("__"):
+            try:
+                own.append((head.start(), _matching(bare, head.end() - 1)))
+            except ValueError:
+                continue
+    found = set()
+    for answered in re.finditer(
+        rf"(?<![.\w>*&])(?:{classes})(?:\s*<[^<>;{{}}()]*>)?\s*(?:const\s*)?&\s*"
+        r"([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:(?:const|noexcept|override|final)\s*)*\{",
+        bare,
+    ):
+        if any(start < answered.start() < shut for start, shut in own):
+            continue
+        found.add(answered.group(1))
+    return found
 
 
 #: The names given to the operators of this unit that can throw.
@@ -29451,6 +35752,12 @@ def _makes_an_object(
     for called in re.finditer(r"(?<![\w])([A-Za-z_]\w*)\s*[({]", bare):
         name = called.group(1)
         if name in answering or name in _CLASS_NAMES:
+            return True
+        # What one answers by reference is named ahead of its statement too:
+        # `q && q->name() == "a"` called `name` on a null `q`.
+        if not certain and name in getattr(answering, "referring", ()):
+            return True
+        if _converts_an_argument(bare, head, called, answering, text, at):
             return True
     symbols = {
         name[len("operator"):]
@@ -29493,6 +35800,103 @@ _A_METHOD_BODY_OPENS = re.compile(
 #: at its start, which is how the passes tell this translator's temporaries
 #: from a program's variables, and skip them as names an operator reads.
 _ITSELF = "this__itself"
+
+
+#: `p->operator++(`, `a[1].operator()(`: an operator called as the method it is.
+_CALLED_AS_A_METHOD = re.compile(
+    r"(?:\.|->)\s*(operator\s*(\(\s*\)|\[\s*\]|[-+*/%^&|~!=<>,]+))\s*(?=\()"
+)
+
+#: `++*p`, `-a[1]`, `!(*p)`: an operator in front of what is reached rather
+#: than named.
+_AHEAD_OF_WHAT_IS_REACHED = re.compile(
+    r"(\+\+|--|[-!~*])\s*(?:\*\s*([A-Za-z_]\w*)\b(?!\s*(?:->|[.\[(]))"
+    r"|\(\s*\*\s*([A-Za-z_]\w*)\s*\)(?!\s*(?:->|[.\[(]))"
+    r"|([A-Za-z_]\w*)\s*(?=\[))"
+)
+
+
+def _operators_called_by_name(text: str) -> str:
+    """`++*p` and `p->operator++()` as the call of a method they both are.
+
+    The passes that write an operator's call read its operand as a name, and
+    `*p` and `a[1]` are none. A method called on either is read by every one
+    of them, and an operator is a method with a name of its own.
+    """
+
+    code = _without_literals(text)
+    if "operator" not in code:
+        return text
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _CALLED_AS_A_METHOD.finditer(code):
+        symbol = re.sub(r"\s+", "", found.group(2))
+        shut = _closing_paren(code, found.end())
+        if symbol not in _OPERATOR_NAMES or shut < 0:
+            continue
+        given = text[found.end() + 1: shut].strip()
+        named = _operator_method_name(symbol, not given)
+        if given and named in _POSTFIX:
+            edits.append((found.end() + 1, shut, ""))
+            named = _POSTFIX[named]
+        edits.append((found.start(1), found.end(1), named))
+    #: Which operators each class has that take nothing, its bases' included.
+    alone: "dict[str, set[str]]" = {}
+    above: "dict[str, list[str]]" = {}
+    for name, opens, closes, inherits in _class_definitions(code):
+        alone[name] = {
+            symbol
+            for symbol in re.findall(
+                r"\boperator\s*(\+\+|--|[-!~*])\s*\(\s*(?:void\s*)?\)", code[opens: closes]
+            )
+        }
+        above[name] = re.findall(r"[A-Za-z_]\w*", inherits or "")
+    if any(alone.values()):
+
+        def has(owner: str, symbol: str, seen: "frozenset[str]" = frozenset()) -> bool:
+            if owner in seen or owner not in alone:
+                return False
+            return symbol in alone[owner] or any(
+                has(one, symbol, seen | {owner}) for one in above[owner]
+            )
+
+        for found in _AHEAD_OF_WHAT_IS_REACHED.finditer(code):
+            symbol = found.group(1)
+            ahead = code[: found.start()].rstrip()
+            if symbol != "!" and ahead and (
+                ahead[-1].isalnum() or ahead[-1] in "_)]\"'"
+            ) and _WITHOUT_AN_OPERAND.search(ahead[-8:]) is None:
+                continue
+            if ahead.endswith(symbol[0]) or _depth_at(code, found.start()) == 0:
+                continue
+            name = found.group(2) or found.group(3)
+            ends = found.end()
+            if name is None:
+                name = found.group(4)
+                while code[ends: ends + 1] == "[":
+                    ends = _closing_bracket(code, ends) + 1
+                    if ends <= 0:
+                        break
+                if ends <= 0 or re.match(r"\s*(?:->|[.(])", code[ends:]):
+                    continue
+                held = _deduced_type(text[found.start(4): ends], text, found.start())
+                written = f"{text[found.start(4): ends]}."
+            else:
+                pointed = _deduced_type(name, text, found.start())
+                held = pointed.rstrip()[:-1] if (pointed or "").rstrip().endswith("*") else None
+                written = f"{name}->"
+            owner = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", held or "").strip()
+            if owner in _CLASS_NAMES and has(owner, symbol):
+                edits.append((
+                    found.start(), ends,
+                    f"{written}{_operator_method_name(symbol, True)}()",
+                ))
+    at = len(text) + 1
+    for start, end, new in sorted(edits, reverse=True):
+        if end > at:
+            continue
+        text = text[:start] + new + text[end:]
+        at = start
+    return text
 
 
 def _name_the_object_itself(text: str) -> str:
@@ -29542,11 +35946,25 @@ def _name_the_object_itself(text: str) -> str:
         if not uses:
             continue
         owner = _enclosing_class(text, opening)
+        if owner is None:
+            # Defined outside its class, whose name is in front of its own.
+            within = re.before(r"([A-Za-z_]\w*)\s*::\s*$", bare, named.start())
+            owner = within.group(1) if within is not None else None
         if owner is None or owner not in _CLASS_NAMES:
             continue
         constant = "const " if re.search(r"\bconst\b", bare[head_close:opening]) else ""
         for use in uses:
-            edits.append((opening + use.start(), opening + use.end(), _ITSELF))
+            began, ended = opening + use.start(), opening + use.end()
+            # `(*this)(i, j)` is a call on the name, without its parentheses.
+            around = re.compile(r"\s*\)").match(bare, ended)
+            ahead = bare[:began].rstrip()
+            if (
+                around is not None
+                and ahead.endswith("(")
+                and not re.search(r"[\w)\]>]\s*$", ahead[:-1])
+            ):
+                began, ended = len(ahead) - 1, around.end()
+            edits.append((began, ended, _ITSELF))
         edits.append((opening + 1, opening + 1, f" {constant}{owner} &{_ITSELF} = *this;"))
     for start, end, written in sorted(edits, key=lambda one: (one[0], one[1]), reverse=True):
         text = text[:start] + written + text[end:]
@@ -29669,6 +36087,96 @@ def _loops_whose_heads_make_objects(text: str) -> str:
             f"{stepped}{again} = 1; {asked}{text[body_open: body_close]} }} }}"
         )
         text = text[: found.start()] + made + text[body_close:]
+
+
+#: An `if` or a `switch` where a statement can begin.
+_A_CONDITION_KEYWORD = re.compile(r"(?<![.\w>#])(if|switch)\s*\(")
+
+
+_ELSE_IF = re.compile(r"(?<![\w])else\s+(if)\s*\(")
+
+
+def _end_of_an_if(bare: str, closing: int) -> int:
+    """Where the `if` whose condition closes there ends, its `else`s with it.
+
+    Every body is braced by the time this is asked; -1 for one that is not.
+    """
+
+    while True:
+        opened = re.match(r"\s*\{", bare[closing + 1: closing + 200])
+        if opened is None:
+            return -1
+        end = _matching(bare, closing + opened.end())
+        more = re.match(r"\s*else\b\s*(if\s*\()?", bare[end: end + 200])
+        if more is None:
+            return end
+        if more.group(1) is None:
+            opening = end + more.end()
+            return _matching(bare, opening) if bare[opening: opening + 1] == "{" else -1
+        closing = _closing_paren(bare, end + more.end() - 1)
+        if closing < 0:
+            return -1
+
+
+def _conditions_that_make_objects(text: str) -> str:
+    """`if (look(T(7)) == 7) { ... }` with its condition a statement.
+
+    What a condition makes is taken apart before the branch runs: `if
+    (locked(Guard(m)))` has let go of the lock by then. Left in the `if`,
+    there was nowhere between the two to say so, and it was taken apart at
+    the end of the scope. So the answer is read first, and is what is asked.
+
+    Not one that declares what it asks about: that lives as long as the
+    branches do. One written straight after an `else` is given braces first,
+    which is the room in front of it.
+    """
+
+    answering = _names_answering_objects(text)
+    if not answering and not _CLASS_NAMES:
+        return text
+    while True:
+        bare = _without_literals(text)
+        for found in _ELSE_IF.finditer(bare):
+            opening = found.end() - 1
+            closing = _closing_paren(bare, opening)
+            if closing < 0 or not _makes_an_object(
+                text[opening + 1: closing], answering, text, found.start(), certain=True
+            ):
+                continue
+            end = _end_of_an_if(bare, closing)
+            if end > 0:
+                break
+        else:
+            break
+        start = found.start(1)
+        text = f"{text[:start]}{{ {text[start:end]} }}{text[end:]}"
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _A_CONDITION_KEYWORD.finditer(bare):
+        opening = found.end() - 1
+        closing = _closing_paren(bare, opening)
+        if closing < 0:
+            continue
+        head = text[opening + 1: closing]
+        if ";" in bare[opening:closing] or "{" in bare[opening:closing]:
+            continue
+        if _DECLARED_WITH_A_VALUE.match(head.strip()):
+            continue
+        ahead = bare[max(0, found.start() - 40): found.start()].rstrip()
+        if ahead[-1:] not in (";", "{", "}"):
+            continue
+        if not _makes_an_object(head, answering, text, found.start(), certain=True):
+            continue
+        name = f"__py2bin_asked_{len(edits) + 1}"
+        edits.append((
+            found.start(),
+            closing + 1,
+            f"_Bool {name} = !({head}); if (!{name})"
+            if found.group(1) == "if"
+            else f"long long {name} = ({head}); switch ({name})",
+        ))
+    for start, end, written in reversed(edits):
+        text = text[:start] + written + text[end:]
+    return text
 
 
 #: A label a statement may stand behind: a `case`, a `default`, or a name a
@@ -30189,7 +36697,12 @@ def _short_circuit_in(
         left, right = (lo, last), (last + 2, hi)
         if makes(bare[right[0]: right[1]]):
             return (symbol, lo, hi, left, right)
-        return _short_circuit_in(bare, lo, last, makes)
+        inner = _short_circuit_in(bare, lo, last, makes)
+        if inner is not None and inner[0] in ("&&", "||") and inner[1:3] == left:
+            # The rest of the chain is asked while what the start of it made
+            # is still there.
+            return (symbol, lo, hi, left, right)
+        return inner
     for start, end, called in _groups_at_top(bare, lo, hi):
         inner = _short_circuit_in(bare, start, end, makes, arguments=called)
         if inner is not None:
@@ -30318,6 +36831,8 @@ def _a_conditionals_type(
         if held is None or held.strip() == "void":
             spelled.append(None)
             continue
+        # What a call answers by reference is the object.
+        held = _what_is_copied(held)
         held = re.sub(r"\s+", " ", held.replace("&", " ")).strip()
         if "*" not in held:
             held = re.sub(r"\b(?:const|volatile)\b", " ", held)
@@ -30369,6 +36884,112 @@ def _a_conditionals_type(
     return None
 
 
+def _refers_to_an_object(arm: str, text: str, at: int) -> "str | None":
+    """The type `arm` names an object of, `const` kept, where it names one.
+
+    A name or a path to a member, or a call that answers a reference: what
+    has an address, and is not made by being evaluated.
+    """
+
+    written = arm.strip()
+    held = _deduced_type(written, text, at)
+    if held is None:
+        return None
+    if getattr(held, "answers_a_reference", False):
+        return str(held).rstrip()[:-1].strip()
+    if "*" in held:
+        return None
+    if written.startswith("*"):
+        # What a pointer reaches: `*first`, `*(last - 1)`.
+        reached = written[1:].strip()
+        through = _deduced_type(reached, text, at)
+        if through is None or "*" not in through or not (
+            reached.isidentifier()
+            or (reached[0] == "(" and _closing_paren(reached, 0) == len(reached) - 1)
+        ):
+            return None
+    elif not re.fullmatch(
+        r"[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*", written
+    ):
+        return None
+    return str(held).replace("&", " ").strip()
+
+
+def _makers_in(written: str, answering: "set[str]", text: str, at: int) -> int:
+    """How many things in `written` may make an object: calls, and operators.
+
+    One that answers a reference makes nothing, so the set is taken without
+    the names that do.
+    """
+
+    answering = set(answering)
+    if not _makes_an_object(written, answering, text, at):
+        return 0
+    bare = _without_literals(written)
+    count = 0
+    for called in re.finditer(r"(?<![\w])([A-Za-z_]\w*)\s*[({]", bare):
+        name = called.group(1)
+        if name in answering or name in _CLASS_NAMES or _converts_an_argument(
+            bare, written, called, answering, text, at
+        ):
+            count += 1
+    for symbol in _operator_symbols(answering):
+        count += len(re.findall(
+            rf"(?<![-+*/%&|^=<>!]){re.escape(symbol)}(?![=>{re.escape(symbol[-1])}])", bare
+        ))
+    return max(count, 1)
+
+
+def _made_and_left(
+    arm: str, held: "str | None", named: bool, answering: "set[str]", text: str, at: int
+) -> bool:
+    """Whether an arm of a conditional makes an object that is not its answer.
+
+    `label(1).c_str()` makes a string and answers where its text is, and
+    `box(2).name()` a member of the box: what is made has to last as long as
+    what reads the answer, which is the whole statement. `label(1)` is what
+    it answers.
+    """
+
+    while (
+        arm.strip().startswith("(")
+        and _closing_paren(_without_literals(arm.strip()), 0) == len(arm.strip()) - 1
+    ):
+        arm = arm.strip()[1:-1]
+    arm = arm.strip()
+    makers = _makers_in(arm, answering, text, at)
+    if not makers:
+        return False
+    if held not in _CLASS_NAMES or named:
+        return True
+    bare = _without_literals(arm)
+    whole = re.match(r"[A-Za-z_]\w*\s*([({])", bare)
+    if whole is not None:
+        opening = whole.end() - 1
+        closing = (
+            _closing_paren(bare, opening) if whole.group(1) == "("
+            else _matching(bare, opening) - 1
+        )
+        if closing == len(bare) - 1:
+            return makers > 1
+    return makers > 1 or re.search(r"[)}]\s*(?:\.|->|\[)", bare) is not None
+
+
+#: How many conditionals a statement may ask and still be written once an arm
+#: for the sake of when what they make is taken apart, and nothing else.
+_FEW = 3
+
+#: How many `&&` and `||` one condition may have and still be written with
+#: each operand inside the block of the one before it, and how long that may
+#: get: `(a && b) || c` asks `c` in two places.
+_ASKED_IN_PLACE = 12
+_DECIDED_AT_MOST = 40_000
+
+#: How long what one statement is written as may get: each conditional whose
+#: arms make something writes the statement once an arm.
+_WRITTEN_ONCE_AN_ARM = 1_000_000
+
+
 def _lowered_conditionals(
     expression: str,
     bare: str,
@@ -30378,21 +36999,93 @@ def _lowered_conditionals(
     counter: "list[int]",
     filename: str,
     discarded: bool = False,
-) -> "tuple[str, str]":
-    """What goes ahead of a statement, and what its expression becomes.
+    sink: "object | None" = None,
+) -> "tuple[str, str | None]":
+    """What goes ahead of the statement, and the expression left to evaluate.
 
-    Each conditional whose skipped side makes an object becomes the `if` it
-    means, ahead of the statement, and the statement reads its answer from a
+    The outermost conditional that needs it, and then what is left. Each is a
     name: `a && b` is a flag set where `a` holds and then `b` does, `a || b`
     one set where either does - asked in that order - and `c ? x : y` an
     object the arm `c` picks gives its value. What each side makes is then
     made inside the `if` that evaluates it, which is the only place it is.
     `discarded` is for an expression statement, whose value nothing reads:
     a conditional that is the whole of one is an `if` and nothing else.
+
+    `sink` is what is done with the value of `expression`, written as a
+    statement: given to a name, returned, asked, or nothing. Where an arm
+    makes something its answer is not - `puts(c ? label(1).c_str() : "none")`
+    - that has to last until the statement is done, so the statement is
+    written in the arm: `if (c) { puts(label(1).c_str()); } else {
+    puts("none"); }`. The expression left is then None: it has been used.
     """
 
     def makes(spelled: str) -> bool:
         return _makes_an_object(spelled, answering, text, at)
+
+    def lowered(written: str, into: "object | None") -> "tuple[str, str | None]":
+        return _lowered_conditionals(
+            written, _without_literals(written), answering, text, at, counter,
+            filename, False, into,
+        )
+
+    def questioned(span: "tuple[int, int]") -> "tuple[str, str]":
+        """An operand that is asked whether it holds, and nothing more."""
+
+        counter[0] += 1
+        flag = f"__py2bin_either_{counter[0]}"
+        ahead, rest = lowered(
+            expression[span[0]: span[1]].strip(),
+            lambda value: f"if ({value}) {{ {flag} = 1; }}",
+        )
+        return (f"_Bool {flag} = 0; {ahead}", flag) if rest is None else (ahead, rest)
+
+    def written_as(value: str, into) -> str:
+        """The statements that evaluate `value` and do `into` with it."""
+
+        ahead, rest = lowered(value, into)
+        return ahead if rest is None else ahead + into(rest)
+
+    def decided(first: int, last: int, holds, fails) -> str:
+        """The statements that ask `expression[first:last]` and do one or the other.
+
+        `holds` and `fails` write what is done, each time it is wanted. What
+        comes after an operand is written inside the block that asked it, so
+        what the operand made is there until all of it is done, and is taken
+        apart after everything made later: C++ keeps what each operand of
+        `a && b && c` made until the whole of it has an answer.
+        """
+
+        # Trimmed by what is written: a literal is nothing but spaces in the
+        # copy with the literals blanked, and went with the space around it.
+        while first < last and expression[first] in " \t\r\n":
+            first += 1
+        while last > first and expression[last - 1] in " \t\r\n":
+            last -= 1
+        opening = first + 1 if bare[first: first + 1] == "!" else first
+        while opening < last and expression[opening] in " \t\r\n":
+            opening += 1
+        if bare[opening: opening + 1] == "(" and _closing_paren(bare, opening) == last - 1:
+            if opening != first:
+                holds, fails = fails, holds
+            return decided(opening + 1, last - 1, holds, fails)
+        there = _operators_at_top(bare, first, last)
+        if makes(bare[first:last]) and not any(
+            symbol in ("?", ",") or symbol in _ASSIGNMENT_OPERATORS
+            for _at, symbol in there
+        ):
+            for symbol in ("||", "&&"):
+                places = [place for place, one in there if one == symbol]
+                if not places:
+                    continue
+                left, right = (first, places[-1]), (places[-1] + 2, last)
+                if symbol == "&&":
+                    return decided(*left, lambda: decided(*right, holds, fails), fails)
+                return decided(*left, holds, lambda: decided(*right, holds, fails))
+        ahead, asked = questioned((first, last))
+        otherwise = fails()
+        return f"{ahead}if ({asked}) {{ {holds()} }}" + (
+            f" else {{ {otherwise} }}" if otherwise else ""
+        )
 
     found = _short_circuit_in(bare, 0, len(bare), makes)
     if found is None:
@@ -30405,12 +37098,6 @@ def _lowered_conditionals(
     while end > start and expression[end - 1] in " \t\r\n":
         end -= 1
 
-    def part(span: "tuple[int, int]") -> "tuple[str, str]":
-        written = expression[span[0]: span[1]].strip()
-        return _lowered_conditionals(
-            written, _without_literals(written), answering, text, at, counter, filename
-        )
-
     whole = expression[start:end].strip()
     alone = discarded and not expression[:start].strip() and not expression[end:].strip()
     # Taken before the operands are read: each of them takes numbers of its
@@ -30420,35 +37107,88 @@ def _lowered_conditionals(
     number = counter[0]
     if kind in ("&&", "||"):
         name = f"__py2bin_{'both' if kind == '&&' else 'either'}_{number}"
-        before_left, left = part(found[3])
-        before_right, right = part(found[4])
-        if kind == "&&":
-            ahead = (
-                f"_Bool {name} = 0; {before_left}if ({left}) {{ "
-                f"{before_right}if ({right}) {{ {name} = 1; }} }}; "
-            )
+        outer = expression[:start] + name + expression[end:]
+        # Where the statement goes on to call something with the answer, that
+        # is done before what the operands made is taken apart, so it is done
+        # inside too - where the caller of this said how.
+        goes_on = sink is not None and re.search(
+            r"[\w)\]>]\s*\(", _without_literals(expression[:start] + expression[end:])
+        ) is not None
+
+        def settled(value: int) -> str:
+            given = f"{name} = 1; " if value else ""
+            return given + (written_as(outer, sink) if goes_on else "")
+
+        ahead = None
+        if whole.count("&&") + whole.count("||") <= _ASKED_IN_PLACE:
+            ahead = decided(start, end, lambda: settled(1), lambda: settled(0))
+            if len(ahead) > _DECIDED_AT_MOST:
+                ahead = None
+        if ahead is not None:
+            ahead = f"_Bool {name} = 0; {{ {ahead} }}; "
+            if goes_on:
+                return ahead, None
         else:
-            ahead = (
-                f"_Bool {name} = 0; {before_left}if ({left}) {{ {name} = 1; }} "
-                f"else {{ {before_right}if ({right}) {{ {name} = 1; }} }}; "
-            )
+            before_left, left = questioned(found[3])
+            before_right, right = questioned(found[4])
+            # In a block, at whose end what the two sides made is taken apart.
+            if kind == "&&":
+                ahead = (
+                    f"_Bool {name} = 0; {{ {before_left}if ({left}) {{ "
+                    f"{before_right}if ({right}) {{ {name} = 1; }} }} }}; "
+                )
+            else:
+                ahead = (
+                    f"_Bool {name} = 0; {{ {before_left}if ({left}) {{ {name} = 1; }} "
+                    f"else {{ {before_right}if ({right}) {{ {name} = 1; }} }} }}; "
+                )
     else:
         arms = [
             expression[found[4][0]: found[4][1]].strip(),
             expression[found[5][0]: found[5][1]].strip(),
         ]
-        before_asked, asked = part(found[3])
-        before_then, then = part(found[4])
-        before_else, otherwise = part(found[5])
         thrown = [re.match(r"throw\b", arm) is not None for arm in arms]
+        # What the question makes - `Tr(3).ok() ? Tr(4).n : 0` - lasts as long
+        # as the statement does, through the arm that is taken, and no longer.
+        asks = makes(_without_literals(expression[found[3][0]: found[3][1]]))
+        opens, shuts = ("{ ", "; }; ") if asks else ("", "; ")
+
+        def chosen(into, given: "list[str]") -> str:
+            """The `if` that picks an arm, and does `into` with its value."""
+
+            branches = [
+                written_as(value, (lambda one: f"{one};") if throws else into)
+                for value, throws in zip(given, thrown)
+            ]
+            question = _without_literals(expression[found[3][0]: found[3][1]])
+            if question.count("&&") + question.count("||") <= _FEW:
+                # Asked with each arm inside what the question made.
+                picked = decided(
+                    *found[3], lambda: branches[0], lambda: branches[1]
+                )
+            else:
+                before_asked, asked = questioned(found[3])
+                picked = (
+                    f"{before_asked}if ({asked}) {{ {branches[0]} }} "
+                    f"else {{ {branches[1]} }}"
+                )
+            made = f"{opens}{picked}{shuts}"
+            if len(made) > _WRITTEN_ONCE_AN_ARM:
+                raise CppTranslationError(
+                    filename,
+                    _line_of(text, at),
+                    f"this statement asks more conditionals like `{whole}` than "
+                    "py2bin writes out: what an arm of one makes lasts until the "
+                    "statement is done, so the statement is written once for each "
+                    "way they can go. Give what some of them answer names of "
+                    "their own first",
+                )
+            return made
+
         if alone:
             # Nothing reads what it answers: an `if`, and the statement is
             # left with nothing to do.
-            ahead = (
-                f"{before_asked}if ({asked}) {{ {before_then}{then}; }} "
-                f"else {{ {before_else}{otherwise}; }}; "
-            )
-            return ahead, ""
+            return chosen(lambda value: f"{value};", arms), ""
         held = _a_conditionals_type(arms, text, at)
         if held is None:
             surely = [
@@ -30469,32 +37209,78 @@ def _lowered_conditionals(
             # left as it was.
             return "", expression
 
-        def given(target: str, value: str, throws: bool, declared: str = "") -> str:
-            return f"{value};" if throws else f"{declared}{target} = {value};"
-
-        if held in _CLASS_NAMES:
+        named = [_refers_to_an_object(arm, text, at) for arm in arms]
+        referring = held in _CLASS_NAMES and all(named)
+        left = [
+            not throws and _made_and_left(arm, held, referring, answering, text, at)
+            for arm, throws in zip(arms, thrown)
+        ]
+        # A number is worked out before what it was read from goes; where it
+        # is, or what a class made of it may hold, is not.
+        lasting = any(left) and (held in _CLASS_NAMES or "*" in held)
+        if sink is not None and (
+            lasting
+            or (held in _CLASS_NAMES and asks)
+            # What a number was read from is still taken apart with the
+            # statement and not before the rest of it is done.
+            or ((any(left) or asks) and _FEW >= len(re.findall(r"\?", bare)))
+        ):
+            given = []
+            for arm in arms:
+                value = arm
+                own = _deduced_type(arm, text, at)
+                own = re.sub(
+                    r"\b(?:const|volatile|struct)\b|[&\s]", "",
+                    str(_what_is_copied(own)) if own is not None else "",
+                )
+                if own != re.sub(r"\b(?:const|volatile|struct)\b|[&\s]", "", held):
+                    # The conditional's type and not the arm's: `c ?
+                    # name.c_str() : 0` answers a pointer either way.
+                    value = f"{held}({arm})" if held in _CLASS_NAMES else f"({held})({arm})"
+                given.append(expression[:start] + value + expression[end:])
+            for index, throws in enumerate(thrown):
+                if throws:
+                    given[index] = arms[index]
+            return chosen(sink, given), None
+        if lasting and (referring or "*" in held):
+            raise CppTranslationError(
+                filename,
+                _line_of(text, at),
+                f"what `{whole}` answers is inside an object an arm of it makes, "
+                "which C++ keeps until the whole statement is done - and py2bin "
+                "cannot write this statement once for each arm. Give the object "
+                "a name of its own ahead of the statement",
+            )
+        if referring:
+            # Both name an object, so the conditional is the one chosen and
+            # not a copy of it: `p ? p->name() : fallback`.
+            name = f"__py2bin_pick_{number}"
+            fixed = "const " if any("const" in one.split() for one in named) else ""
+            ahead = f"{fixed}{held} *{name}; " + chosen(
+                lambda value: f"{name} = &({value});", arms
+            )
+            # In the parentheses the conditional was in, where it was in some.
+            wrapped = expression[:start].rstrip().endswith("(") and (
+                expression[end:].lstrip().startswith(")")
+            )
+            name = f"*{name}" if wrapped else f"(*{name})"
+        elif held in _CLASS_NAMES:
             # Built by the arm that is chosen, as C++17 builds it: a stand-in
             # declared in each arm, which every pass builds the way it builds
             # any declaration, and which is renamed to the object afterwards.
             name = f"__py2bin_made_{number}"
-            into = f"{_INTO_PREFIX}{name}"
-            ahead = (
-                f"{held} {name}; {_FILLED_MARK}({name}); {before_asked}"
-                f"if ({asked}) {{ {before_then}{given(into, then, thrown[0], held + ' ')} }} "
-                f"else {{ {before_else}{given(into, otherwise, thrown[1], held + ' ')} }}; "
+            ahead = f"{held} {name}; {_FILLED_MARK}({name}); " + chosen(
+                lambda value: f"{held} {_INTO_PREFIX}__py2bin_made_{number} = {value};", arms
             )
         else:
             name = f"__py2bin_pick_{number}"
-            ahead = (
-                f"{held} {name}; {before_asked}if ({asked}) {{ {before_then}"
-                f"{given(name, then, thrown[0])} }} "
-                f"else {{ {before_else}{given(name, otherwise, thrown[1])} }}; "
-            )
+            ahead = f"{held} {name}; " + chosen(lambda value: f"{name} = {value};", arms)
     rest = expression[:start] + name + expression[end:]
-    more, rest = _lowered_conditionals(
-        rest, _without_literals(rest), answering, text, at, counter, filename
+    more, last = _lowered_conditionals(
+        rest, _without_literals(rest), answering, text, at, counter, filename,
+        False, sink,
     )
-    return ahead + more, rest
+    return ahead + more, last
 
 
 #: A declaration with a value: its type, its name, and the `=`.
@@ -30514,6 +37300,108 @@ _NOT_READ_FOR_CONDITIONALS = frozenset(
 )
 
 
+def _built_in_the_arms(
+    entry: str, answering: "set[str]", text: str, at: int
+) -> str:
+    """`text(c ? label(1).c_str() : "x")` as `text(c ? string(...) : string("x"))`.
+
+    An entry of a constructor's list whose member is an object: built from a
+    pointer into what an arm makes, it has to be built while that is there.
+    """
+
+    opening = entry.find("(")
+    if not entry.startswith(_MEMBER_INIT) or opening < 0:
+        return entry
+    closing = _closing_paren(_without_literals(entry), opening)
+    pieces = _split_arguments(entry[opening + 1: closing]) if closing > 0 else []
+    if len(pieces) != 2:
+        return entry
+    built = re.sub(
+        r"\b(?:const|volatile|struct)\b|&", " ",
+        _deduced_type(pieces[0].strip(), text, at) or "",
+    ).strip()
+    arms = _conditional_arms(pieces[1].strip())
+    if built not in _CLASS_NAMES or arms is None:
+        return entry
+    held = _a_conditionals_type(arms, text, at)
+    if held is None or "*" not in held or not any(
+        _made_and_left(arm, held, False, answering, text, at) for arm in arms
+    ):
+        return entry
+    value = pieces[1].strip()
+    asked = value[: _without_literals(value).find("?")].strip()
+    return (
+        f"{entry[: opening + 1]}{pieces[0]}, {asked} ? {built}(({held})({arms[0].strip()})) "
+        f": {built}(({held})({arms[1].strip()})){entry[closing:]}"
+    )
+
+
+def _returned_from(text: str, at: int):
+    """What `return value;` is, written in the arm of a conditional."""
+
+    def returned(value: str) -> str:
+        value = value.strip()
+        held = _deduced_type(value, text, at) if value.isidentifier() else None
+        plain = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", held or "").strip()
+        if plain in _CLASS_NAMES and not any(
+            "&" in returns or "*" in returns
+            for match, closing, _named, returns in _every_body(text)
+            if match.end() <= at < closing
+        ):
+            # A name is copied, though `return a;` would move it: a
+            # conditional is not the name of a local, in C++ as here.
+            return (
+                f"{{ const {plain} &__py2bin_chosen_{value} = {value}; "
+                f"return __py2bin_chosen_{value}; }}"
+            )
+        return f"return {value};"
+
+    return returned
+
+
+def _given_in_an_arm(
+    text: str, bare: str, at: int, declared: "re.Match[str]", end: int
+) -> "tuple[str, object | None]":
+    """How the arm of a conditional gives a declared name its value.
+
+    `string kept = c ? label(1).c_str() : "x";` declares the name ahead of
+    the `if`, and each arm builds it; a number or a pointer is assigned. A
+    reference, an array and a second declarator are not given this way.
+    """
+
+    head = text[at: declared.start(2)]
+    if (
+        "&" in head
+        or bare[declared.end(2): declared.end() - 1].strip()
+        or len(_split_arguments(bare[declared.end(): end])) != 1
+    ):
+        return "", None
+    name = declared.group(2)
+    spelled = re.sub(r"\s+", " ", head).strip()
+    plain = re.sub(r"\b(?:const|volatile|struct)\b", " ", spelled).strip()
+    if plain == "auto" or plain.startswith("auto "):
+        return "", None
+    resolved = _resolved_spelling(plain, text)
+    if plain in _CLASS_NAMES or resolved in _CLASS_NAMES:
+
+        def built(value: str) -> str:
+            held = _deduced_type(value.strip(), text, at)
+            given = re.sub(
+                r"\b(?:const|volatile|struct)\b|&", " ",
+                str(_what_is_copied(held)) if held is not None else plain,
+            ).strip()
+            # Built from what is no object of the class, `string kept =
+            # c ? label(1).c_str() : "x";`, by the constructor taking it.
+            if given not in (plain, resolved):
+                return f"{plain} {_INTO_PREFIX}{name}({value.strip()});"
+            return f"{plain} {_INTO_PREFIX}{name} = {value};"
+
+        return f"{spelled} {name}; {_FILLED_MARK}({name}); ", built
+    if "*" not in spelled:
+        spelled = re.sub(r"\bconst\b\s*", "", spelled).strip()
+    return f"{spelled} {name}; ", lambda value: f"{name} = {value};"
+
+
 def _lower_a_statement(
     text: str,
     bare: str,
@@ -30529,6 +37417,10 @@ def _lower_a_statement(
     keyword = word.group(0) if word is not None else ""
     branch_at = chain_end = -1
     discarded = False
+    # What the statement does with its value, as `_lowered_conditionals` asks
+    # for it, and what has to be declared for that to be done in an arm.
+    sink = None
+    declares = ""
     if keyword == "else":
         branch_at = word.end()
         while branch_at < len(bare) and bare[branch_at] in " \t\r\n":
@@ -30569,18 +37461,47 @@ def _lower_a_statement(
             region = (at, end)
             discarded = True
     expression = text[region[0]: region[1]]
+    flag = ""
+    if keyword in (_MEMBER_INIT, _BASE_INIT, _DELEGATE_INIT):
+        # Read once each, at the top of the constructor: the entry stays
+        # where it is, and what its value is made from goes ahead of it.
+        expression = _built_in_the_arms(expression, answering, text, start)
+    elif discarded:
+        sink = lambda value: f"{value};"  # noqa: E731 - one of five, side by side
+    elif keyword == "return":
+        sink = _returned_from(text, start)
+    elif keyword in ("if", "else"):
+        if ";" not in bare[region[0]: region[1]] and not _DECLARED_WITH_A_VALUE.match(
+            expression.strip()
+        ):
+            counter[0] += 1
+            flag = f"__py2bin_either_{counter[0]}"
+            declares = f"_Bool {flag} = 0; "
+            sink = lambda value: f"if ({value}) {{ {flag} = 1; }}"  # noqa: E731
+    elif keyword != "switch":
+        declares, sink = _given_in_an_arm(text, bare, at, declared, end)
     ahead, lowered = _lowered_conditionals(
         expression,
-        bare[region[0]: region[1]],
+        _without_literals(expression),
         answering,
         text,
         start,
         counter,
         filename,
         discarded,
+        sink,
     )
     if not ahead:
         return text, bare
+    if lowered is None:
+        ahead = declares + ahead
+        if not flag:
+            # The statement is in the arms, its `;` with it.
+            rebuilt = ("; " if labelled else "") + ahead
+            text = text[:at] + rebuilt + text[region[1] + 1:]
+            bare = bare[:at] + _without_literals(rebuilt) + bare[region[1] + 1:]
+            return text, bare
+        lowered = flag
     if chain_end >= 0:
         # `else if (...)`: nothing can go between the `else` and its `if`, so
         # the rest of the chain becomes the `else`'s block, with what goes
@@ -30666,6 +37587,25 @@ def _short_circuits_that_make_objects(text: str, filename: str) -> str:
     for start in sorted(starts, reverse=True):
         text, bare = _lower_a_statement(text, bare, start, answering, counter, filename)
     return text
+
+
+#: `(*p) == ` - a pointer followed, in parentheses it does not need: what is
+#: in front is not a call or a cast of it, and what follows binds no tighter
+#: than the star does.
+_A_STAR_IN_PARENTHESES = re.compile(
+    r"((?:[(,;{}=!?:]|&&|\|\||<<|\breturn\b)\s*)\(\s*\*\s*([A-Za-z_]\w*)\s*\)"
+    r"(?=\s*(?:[=!]=|[<>]=?(?![<>=])|\+(?!\+)|-(?![->])))"
+)
+
+
+def _stars_unparenthesised(text: str) -> str:
+    """`(*p) == "x"` as `*p == "x"`, the one spelling every pass reads."""
+
+    if "(*" not in text.replace(" ", ""):
+        return text
+    return _map_code(
+        text, lambda part: _A_STAR_IN_PARENTHESES.sub(r"\1*\2", part)
+    )
 
 
 #: What a stream written to may be named as, to be named again: a variable, a
@@ -30779,23 +37719,37 @@ def _stream_chains_that_make_objects(text: str) -> str:
         if end < 0 or bare[end] != ";":
             continue
         pieces = _split_on_operator(text[head_at:end], "<<")
-        if len(pieces) < 3:
+        if len(pieces) < 2:
             continue
         head = pieces[0].strip()
-        if not _A_STREAM_NAMED.fullmatch(head):
+        # `show(std::cout) << Tr(5)`: the stream a call answers, which is
+        # asked for it before anything on the right is made.
+        called = re.match(r"[A-Za-z_]\w*\s*\(", _without_literals(head))
+        asked = called is not None and (
+            _closing_paren(_without_literals(head), called.end() - 1) == len(head) - 1
+        )
+        if not asked and (len(pieces) < 3 or not _A_STREAM_NAMED.fullmatch(head)):
             continue
         held = _deduced_type(head, text, start)
         if held is None:
             continue
         plain = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", held).strip()
+        if asked and getattr(held, "answers_a_reference", False):
+            plain = plain.replace("*", "", 1).strip()
         if "*" in plain or plain not in _CLASS_NAMES:
             continue
         cuts = [
-            index for index in range(2, len(pieces))
+            index for index in range(1 if asked else 2, len(pieces))
             if _makes_an_object(pieces[index], answering, text, start)
         ]
         if not cuts:
             continue
+        bound = ""
+        if asked:
+            named = f"__py2bin_stream_{text.count('&__py2bin_stream_') + 1}"
+            bound = f"{plain} &{named} = {head}; "
+            pieces[0], head = f"{named} ", named
+            cuts = [index for index in cuts if index > 1]
         written = []
         last = 0
         for index in cuts + [len(pieces)]:
@@ -30804,10 +37758,39 @@ def _stream_chains_that_make_objects(text: str) -> str:
             else:
                 written.append(f"{head} <<" + "<<".join(pieces[last:index]))
             last = index
-        rebuilt = "; ".join(written[:-1]) + "; " + text[at:head_at] + written[-1]
+        # One statement still, as far as what it makes is concerned: the
+        # objects of the first pieces last until the last is written.
+        whole = _wholes_written(text) + 1
+        rebuilt = (
+            f"{_WHOLE_FROM}({whole}); {bound}"
+            + "".join(f"{one}; " for one in written[:-1])
+            + text[at:head_at] + written[-1] + f"; {_WHOLE_TO}({whole})"
+        )
         text = text[:at] + rebuilt + text[end:]
         bare = bare[:at] + _without_literals(rebuilt) + bare[end:]
     return text
+
+
+#: Written around the statements one C++ statement became, where what the
+#: first of them makes lasts until the last is done.
+_WHOLE_FROM = "__py2bin_whole_from"
+_WHOLE_TO = "__py2bin_whole_to"
+
+
+def _wholes_written(text: str) -> int:
+    """The highest number a pair of those marks was given."""
+
+    return max(
+        (int(one) for one in re.findall(rf"\b{_WHOLE_FROM}\((\d+)\)", text)), default=0
+    )
+
+
+def _without_whole_marks(text: str) -> str:
+    """The marks taken out, once nothing is left to ask them."""
+
+    if _WHOLE_FROM not in text:
+        return text
+    return re.sub(rf"[ \t]*\b(?:{_WHOLE_FROM}|{_WHOLE_TO})\(\d+\)\s*;", "", text)
 
 
 #: An assignment's operator at the top of a statement: `=` and each compound
@@ -30856,6 +37839,10 @@ def _assignments_that_evaluate_right_first(text: str) -> str:
         # subscript, a member or a call - which no declaration is.
         if not re.match(r"\s*(?:\*\s*)*(?:this\s*->\s*)?[A-Za-z_]\w*\s*(?:\[|\.|->|\()", left):
             continue
+        # Nor is a `for` one, whose `i = 0` is where this began: its head and
+        # its body are the statement before, and what follows them another.
+        if re.match(r"\s*(?:for|while|if|switch|catch)\b", left):
+            continue
         if not re.search(r"[\[(]", _outside_brackets(left).strip() or left):
             continue
         # The right makes a call, and nothing in it is an object or a list.
@@ -30869,7 +37856,9 @@ def _assignments_that_evaluate_right_first(text: str) -> str:
         # is what would be copied once more.
         held = re.sub(
             r"\b(?:const|volatile|static)\b|&", " ",
-            _deduced_type(text[head_at + first.end(): end].strip(), text, start) or "",
+            _what_is_copied(
+                _deduced_type(text[head_at + first.end(): end].strip(), text, start) or ""
+            ),
         ).strip()
         if not held or held in _CLASS_NAMES or held == "void":
             continue
@@ -31003,9 +37992,74 @@ _OBJECT_ARRAY_VALUES = re.compile(
 
 
 
+#: `a.b->c[i]` or `f(x).b`, with a step in it: a path to something.
+_A_PATH_WITH_A_STEP = re.compile(
+    r"[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[[^\[\];]*\]|\s*\((?:[^();]|\([^();]*\))*\))+"
+)
+
+
+def _name_the_holder_returned_through(
+    body: str, classes: "dict[str, Class]", counter: "list[int]",
+    nearer: "tuple[str, ...]", unit: str,
+) -> str:
+    """`return *it->second;` where a reference is answered and what is
+    followed is a holder: the holder is given a name, whose star every pass
+    reads as the class's own."""
+
+    if "*" not in body:
+        return body
+
+    def one(match: "re.Match[str]", whole: str) -> "str | None":
+        path = whole[match.start(1): match.end(1)].strip()
+        if path.endswith(")"):
+            return None  # what a call answers is named by the pass for calls
+        read = _deduced_type(
+            path, "\n".join((whole[: match.start()], *nearer, unit)), match.start()
+        )
+        held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+        if held not in classes or _find_method(held, _DEREFERENCE, classes) is None:
+            return None
+        counter[0] += 1
+        name = f"__py2bin_holder_{counter[0]}"
+        return f"{held} &{name} = {path}; return *{name};"
+
+    return _sub_code(
+        re.compile(rf"\breturn\s*\*\s*({_A_PATH_WITH_A_STEP.pattern})\s*;"), body, one
+    )
+
+
+def _members_through_holders(
+    body: str, classes: "dict[str, Class]", nearer: "tuple[str, ...]", unit: str
+) -> str:
+    """`(*it->second).get()` as `it->second->get()`, where what the star
+    follows is a holder: the one form the passes below read."""
+
+    if "(*" not in body.replace(" ", ""):
+        return body
+
+    def one(match: "re.Match[str]", whole: str) -> "str | None":
+        path = whole[match.start(1): match.end(1)].strip()
+        read = _deduced_type(
+            path, "\n".join((whole[: match.start()], *nearer, unit)), match.start()
+        )
+        held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+        if held not in classes or _arrow_target(held, classes) is None:
+            return None
+        return f"{path}->"
+
+    return _sub_code(
+        re.compile(
+            rf"(?<![\w)\]>])\(\s*\*\s*({_A_PATH_WITH_A_STEP.pattern})\s*\)\s*\.(?=\s*[A-Za-z_])"
+        ),
+        body,
+        one,
+    )
+
+
 def _name_returned_objects(
     body: str, classes: "dict[str, Class]", returns: str, counter: "list[int]",
     known: "dict[str, str] | None" = None, nearer: "tuple[str, ...]" = (),
+    unit: str = "",
 ) -> str:
     """`return a + b;` becomes a declaration and a `return` of its name.
 
@@ -31016,6 +38070,8 @@ def _name_returned_objects(
     """
 
     held = _no_const(returns, "").strip()
+    if held.endswith("&"):
+        return _name_the_holder_returned_through(body, classes, counter, nearer, unit)
     if "*" in held or "&" in held or held not in classes:
         return body
     bare = _without_literals(body)
@@ -31064,10 +38120,52 @@ def _name_returned_objects(
             out.append(f"{{ {held} {name} = {value}; return {name}; }}")
             at = match.end()
             continue
+        # What a pointer reaches is as good as a name: `return *this;` copied
+        # into a name first was copied twice, which a class that counts its
+        # copies shows.
+        through = re.fullmatch(r"\*\s*([A-Za-z_]\w*)", value)
+        if through is not None:
+            pointed = (
+                f"{(known or {}).get('this', '')} *" if through.group(1) == "this"
+                else _nearest_type(through.group(1), (body[: match.start()], *nearer)) or ""
+            )
+            if pointed.count("*") == 1 and "&" not in pointed and re.sub(
+                r"\b(?:const|volatile|struct)\b|[*\s]", "", pointed
+            ) == held:
+                continue
         # A call, which the passes that fill a declaration from one already
         # handle - including the ones this translator has already rewritten,
         # where a second name would be a second object nobody fills.
         if _MEMBER_CALL.match(value) or _PLAIN_CALL.match(value):
+            # Unless it answers an object of another class, which this one
+            # is built from: `return make_unique<Num>(v);` in a method
+            # answering a `unique_ptr<Expr>`.
+            called = _MEMBER_CALL.match(value)
+            owner = (known or {}).get(called.group(1)) if called is not None else None
+            member = (
+                _method_by_name(
+                    _find_method(owner, called.group(2), classes) or owner,
+                    called.group(2), classes,
+                )
+                if owner in classes
+                else None
+            )
+            answered = _returns_object(member, classes) if member is not None else None
+            if not (
+                answered and answered != held
+                and not _a_base_of(held, answered)
+                and _constructs_from(held, answered, classes)
+                and _closing_paren(value, value.index("(")) == len(value) - 1
+            ) and not _a_call_of_another_class(
+                value, held, classes,
+                "\n".join((body[: match.start()], *nearer, unit)),
+            ):
+                continue
+            counter[0] += 1
+            name = f"__py2bin_answer_{counter[0]}"
+            out.append(body[at:match.start()])
+            out.append(f"{held} {name} = {value}; return {name};")
+            at = match.end()
             continue
         counter[0] += 1
         name = f"__py2bin_answer_{counter[0]}"
@@ -31141,6 +38239,8 @@ def _rewrite_object_array_values(
 
     if not classes:
         return body
+    from . import cpp_made_by_new
+
     bare = _without_literals(body)
     out: list[str] = []
     at = 0
@@ -31150,10 +38250,25 @@ def _rewrite_object_array_values(
         held, variable, extents = match.groups()
         if held not in classes:
             continue
+        closing = _matching(bare, match.end() - 1)
+        if re.search(rf"\b{cpp_made_by_new.HERE}\b", bare[match.end(): closing]):
+            # Filled in one call, which builds every element where it stands
+            # and is told here where that is.
+            known[variable] = held
+            call = re.sub(
+                rf"\b{cpp_made_by_new.HERE}\b",
+                lambda _one, named=variable: f"(void *){named}",
+                body[match.end(): closing - 1].strip(),
+            )
+            out.append(body[at:match.start()])
+            out.append(f"struct {held} {variable}{extents.strip()}; {call};")
+            at = closing
+            while at < len(body) and body[at] in " ;":
+                at += 1
+            continue
         owner = _find_method(held, "", classes)
         if owner is None:
             continue
-        closing = _matching(bare, match.end() - 1)
         pieces = _split_arguments(body[match.end(): closing - 1])
         values = [piece.strip() for piece in pieces if piece.strip()]
         sizes = [one.strip() for one in re.findall(r"\[([^\]]*)\]", extents)]
@@ -31370,7 +38485,9 @@ def _rewrite_brace_temporaries(
         match, opening, after = found
         counter[0] += 1
         name = f"{_BRACE_PREFIX}{counter[0]}"
-        start = _statement_start(text, match.start())
+        start = _ahead_of_what_comes_later(
+            text, _statement_start(text, match.start()), match.start(), after
+        )
         written = text[opening:after]
         inside = written[1:-1]
         given = len(_split_arguments(inside)) if inside.strip() else 0
@@ -31408,7 +38525,7 @@ def _rewrite_brace_temporaries(
             made = f"{match.group(1)} {name}({inside}); "
         else:
             made = _aggregate_built_by_members(
-                match.group(1), name, inside, classes
+                match.group(1), name, inside, classes, (text, match.start())
             ) or f"{match.group(1)} {name} = {written}; "
         text = (
             text[:start]
@@ -31444,7 +38561,8 @@ def _keyed_container_filled(name: str, inside: str, keyed: bool) -> "str | None"
 
 
 def _aggregate_built_by_members(
-    held: str, name: str, inside: str, classes: "dict[str, Class]"
+    held: str, name: str, inside: str, classes: "dict[str, Class]",
+    written_in: "tuple[str, int]" = ("", -1),
 ) -> "str | None":
     """`Person{"Cy", 7}` built where a member is a class: one member at a time.
 
@@ -31477,6 +38595,31 @@ def _aggregate_built_by_members(
     if len(values) > len(members):
         return None
     given = {member_name for member_name, _value in found.member_values}
+    there = _members_built_where_they_stand(
+        held,
+        name,
+        [
+            (
+                member.name,
+                kind,
+                kind in classes,
+                kind in classes
+                and any(
+                    method.name == "" and _arity(method.parameters) > 0
+                    for method in classes[kind].methods
+                ),
+            )
+            for member, kind in zip(members, kinds)
+        ],
+        values,
+        given,
+        set(),
+        (_SCOPES_AROUND[-1],) if _SCOPES_AROUND else written_in,
+    )
+    if there is not None:
+        # What its marks are for has been read by here: a list a program that
+        # throws has is a function by then. See `_objects_from_lists`.
+        return cpp_parts.without_marks(there) + " "
     out = [f"{held} {name};"]
     for index, (member, kind) in enumerate(zip(members, kinds)):
         if index < len(values):
@@ -31690,10 +38833,36 @@ def _argument_type(
             if before >= 0:
                 held = _declaration_above(text, spelled, before)
             held = held or _nearest_type(value, around[1:] if before >= 0 else around)
+            if held is None and _PARAMETERS_AROUND:
+                held = _PARAMETERS_AROUND[-1].get(spelled)
         return held or _deduced_type(value, text, before)
-    return _deduced_type(value, text, before) or _typed_through_scopes(
-        value, around, text
-    )
+    # The names in it that the scopes around this one declare and this body
+    # does not, put in front of the text: `(i * 37) % 101` under a `for (int
+    # i ...)` was read with whichever `i` the file declares last, which with
+    # <algorithm> in it is a pointer.
+    placed = ""
+    if before >= 0:
+        bare = _without_literals(spelled)
+        for name in dict.fromkeys(_A_NAME_OF_AN_OBJECT.findall(bare)):
+            if _declaration_above(text, name, before) is not None:
+                continue
+            held = _nearest_type(name, nearer or around[1:])
+            if held is None and not nearer and _PARAMETERS_AROUND:
+                held = _PARAMETERS_AROUND[-1].get(name)
+            if held is not None:
+                placed += f"{held} {name};\n"
+    return (
+        _deduced_type(value, placed + text, before + len(placed))
+        if placed
+        else _deduced_type(value, text, before)
+    ) or _typed_through_scopes(value, around, text)
+
+
+#: A name an expression reads a value from: not a member, not a call, and
+#: not a type.
+_A_NAME_OF_AN_OBJECT = re.compile(
+    r"(?<![\w.])(?<!->)([A-Za-z_]\w*)\b(?!\s*(?:\(|::|<[^<>]*>|[A-Za-z_]))"
+)
 
 
 def _typed_through_scopes(
@@ -31753,6 +38922,36 @@ def _with_the_nearer(
     return text if nearer is None else f"{text}\n{nearer} {root.group(1)};"
 
 
+def _a_call_of_another_class(
+    value: str, held: str, classes: "dict[str, Class]", text: str
+) -> bool:
+    """Whether `value` is one call, answering an object `held` is built from.
+
+    `shared = make_unique<T>()`: one class given another's object, where only
+    a constructor of the first says how.
+    """
+
+    called = re.match(r"(?:[A-Za-z_]\w*\s*(?:\.|->)\s*)*[A-Za-z_]\w*\s*\(", value)
+    if called is None or _closing_paren(value, called.end() - 1) != len(value) - 1:
+        return False
+    read = _deduced_type(value, text)
+    if read is None:
+        return False
+    given = _class_named(
+        re.sub(r"\b(?:const|volatile|struct)\b|&", " ", _what_is_copied(read)).strip()
+    )
+    return (
+        given in classes
+        and given != held
+        and not _a_base_of(held, given)
+        and _constructs_from(held, given, classes)
+        and not any(
+            _class_named((_parameter_types(one.parameters) or [""])[0]) == given
+            for one in _overload_set(held, "op_assign", classes)
+        )
+    )
+
+
 def _convert_assignments(
     body: str,
     classes: "dict[str, Class]",
@@ -31801,6 +39000,20 @@ def _convert_assignments(
         held = re.sub(
             r"\b(?:const|volatile|struct)\b", " ", held
         ).strip()
+        if (
+            held.count("*") == 1
+            and left.isidentifier()
+            and left != "this"
+            and not _a_pointer_the_program_declared(left)
+            and held.replace("*", "").strip() in classes
+            and re.search(
+                r"(?:\bL|\bu8|\bu|\bU)?\"", value[:3]
+            )
+        ):
+            # A reference, which C carries as a pointer: `void name(string &o)
+            # { o = "x"; }` assigns the object. Only a literal, which no
+            # pointer to an object of a class is ever given.
+            held = held.replace("*", "").strip()
         if "*" in held or held not in classes:
             out.append(statement)
             continue
@@ -31813,7 +39026,13 @@ def _convert_assignments(
             value.isidentifier()
             or any(pattern.match(value) for pattern, _named in _LITERAL_TYPES)
         ):
-            out.append(statement)
+            out.append(
+                statement
+                if not _a_call_of_another_class(
+                    value, held, classes, "\n".join((body, *outer, text))
+                )
+                else f"{statement[: found.start(1)]}{left} = {held}({value});"
+            )
             continue
         if value.startswith("__py2bin_"):
             # A temporary this translator wrote already holds what the
@@ -31843,13 +39062,7 @@ def _convert_assignments(
             # pointer - is built from it and assigned, which is how C++
             # empties one. Left alone, the C was handed an `int` where the
             # holder goes.
-            value == "0"
-            and len([
-                method
-                for method in classes[held].methods
-                if method.name == "" and _arity(method.parameters) == 1
-                and (_parameter_types(method.parameters) or [""])[0].endswith("_p")
-            ]) == 1
+            _is_a_null(value, given) and _null_constructor(held, classes) is not None
         ):
             out.append(statement)
             continue
@@ -31876,6 +39089,30 @@ def _convert_assignments(
             + f"{left} = {held}({value});"
         )
     return "".join(out)
+
+
+def _start_past_braces(body: str, at: int) -> int:
+    """Where the statement holding `at` begins, past any list it is in.
+
+    `m.insert(pair<int, B>{7, B(8)})` - the brace is a list of values inside
+    a call and opens no statement, where the brace of a block does.
+    """
+
+    bare = _without_literals(body)
+    while True:
+        start = _statement_start(body, at)
+        if start == 0 or bare[start - 1] != "{":
+            return start
+        lead = bare[: start - 1].rstrip()
+        if not re.search(r"(?:[\w>=(,{]|\breturn)$", lead):
+            return start
+        outer = _statement_start(body, start - 1)
+        between = bare[outer: start - 1]
+        if between.count("(") <= between.count(")") and not re.search(
+            r"(?:[=,]|\breturn)$", lead
+        ):
+            return start
+        at = start - 1
 
 
 def _rewrite_temporaries(
@@ -31937,7 +39174,7 @@ def _rewrite_temporaries(
             if re.search(r"\bnew$", before) or _ends_with_a_place(before):
                 continue
             # `V t = V(5);` - the declaration's own object is the temporary.
-            start = _statement_start(body, match.start())
+            start = _start_past_braces(body, match.start())
             while start < len(body) and body[start] in " \t\n":
                 start += 1
             # Only when the temporary *is* the whole initialiser. `V t =
@@ -31951,17 +39188,27 @@ def _rewrite_temporaries(
                 if body[close + 1:].lstrip().startswith(";")
                 else None
             )
-            found = (match, close, direct, start)
+            ends = close
+            wrapped = re.compile(r"\s*\)\s*;").match(body, close + 1)
+            if direct is None and wrapped is not None:
+                # `V t(V(5));` is the same declaration.
+                direct = re.match(
+                    rf"{re.escape(name)}\s+([A-Za-z_]\w*)\s*\(\s*$",
+                    body[start:match.start()],
+                )
+                if direct is not None:
+                    ends = body.index(")", close + 1)
+            found = (match, close, direct, start, ends)
             break
         if found is None:
             return body
-        match, close, direct, start = found
+        match, close, direct, start, ends = found
         arguments = body[match.end(): close]
         if direct is not None:
             body = (
                 body[:start]
                 + f"{match.group(1)} {direct.group(1)}({arguments})"
-                + body[close + 1:]
+                + body[ends + 1:]
             )
             continue
         counter[0] += 1
@@ -31971,6 +39218,7 @@ def _rewrite_temporaries(
             if _find_method(match.group(1), "", classes) is not None
             else f"{match.group(1)} {held} = {{0}}; "
         )
+        start = _ahead_of_what_comes_later(body, start, match.start(), close + 1)
         body = (
             body[:start]
             + built
@@ -32049,7 +39297,7 @@ def _one_declaration(
     for piece in pieces:
         spelled.append(rest[at: at + len(piece)].strip())
         at += len(piece) + 1
-    if not all(re.match(r"^\*?[A-Za-z_]\w*\b", one) for one in spelled):
+    if not all(re.match(r"^(?:\*\s*)*[A-Za-z_]\w*\b", one) for one in spelled):
         return None
     return head.group(1) + " ".join(
         f"{head.group(2)} {one};" for one in spelled
@@ -32251,6 +39499,121 @@ def _discarded_answers(
     return "".join(out)
 
 
+#: `a.b`, `p->b.c` - a member reached by name, and nothing else.
+_A_MEMBER_PATH = re.compile(
+    r"[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)+"
+)
+
+
+def _reaches_an_object(value: str) -> bool:
+    """Whether `value` names an object by the way to it: `*p`, `a.b[i]->c`.
+
+    A chain of members, subscripts and calls, or what is reached through a
+    pointer or an iterator. Not a name alone, which is read where it is
+    declared, nor a call to a free function, which says what it answers in
+    its own head. A method that answers an object by value is a chain like
+    any other here; its type is what says so.
+    """
+
+    bare = _without_literals(value)
+    stars = re.match(r"(?:\*\s*)*", bare).end()
+    at = stars
+    if bare[at: at + 1] == "(":
+        at = _closing_paren(bare, at) + 1
+        if at <= 0:
+            return False
+    else:
+        head = re.compile(r"[A-Za-z_]\w*").match(bare, at)
+        if head is None or (
+            head.group() in _NOT_A_TYPE and head.group() != "this"
+        ):
+            return False
+        at = head.end()
+    steps = 0
+    while at < len(bare):
+        char = bare[at]
+        if char in " \t\n":
+            at += 1
+        elif char in "([":
+            shut = _closing_paren(bare, at) if char == "(" else _bracket_end(bare, at)
+            if shut < 0:
+                return False
+            steps += char == "["
+            at = shut + 1
+        else:
+            step = re.compile(r"(?:\.|->)\s*[A-Za-z_]\w*").match(bare, at)
+            if step is None:
+                return False
+            steps += 1
+            at = step.end()
+    return bool(steps or stars)
+
+
+#: `Bag b(make());`, up to the parenthesis.
+_BUILT_FROM_ONE = re.compile(r"(?<![.\w>])([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(")
+
+
+def _built_where_it_is_answered(
+    body: str, classes: "dict[str, Class]", text: str
+) -> str:
+    """`T x(make());` as `T x = make();` where `make` answers a `T`.
+
+    C++ builds what such a call answers in `x` itself: no copy is made of
+    it, whichever way the declaration is written. The second is the way the
+    passes below give a call its room.
+    """
+
+    bare = _without_literals(body)
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _BUILT_FROM_ONE.finditer(bare):
+        held = found.group(1)
+        if held not in classes or not _could_start_a_declaration(bare, found.start()):
+            continue
+        close = _closing_paren(bare, found.end() - 1)
+        if close < 0 or bare[close + 1: close + 40].lstrip()[:1] != ";":
+            continue
+        value = body[found.end(): close].strip()
+        if not value.endswith(")") or value[:1] in "*&(" or (
+            _one_operand(_without_literals(value), 0) != len(value)
+        ):
+            continue
+        if re.match(rf"{re.escape(held)}\s*\(", value) is None:
+            read = _argument_type(
+                value, text, found.start(),
+                _SCOPES_AROUND[-1] if _SCOPES_AROUND else (),
+            )
+            if (
+                read is None
+                or "*" in read
+                or "&" in read
+                or getattr(read, "answers_a_reference", False)
+                or _class_named(
+                    re.sub(r"\b(?:const|volatile|struct)\b", " ", read).strip()
+                ) != held
+            ):
+                continue
+        edits.append((found.end() - 1, close + 1, f"= {value}"))
+    for first, last, written in reversed(edits):
+        body = f"{body[:first].rstrip()} {written}{body[last:]}"
+    return body
+
+
+def _asked_of_this(
+    value: str, called: str, after: int, classes: "dict[str, Class]"
+) -> "str | None":
+    """`Holder__at(this, 1)` as `this->at(1)`; None for any other call."""
+
+    given = re.compile(r"\s*this\s*(?:,\s*|(?=\)))").match(value, after)
+    if given is None:
+        return None
+    for cut in re.finditer(r"__(?=[A-Za-z_])", called):
+        owner, name = called[:cut.start()], called[cut.end():]
+        plain = re.sub(r"__\d.*$", "", name)
+        if owner in classes and _find_method(owner, plain, classes) is not None:
+            return f"this->{plain}({value[given.end():]}"
+    return None
+
+
 def _built_from_another_answer(
     body: str, classes: "dict[str, Class]", text: str
 ) -> str:
@@ -32258,17 +39621,84 @@ def _built_from_another_answer(
 
     def one(match: "re.Match[str]", whole: str) -> "str | None":
         held, variable = match.group(1), match.group(2)
-        if held not in classes or _find_method(held, "", classes) is None:
+        if held not in classes:
             return None
         value = whole[match.start(3): match.end(3)].strip()
-        called = re.match(r"([A-Za-z_]\w*)\s*\(", value)
+        if _find_method(held, "", classes) is None:
+            # Nothing builds one, so its members are what is copied: of what a
+            # reference reaches, `P held = move(a);`, and not of the pointer
+            # the C answers it as.
+            called = _PLAIN_CALL.match(value)
+            if called is None or _closing_paren(value, value.index("(")) != len(value) - 1:
+                return None
+            answered = _declared_return(text, None, called.group(1))
+            if answered is None or not (
+                "&" in answered or getattr(answered, "answers_a_reference", False)
+            ):
+                return None
+            return f"{held} {variable} = (*{value});"
+        if _reaches_an_object(value):
+            # `vector<int> kept = given.values;`, `T last = v.back();`, `T
+            # one = *it;`, `T held = found->second;` - an object that is
+            # somebody's already, which is copied. A reference a method
+            # answers reads as its pointer, and no object of a class is made
+            # from a pointer to one, so either reading is the object. Left
+            # an assignment, the C stage made the copy and nothing ever took
+            # it apart.
+            read = (
+                _argument_type(
+                    value, text, match.start(),
+                    _SCOPES_AROUND[-1] if _SCOPES_AROUND else (),
+                )
+                or ""
+            )
+            read = re.sub(r"\b(?:const|volatile|struct|mutable)\b|&", " ", read)
+            # What a call answers by value is the object, which it builds.
+            answers = (f"{held}*",) if value.endswith(")") and value[0] != "*" else (
+                held, f"{held}*"
+            )
+            plain = "".join(read.split())
+            return (
+                f"{held} {variable}({value});"
+                if plain in answers
+                # `shared_ptr<E> s = f.make();` where `make` answers a
+                # `unique_ptr<E>`: built from what the call answered.
+                or (
+                    value.endswith(")") and value[0] != "*"
+                    and plain != held and plain in classes
+                    and _constructs_from(held, plain, classes)
+                )
+                else None
+            )
+        called = re.match(
+            r"((?:[A-Za-z_]\w*\s*(?:\.|->)\s*)*[A-Za-z_]\w*)\s*\(", value
+        )
         if called is None or _closing_paren(value, called.end() - 1) != len(value) - 1:
             return None
         if called.group(1) == held or called.group(1) in classes:
             return None
+        if called.group(1).isidentifier():
+            read = _deduced_type(value, text) or ""
+        else:
+            read = _argument_type(
+                value, text, match.start(), _SCOPES_AROUND[-1] if _SCOPES_AROUND else (),
+            ) or ""
         answered = re.sub(
-            r"\b(?:const|volatile|struct)\b", " ", _deduced_type(value, text) or ""
+            r"\b(?:const|volatile|struct)\b", " ", _what_is_copied(read)
         ).strip()
+        if answered in classes and answered != read and getattr(
+            read, "answers_a_reference", False
+        ):
+            # `Named copy = pick(a);` where `pick` answers a reference: what
+            # it reaches is an object that is somebody's already, and the
+            # declaration is a copy of it.
+            return f"{held} {variable}({value});"
+        if "".join(answered.split()) == f"{held}*":
+            # `T h = at(1);` inside a class: the call is written out already,
+            # and the reference it answers reads as the pointer. Asked of the
+            # object again, it is copied like any other method's answer.
+            own = _asked_of_this(value, called.group(1), called.end(), classes)
+            return f"{held} {variable}({own});" if own is not None else None
         if not answered or "*" in answered or "&" in answered:
             return None
         if answered == held or answered not in classes:
@@ -32289,6 +39719,11 @@ def _built_from_another_answer(
 #: `e` or `text` is declared many times over.
 _SCOPES_AROUND: "list[tuple[str, ...]]" = []
 
+#: And the parameters of the function each belongs to, which are declared in
+#: its head and so in none of those scopes. By value only: how a reference is
+#: spelled by then is for the reader of text to say.
+_PARAMETERS_AROUND: "list[dict[str, str]]" = []
+
 
 def _above_the_block(body: str, number: int) -> str:
     """`body` up to where its block `number` stands, or all of it."""
@@ -32300,6 +39735,12 @@ def _above_the_block(body: str, number: int) -> str:
 def _rewrite_body(*arguments, **named) -> str:
     """`_rewrite_scope`, with the body's own pointers known while it runs."""
 
+    if arguments and not named.get("outer"):
+        # Before anything reads a type off it: the blocks inside are written
+        # out first, and `Box full(&a), empty(nullptr);` told them of one.
+        arguments = (
+            _split_object_declarators(arguments[0], arguments[1]), *arguments[1:]
+        )
     if _FILE_DECLARES and len(arguments) < 7 and "unit" in named:
         taken = set(re.findall(r"\w+", named.get("parameters", "")))
         seen = [
@@ -32328,11 +39769,24 @@ def _rewrite_body(*arguments, **named) -> str:
             *named.get("outer", ()),
         )
     )
+    _PARAMETERS_AROUND.append(
+        _PARAMETERS_AROUND[-1]
+        if named.get("outer") and _PARAMETERS_AROUND
+        else {
+            name: held
+            for name, held in _declared_parameters(named.get("parameters", "")).items()
+            # `const struct string *b` is a reference by now as often as it
+            # is a pointer.
+            if "&" not in held
+            and not ("*" in held and re.search(r"\bstruct\b", held))
+        }
+    )
     try:
         return _rewrite_scope(*arguments, **named)
     finally:
         _BODY_POINTERS.pop()
         _SCOPES_AROUND.pop()
+        _PARAMETERS_AROUND.pop()
 
 
 def _without_the_shadowed(
@@ -32450,6 +39904,14 @@ def _rewrite_scope(
         # and the pattern matches the type onwards.
         once = _AFTER_STATIC.search(whole[: match.start()]) is not None
         owner = _find_method(type_name, "", classes)
+        if owner is None and arguments and (
+            arguments.strip() == _ITSELF
+            or _same_class(
+                arguments, type_name, f"{scope()}\n{whole[:match.start()]}", classes
+            )
+        ):
+            # `N was(*this);` on a class with no constructor: a copy.
+            return f"{type_name} {variable} = {arguments.strip()};"
         if owner is None and arguments:
             raise CppTranslationError(
                 "<c++>", 0, f"{type_name} has no constructor to take arguments"
@@ -32481,13 +39943,25 @@ def _rewrite_scope(
             # else - the same reading a member initialiser naming its own
             # class already gets. Without it there was no constructor to
             # choose and the overload set was reported as unreadable.
-            if len(given) == 1 and _same_class(
+            # Given a reference, which is a pointer by now and no name of the
+            # program's own, the object is where that pointer points.
+            referring = (
+                len(given) == 1
+                and given[0].isidentifier()
+                and known.get(given[0]) == type_name
+                and given[0] in pointers
+                and not declared_a_pointer(given[0])
+            )
+            if len(given) == 1 and (referring or _same_class(
                 given[0], type_name, scope(), classes, (body, *outer)
-            ) and not _constructor_taking_one(type_name, type_name, classes):
+            )) and not _constructor_taking_one(type_name, type_name, classes):
                 if _find_method(type_name, "~", classes):
                     destroyed.append(variable)
                 return constructed + " " + _copied_in(
-                    type_name, variable, f"&{given[0]}", classes
+                    type_name,
+                    variable,
+                    given[0] if referring else f"&{given[0]}",
+                    classes,
                 )
             # `V b = W(4, 5);` - built from an object of a class deriving
             # from this one: a copy of its V, which is what C++ slices it to.
@@ -32536,6 +40010,15 @@ def _rewrite_scope(
                 # somewhere else entirely.
                 outer,
             )
+            if not given and _never_from_nothing(type_name, classes):
+                raise CppTranslationError(
+                    "<c++>", 0,
+                    f"`{type_name} {variable}` is built from nothing here, and "
+                    f"{type_name} holds something whose only constructor takes "
+                    f"arguments. Give each member its value where it is declared "
+                    f"- `{type_name} {variable}{{...}}` - or give {type_name} a "
+                    f"constructor",
+                )
             passed = f", {arguments}" if arguments else ""
             call = f"{_c_name(owner, '', suffix)}(&{variable}{passed});"
             if once:
@@ -32690,14 +40173,16 @@ def _rewrite_scope(
     # Before the allocating form, which would otherwise read the `(room)` as
     # the argument list of a `new` with no type after it.
     body = _rewrite_placement_new(body, classes, scope())
-    body = _rewrite_new(body, classes, scope())
+    body = _rewrite_new(body, classes, scope(), unit)
 
     # `return a + b;` where the function answers an object: given a name of
     # its own first, so that every pass which knows how to fill a declaration
     # - an operator, a call, a temporary - handles this too rather than each
     # having to learn about `return`.
+    body = _members_through_holders(body, classes, outer, f"{unit}\n{stable}")
     body = _name_returned_objects(
-        body, classes, returns, [taken.get(_ANSWER_PREFIX, 0)], known, outer
+        body, classes, returns, [taken.get(_ANSWER_PREFIX, 0)], known, outer,
+        f"{unit}\n{stable}",
     )
 
     # `A xs[3] = {A(1), A(2), A(3)};` - each element is constructed where it
@@ -32727,12 +40212,18 @@ def _rewrite_scope(
     # built and left the tilde in front of the name it gave it.
     body = _rewrite_explicit_destructors(body, classes)
 
+    body = _built_where_it_is_answered(body, classes, scope())
+
     # `V(5)` written where a value goes: C has no expression that constructs,
     # so each temporary becomes an object with a name ahead of the statement.
     body = _rewrite_temporaries(body, classes, [taken.get("__py2bin_temp_", 0)])
     body = _rewrite_brace_temporaries(
         body, classes, [taken.get(_BRACE_PREFIX, 0)]
     )
+    if _PLACEMENT_NEW.search(body):
+        # An aggregate made from its list has each member built where it
+        # stands, and what builds one is written the way C++ writes it.
+        body = _rewrite_placement_new(body, classes, scope())
 
     # `f.filename().c_str()`: a call on what a value return handed back. The
     # declarations have not been read yet - they are rewritten below, and
@@ -32743,6 +40234,18 @@ def _rewrite_scope(
     # a declaration filled by the call, it is built by the passes that fill
     # one and ended where its statement does; left as a bare call, the C was
     # a call one argument short - the room for its answer.
+    if "++" in body or "--" in body or "[" in body:
+        single = _objects_by_name(
+            body, classes, known, pointers, set(referenced or ()),
+            dict(inherited_arrays or {}),
+        )
+        if "[" in body:
+            for name, held in _member_paths(single, set(), classes, body).items():
+                steps = re.findall(r"[A-Za-z_]\w*", name)
+                if not _several_of_them(single.get(steps[0]), steps[1:], classes):
+                    single.setdefault(name, held)
+            body = _subscripts_answering_objects(body, classes, single, known)
+        body = _increments_as_calls(body, classes, single, known)
     body = _discarded_answers(body, classes, scope(), taken)
     hoisted = {**_declared_objects(body, classes), **known}
     # `unique_ptr<Base> q = make_unique<Derived>();` - a declaration filled
@@ -32787,7 +40290,9 @@ def _rewrite_scope(
             # A reference return is hoisted as a reference - `B &r = ...` -
             # which is a pointer already. Given the address of one, every
             # call on it was handed a `B **`.
-            if re.search(rf"&\s*{re.escape(name)}\s*=", body):
+            # And the pointer a call answered is one too.
+            # With the type in front: `*made = 9;` writes through one.
+            if re.search(rf"\w\s*[&*]\s*{re.escape(name)}\s*=", body):
                 pointers = set(pointers)
                 pointers.add(name)
                 receivers[name] = name
@@ -32870,6 +40375,15 @@ def _rewrite_scope(
     # as surely as a parameter `const V &r` would, and missing from here the
     # `+` was left as C's, on a pointer.
     own_references: "set[str]" = set()
+    named = _operands_given_names(
+        body, classes, operands, set(pointers), counter_of_operands := [
+            max(taken.get(_OPERATOR_PREFIX, 0), taken.get(_ANSWER_PREFIX, 0))
+        ],
+        "\n".join((body, *outer, unit)),
+    )
+    if named != body:
+        body = named
+        bare_now = _without_literals(body)
     for found in _LOCAL_REFERENCE.finditer(bare_now):
         held = re.sub(r"\bconst\b", " ", found.group(1)).strip()
         if held in classes and _could_start_a_declaration(bare_now, found.start()):
@@ -32879,7 +40393,7 @@ def _rewrite_scope(
         body,
         classes,
         operands,
-        [max(taken.get(_OPERATOR_PREFIX, 0), taken.get(_ANSWER_PREFIX, 0))],
+        counter_of_operands,
         set(pointers) | declared_pointers | set(elements) | own_references,
         set(referenced or ()) | own_references,
         dimensions,
@@ -32912,6 +40426,7 @@ def _rewrite_scope(
         unit,
         set(pointers) | set(referenced or ()),
         nearer=outer,
+        known=known,
     )
 
     # `int &r = a.v;` is a pointer whose uses are dereferenced. Done before
@@ -32935,6 +40450,18 @@ def _rewrite_scope(
         if held in classes:
             known[variable] = held
             pointers.add(variable)
+            source = source.strip()
+            called = _PLAIN_CALL.match(source)
+            if called is not None and _closing_paren(
+                source, source.index("(")
+            ) == len(source) - 1:
+                # `Bag &all = shelf();`: a function of the file answers one by
+                # its address, and the object is what that reaches.
+                answered = _declared_return(unit, None, called.group(1))
+                if answered is not None and (
+                    "&" in answered or getattr(answered, "answers_a_reference", False)
+                ):
+                    source = f"(*{source})"
             made = (
                 f"struct {held} *{variable} = "
                 f"{_address_over_a_conditional(source.strip())};"
@@ -32983,7 +40510,7 @@ def _rewrite_scope(
         if name in arrays:
             return True
         return (
-            name in pointers
+            (name in pointers or name in declared_pointers)
             and name not in (referenced or ())
             and name not in local_references
         )
@@ -33092,25 +40619,36 @@ def _rewrite_scope(
         # name, `string a = s->name();` on a `Shape *` holding a `Rect` ran
         # `Shape::name` - a program that built, ran, and printed the base
         # class's answer.
+        def by_name() -> str:
+            return _c_name(owner, method, _call_suffix(
+                owner, method, classes,
+                [
+                    _asked_as(
+                        one, known, _declared_parameters(parameters), classes,
+                        owner if not method else "",
+                    )
+                    for one in _split_arguments(fixed)
+                ] if fixed.strip() else [],
+                scope(),
+            ))
+
         if address == receiver or address.endswith(")"):
             virtual = _dispatch(holds, method, classes, address)
-            through = (
-                virtual([one for one in _split_arguments(fixed) if one.strip()])
-                if virtual is not None
-                else ""
-            )
+            handed = [one for one in _split_arguments(fixed) if one.strip()]
+            key = _slot_called(owner, method, len(handed), by_name(), classes)
+            through = virtual(handed, key) if virtual is not None else ""
             if through:
                 return (
                     f"struct {type_name} {variable}; "
                     f"{through}"
-                    f"({_dispatch_receiver(holds, classes, address)}, &{variable}{passed});"
+                    f"({_dispatch_receiver(holds, classes, address, key)}, "
+                    f"&{variable}{passed});"
                 )
         # The caller provides the space and hands its address over, which is
         # what a by-value return is once the ABI is written out.
         return (
             f"struct {type_name} {variable}; "
-            f"{_c_name(owner, method, _call_suffix(owner, method, classes, [_asked_as(a, known, _declared_parameters(parameters), classes, owner if not method else '') for a in _split_arguments(fixed)] if fixed.strip() else [], scope()))}"
-            f"({address}, &{variable}{passed});"
+            f"{by_name()}({address}, &{variable}{passed});"
         )
 
     def convert_initialiser(match: "re.Match[str]", whole: str) -> "str | None":
@@ -33157,6 +40695,19 @@ def _rewrite_scope(
         # `C c = C(...)` and `C c = make()` both hand back a C already.
         if re.match(rf"^{re.escape(type_name)}\s*\(", value):
             return None
+        # `V b = -a;` on an object is what its `operator-` answers, and the
+        # `a` meant is this function's: read off the whole file, it was
+        # another function's `int a`.
+        # And `V b = a++;` is what the postfix one does, which the prefix one
+        # beside it says nothing about.
+        negated = re.fullmatch(
+            r"[-+~!]\s*([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*(?:\+\+|--)", value
+        )
+        if negated is not None:
+            named = negated.group(1) or negated.group(2)
+            operand = known.get(named) or _nearest_type(named, (body, *outer))
+            if _class_named(operand or "") in classes:
+                return None
         # Only a value standing on its own. An operator between two things is
         # an overload to resolve - `a + "cd"` on strings is `operator+` - and
         # a constructor wrapped around it hides it from the pass that would
@@ -33192,8 +40743,9 @@ def _rewrite_scope(
             return None
         return f"{type_name} {variable}({value});"
 
-    body = _sub_code(_CONVERTING_INIT, body, convert_initialiser)
+    # One declaration to a statement first: `string s = "ab", *p = &s;`.
     body = _split_object_declarators(body, classes)
+    body = _sub_code(_CONVERTING_INIT, body, convert_initialiser)
     body = _OBJECT_ARRAY.sub(declare_array, body)
     body = _sub_code(_OBJECT, body, declare)
     body = re.sub(rf"\s*{_FILLED_MARK}\s*\(\s*[A-Za-z_]\w*\s*\)\s*;", "", body)
@@ -33349,7 +40901,7 @@ def _rewrite_scope(
 
     # After the pointer declarations, which are what say the type of the thing
     # being deleted, and so which destructor runs.
-    body = _rewrite_delete(body, classes, known, pointer_arrays)
+    body = _rewrite_delete(body, classes, known, pointer_arrays, scope)
 
     # After the declarations, because it has to know what the receiver is, and
     # before the ordinary call rewriting, which would otherwise turn
@@ -33598,6 +41150,8 @@ def _rewrite_scope(
     # is reached from `b.settings`, which is reached from `b`, so they run
     # again over what they added until a round adds nothing. Bounded, so
     # a class holding one of itself by mistake cannot run this forever.
+    # Read again, since an inherited member is spelled `d.__base.v` by now.
+    spelled_here = re.sub(r"\s*(->|\.)\s*", r"\1", body)
     receivers = dict(receivers or {})
     for _hop in range(6):
         before = len(known)
@@ -33712,7 +41266,17 @@ def _rewrite_scope(
     body = _upcast_pointers(
         body, classes, known, pointers, returns, scope(), unit, stable
     )
-    body = _fix_call_arguments(body, classes, known, pointers, outer=outer)
+    body = _fix_call_arguments(
+        body, classes, known, pointers,
+        # And what the function was handed, declared in its head.
+        outer=(
+            *outer,
+            "".join(
+                f"{held} {name}; "
+                for name, held in _declared_parameters(parameters).items()
+            ),
+        ),
+    )
     # `f("x")` where the parameter is a `const string &`. C++ builds a
     # temporary from the literal and binds the reference to it; C has no such
     # step, so the literal was passed as itself and the callee read a `char *`
@@ -33726,10 +41290,27 @@ def _rewrite_scope(
         classes,
         known,
         pointers,
-        [taken.get(_MADE_PREFIX, 0)],
+        [_numbers_taken(body, dict(taken)).get(_MADE_PREFIX, 0)],
         f"{scope()}\n{stable}",
         parameters,
+        converted := {},
     )
+    # Each is an object of this scope, and ends with its statement as every
+    # other temporary does. Known to nothing, none was ever destroyed: the
+    # string made for `f("text")` kept its storage.
+    for name, held in converted.items():
+        known[name] = held
+        if _find_method(held, "~", classes) and name not in destroyed:
+            destroyed.append(name)
+    body = _copies_of_what_is_answered(body, classes)
+    # And one an operator or a call on an object fills, `V b = -a;`, `V c =
+    # scale(2);`: declared by the pass that wrote the call.
+    for found in _A_DECLARED_OBJECT.finditer(_without_literals(body)):
+        held, name = found.groups()
+        if name not in destroyed and held in classes and _find_method(held, "~", classes):
+            if _AFTER_STATIC.search(body[: found.start()]) is None:
+                known[name] = held
+                destroyed.append(name)
     # And what an object built from one argument was not told.
     body = _fill_member_defaults(body, classes)
 
@@ -33753,7 +41334,14 @@ def _rewrite_scope(
     # end does not inherit it.
     # A stand-in for an object of an enclosing scope is that object, and is
     # taken apart where it is.
-    destroyed[:] = [name for name in destroyed if not name.startswith(_INTO_PREFIX)]
+    destroyed[:] = [
+        name for name in destroyed
+        if not name.startswith(_INTO_PREFIX) and not cpp_parts.given_away(name, body)
+    ]
+    if _KEPT_SUFFIX in body:
+        # An object built once for the whole program outlives the block that
+        # builds it: C keeps it, and the end of the program takes it apart.
+        body = _built_for_good(body, destroyed, known, classes)
     # What each is where it ends. An array is taken apart an element at a
     # time and is no object of its own, so it is not among the known ones.
     ending = {**known, **_arrays_to_end(body, classes)}
@@ -33762,6 +41350,12 @@ def _rewrite_scope(
         for name, held in ending.items()
         if held.endswith(_AN_ARRAY_OF) and name not in destroyed
     )
+    for name, held in cpp_parts.standing(body).items():
+        if held.startswith(cpp_parts.BLOCK) or (
+            held in classes and _find_method(held, "~", classes)
+        ):
+            ending[name] = held
+            destroyed.append(name)
     destroyed.sort(key=lambda name: _declared_at(body, name))
     expiring = _statement_temporaries(body, destroyed, blocks)
     rewritten_blocks = [
@@ -33853,8 +41447,9 @@ def _rewrite_scope(
         [taken.get(_ANSWER_PREFIX, 0)],
         leaves,
         expiring,
+        {name for name in pointers if known.get(name) in classes},
     )
-    return _aliased_rooms(_restore_nested(body, rewritten_blocks))
+    return _without_whole_marks(_aliased_rooms(_restore_nested(body, rewritten_blocks)))
 
 
 
@@ -34029,6 +41624,9 @@ def _declared_at(body: str, name: str) -> int:
     is the same length, so the offset still points at the real text.
     """
 
+    part = cpp_parts.built_at(name, body)
+    if part is not None:
+        return part
     where = _where_declared(_without_literals(body), name)
     return where if where >= 0 else 0
 
@@ -34047,6 +41645,9 @@ def _built_before(body: str, name: str, block: int) -> bool:
     mark = bare.find(_BLOCK_MARK % block)
     if mark < 0:
         return True
+    part = cpp_parts.built_at(name, bare)
+    if part is not None:
+        return part <= mark
     # Built where the exception pass says it finished building, if it did:
     # the block right after a constructor that can throw is the way out when
     # it threw, and the object is not there to take apart.
@@ -34354,10 +41955,25 @@ def _rewrite_stream_chains(
         comma = _top_level_comma(body, found.end(), end)
         if comma >= 0:
             end = comma
+        # Or an operator that binds less than a shift does. `cin >> n && n >
+        # 0` is `(cin >> n) && n > 0`: read on, what was read into was the
+        # answer of `n && n > 0`, and `n` was never given a value.
+        looser = _binds_less_than_a_shift(body, found.end(), end)
+        if looser >= 0:
+            end = looser
         pieces = _split_on_operator(body[found.end(): end], symbol)
         if not pieces:
             continue
         reached = variable if variable in pointers else f"&{variable}"
+        begins = found.start()
+        starred = re.search(
+            r"(?:^|[(;,?:{}!=&|\x00]|(?<!\w)return)\s*(\*\s*)$", body[max(0, begins - 24): begins]
+        )
+        if starred is not None and variable in pointers:
+            # `*to << x`: the stream a pointer reaches, which is the address
+            # the call takes. Left standing, the star read what the chain
+            # answered: `if (*from >> n)` asked a struct.
+            begins -= len(starred.group(1))
         for piece in pieces:
             operand = piece.strip()
             owner = _find_method(holds, name, classes)
@@ -34433,7 +42049,7 @@ def _rewrite_stream_chains(
             # Each call hands back the stream, as the address its reference
             # became, so the next one takes it as the receiver directly.
             reached = f"{chosen}({reached}, {operand})"
-        out.append(body[at:found.start()])
+        out.append(body[at:max(at, begins)])
         out.append(reached)
         at = end
     out.append(body[at:])
@@ -34477,6 +42093,28 @@ def _top_level_comma(text: str, start: int, end: int) -> int:
         elif char in ")]}":
             depth -= 1
         elif char == "," and depth == 0:
+            return start + index
+    return -1
+
+
+#: What ends an operand of `<<` and of `>>`: `&&`, `||`, and both halves of
+#: a conditional. A `:` is not half of a `::`.
+_LOOSER_THAN_A_SHIFT = re.compile(r"&&|\|\||\?|(?<!:):(?!:)")
+
+
+def _binds_less_than_a_shift(text: str, start: int, end: int) -> int:
+    """The first operator there that a shift binds tighter than, or -1."""
+
+    bare = _without_literals(text[start:end])
+    if _LOOSER_THAN_A_SHIFT.search(bare) is None:
+        return -1
+    depth = 0
+    for index, char in enumerate(bare):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0 and _LOOSER_THAN_A_SHIFT.match(bare, index):
             return start + index
     return -1
 
@@ -34807,6 +42445,8 @@ def _rewrite_indexed_operator(
         right = body[found.end(): end].strip()
         if not right:
             continue
+        if not _left_operand_is_alone(body, found.start(), symbol):
+            continue  # `*held[1] == 4` compares what the element reaches
         passed = right
         held = (_deduced_type(right, f"{body}\n{scope}") or "").strip()
         if right in known and right not in pointers:
@@ -34877,6 +42517,167 @@ def _left_operand_is_alone(body: str, at: int, symbol: str) -> bool:
     if unary and spelled in ("*", "&", "-", "+"):
         return False
     return _BINDS.get(spelled, 0) < _BINDS.get(symbol, 0)
+
+
+_A_CALLED_ARROW = re.compile(r"(?<![\w.>])[A-Za-z_]\w*__op_arrow\s*\(")
+#: `(*C__op_index(&held, key))`: what a method answering a reference reaches.
+_A_REACHED_ANSWER = re.compile(
+    r"(?<![\w.>)\]])(\(\s*\*\s*)?[A-Za-z_]\w*__op_(?:index|deref)\w*\s*\("
+)
+_MEMBERS_AFTER = re.compile(
+    r"\s*->\s*[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*(?![\w(\[]|\s*(?:\.|->))"
+)
+
+
+def _holders_past_an_arrow(
+    body: str, classes: "dict[str, Class]", scope: str
+) -> str:
+    """`held->left->key` where `left` is a holder too: its arrow is its own."""
+
+    for _round in range(_HOIST_ROUNDS):
+        bare = _without_literals(body)
+        for found in _A_CALLED_ARROW.finditer(bare):
+            closing = _closing_paren(bare, found.end() - 1)
+            if closing < 0:
+                continue
+            step = re.compile(
+                r"\s*->\s*[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*(?=\s*(?:->|\[))"
+            ).match(bare, closing + 1)
+            if step is None:
+                continue
+            spelled = body[found.start(): step.end()]
+            read = _deduced_type(spelled, scope or body)
+            held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+            indexed = bare[step.end():].lstrip().startswith("[")
+            provider = (
+                _find_method(held, "op_index" if indexed else "op_arrow", classes)
+                if held in classes
+                else None
+            )
+            if provider is None:
+                continue
+            if indexed:
+                opening = bare.index("[", step.end())
+                close = _bracket_end(bare, opening)
+                if close < 0:
+                    continue
+                index = body[opening + 1: close]
+                called = _c_name(
+                    provider, "op_index",
+                    _call_suffix(
+                        provider, "op_index", classes, [index], scope or body, -1
+                    ),
+                )
+                body = (
+                    f"{body[:found.start()]}{called}(&{spelled}, {index})"
+                    f"{body[close + 1:]}"
+                )
+                break
+            body = (
+                f"{body[:found.start()]}{_c_name(provider, 'op_arrow')}(&{spelled})"
+                f"{body[step.end():]}"
+            )
+            break
+        else:
+            break
+    return body
+
+
+def _asked_where_it_stands(body: str, spelled: str, asked: str) -> str:
+    """`spelled`, an object, answered by `asked` wherever C++ asks it."""
+
+    bare = _without_literals(body)
+    out: "list[str]" = []
+    at = 0
+    for found in re.finditer(
+        rf"(?<![.\w>]){re.escape(_without_literals(spelled))}"
+        r"(?!\w|\s*(?:->|\.|\(|\[|::))",
+        bare,
+    ):
+        if found.start() < at or body[found.start(): found.end()] != spelled:
+            continue
+        told = _asked_whether_it_is_true(bare, found.start(), found.end())
+        if told is None:
+            continue
+        out.append(body[at: told[0]])
+        out.append(asked)
+        at = told[1]
+    out.append(body[at:])
+    return "".join(out)
+
+
+def _operators_past_an_arrow(
+    body: str,
+    classes: "dict[str, Class]",
+    known: "dict[str, str]",
+    pointers: "set[str]",
+    scope: str = "",
+) -> str:
+    """`held->key < key` where `held` is a holder reached by a reference.
+
+    By here the arrow is a call, so what stands left of the operator is not a
+    path the pass above has a name for. Its class is read off the member.
+    """
+
+    if "__" not in body:
+        return body
+    body = _holders_past_an_arrow(body, classes, scope)
+    reached: "dict[str, str]" = {}
+    bare = _without_literals(body)
+    for found in _A_REACHED_ANSWER.finditer(bare):
+        closing = _closing_paren(bare, found.end() - 1)
+        if closing < 0:
+            continue
+        if found.group(1) is not None:
+            closing = _closing_paren(bare, found.start())
+            if closing != _closing_paren(bare, found.end() - 1) + 1:
+                continue
+        spelled = body[found.start(): closing + 1]
+        if spelled in reached or not re.match(
+            r"\s*(?:[-+*/%^]=|[<>!=]=|<(?!<)|>(?!>))", bare[closing + 1:]
+        ):
+            continue
+        read = (
+            _deduced_type(spelled, scope or body)
+            if found.group(1) is not None
+            # The star that follows what it answers is written later.
+            else _what_a_member_call_answers(spelled, classes)
+        )
+        if found.group(1) is None and not (read or "").rstrip().endswith("&"):
+            continue
+        held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+        if held in classes:
+            reached[spelled] = held
+    for found in _A_CALLED_ARROW.finditer(bare):
+        closing = _closing_paren(bare, found.end() - 1)
+        path = _MEMBERS_AFTER.match(bare, closing + 1) if closing >= 0 else None
+        if path is None:
+            continue
+        spelled = body[found.start(): path.end()]
+        if spelled in reached or not re.match(r"\s*[-+*/%<>=!&|^?)]", bare[path.end():]):
+            continue
+        read = _deduced_type(spelled, scope or body)
+        held = re.sub(r"\b(?:const|volatile|struct)\b|&", " ", read or "").strip()
+        if held in classes:
+            reached[spelled] = held
+    for spelled, held in reached.items():
+        method = _conversion_for_a_condition(held, classes)
+        provider = _find_method(held, method, classes) if method is not None else None
+        if provider is not None:
+            asked = f"{_c_name(provider, method)}(&{spelled})"
+            body = _asked_where_it_stands(body, spelled, asked)
+        for symbol in _OPERATOR_SYMBOLS:
+            if symbol in ("[]", "()", "=", "<<", ">>") or symbol not in body:
+                continue
+            name = _OPERATOR_NAMES[symbol]
+            owner = _find_method(held, name, classes)
+            if owner is None or _method_named(owner, name, classes, returns_object=True):
+                continue
+            body = _rewrite_binary_operator(
+                body, spelled, symbol, owner, name, f"&{spelled}", known,
+                pointers, classes, scope,
+            )
+    return body
 
 
 def _rewrite_binary_operator(
@@ -35147,6 +42948,9 @@ def _strip_parentheses_around(part: str, variable: str) -> str:
         if _STATEMENTS_OWN_PARENTHESIS.search(part[: found.start() + 1]):
             return found.group(0)
         before = part[: found.start()].rstrip()
+        if re.search(r"\bdynamic_cast\s*<[^<>]*>$", before):
+            # What the cast is of, and the only parentheses it has.
+            return found.group(0)
         if before.endswith(")"):
             # `(int)(v).size()` is a cast of what follows, and `(v)` there is
             # still `v`; `f(x)(v)` is a call on what `f` answered, and its
@@ -35382,6 +43186,11 @@ def _rewrite_operators(
             if named is not None and named.group(1) not in _NOT_A_TYPE:
                 return match.group(0)
             if match.group(1):
+                if v not in pointers:
+                    # `*held = value;` on a holder: the `*` is an operator
+                    # of the holder's, and what is assigned is what that
+                    # answers.
+                    return match.group(0)
                 a = v
             elif v in pointers and v not in (referenced or ()):
                 # `items = fresh;` where `items` is a `T *`: the pointer is
@@ -35529,22 +43338,26 @@ def _rewrite_operators(
     # Before the holder operators, which rewrite `!p` where a class writes
     # `operator!`: this one leaves that spelling to them.
     body = _ask_objects_in_conditions(body, classes, known, pointers)
+    # An assignment to a member reached that way, before the arrow becomes a
+    # call: what says which `operator=` is meant is the member's type, and
+    # reading it means following the arrow rather than the call that replaces
+    # it. And before the holders' own `*`: in `(*k)->up = *p;` with `p` a
+    # reference, `*p` is the object it refers to.
+    body = _assign_through_a_dereference(
+        body, classes, scope or body, set(pointers) & set(referenced or ())
+    )
     body = _rewrite_holder_operators(body, classes, known, pointers, referenced, scope)
     # `*out = value` where `*out` is a class's own `operator*`, answering an
     # object whose class says how to be assigned - an output iterator, which
     # is how `copy` writes into a `back_inserter`.
-    body = _assign_through_an_operator_deref(body, classes, scope or body)
-    # An assignment to a member reached that way, before the arrow becomes a
-    # call: what says which `operator=` is meant is the member's type, and
-    # reading it means following the arrow rather than the call that replaces
-    # it.
-    body = _assign_through_a_dereference(body, classes, scope or body)
+    body = _assign_through_an_answered_reference(body, classes, scope or body)
     # And a call on such a member, which is the same receiver written with a
     # method after it rather than an `=`.
     body = _call_through_a_dereference(body, classes, scope or body)
     # And the same arrow written on something that is not a name, which is
     # what a lambda's capture by reference becomes.
-    body = _arrows_through_a_dereference(body, classes, scope or body)
+    body = _arrows_through_a_dereference(body, classes, scope or body, known)
+    body = _operators_past_an_arrow(body, classes, known, pointers, scope)
     # `(*v[i])(x)` - a call on something that is not a name. `v[i]` has
     # already become a call answering an address by here, and a container of
     # callables is exactly what a program keeps one of.
@@ -35592,10 +43405,8 @@ def _split_object_declarations(body: str, classes: "dict[str, Class]") -> str:
         ]
         if len(pieces) < 2:
             return None
-        # A declarator that is a pointer or an array is a different type from
-        # the one beside it, and splitting would say it was the same.
-        if any(piece.startswith(("*", "&")) for piece in pieces):
-            return None
+        # Each keeps the star or the `&` it was written with, which is its
+        # own: `string s = "ab", *p = &s;`.
         return "".join(f"{lead}{spelled} {piece};\n" for piece in pieces).rstrip(
             "\n"
         )
@@ -35643,23 +43454,13 @@ _HOLDS_A_HOLDER = re.compile(r"((?:\.|->)\s*As\w*\s*\(\s*)&")
 _KEEP_ADDRESS = "\x00address"
 
 
-#: A name standing where a condition is asked: alone in an `if` or a `while`,
-#: in front of a `?`, either side of `&&` or `||`, or after a `!`.
-#: A whole path, because what is asked may be a member of a known object:
-#: `this->inside` is how a method writes one of its own.
-_A_REACHED_NAME = r"[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
-
-_A_NAME_IN_A_CONDITION = re.compile(
-    rf"(?<![.\w>])(?:if|while)\s*\(\s*({_A_REACHED_NAME})\s*\)"
-    rf"|(?<![.\w>])({_A_REACHED_NAME})\s*\?(?!\?)"
-    rf"|(?<![.\w>&|])({_A_REACHED_NAME})\s*(?:&&|\|\|)"
-    rf"|(?:&&|\|\|)\s*({_A_REACHED_NAME})(?![.\w(\[]|->|::)"
-    rf"|!\s*({_A_REACHED_NAME})(?![.\w(\[]|->|::)"
-    # `static_cast<bool>(held)`, which by here is `((_Bool)(held))`. C++
-    # asks the object the same question a condition asks it; py2bin handed
-    # the C stage a struct where a cast wants a value, and it said so.
-    rf"|\(\s*_Bool\s*\)\s*\(\s*({_A_REACHED_NAME})\s*\)"
-    rf"|\(\s*_Bool\s*\)\s*({_A_REACHED_NAME})(?![.\w(\[]|->|::)"
+#: A name with nothing reached through it and nothing called on it. A whole
+#: path, because what is asked may be a member of a known object:
+#: `this->inside` is how a method writes one of its own. And what a pointer
+#: reaches, `*link`.
+_A_NAME_ALONE = re.compile(
+    r"(?<![.\w>])(\*\s*)?([A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)"
+    r"(?!\w|\s*(?:->|\.|\(|\[|::))"
 )
 
 
@@ -35674,62 +43475,63 @@ def _ask_objects_in_conditions(
     C++ says a condition converts what it is given to bool, and for an object
     that is the class's own conversion - the same one `while (in >> n)` uses
     once the stream has answered. Written where the object stands, because
-    that is where the question is asked: in an `if`, a `while`, in front of a
-    `?`, and on either side of `&&` or `||`.
-
-    `!object` is left alone where the class writes `operator!`, which is the
-    other way a holder says "there is nothing here" and is rewritten by the
-    pass below this one.
+    that is where the question is asked: everywhere
+    `_asked_whether_it_is_true` says it is.
     """
 
-    # The names this body actually asks about, found in one scan. Walking
-    # every known object and running five substitutions over the body for
-    # each is the shape that made the translator quadratic once before: a
-    # body with forty objects and none of them in a condition paid forty
-    # rebuilds of the text to do nothing.
-    wanted: "set[str]" = set()
-    for found in _A_NAME_IN_A_CONDITION.finditer(_without_literals(body)):
-        wanted.update(
-            re.sub(r"\s*(->|\.)\s*", r"\1", one)
-            for one in found.groups()
-            if one
-        )
-    for variable in sorted(wanted & set(known), key=len, reverse=True):
-        owner = known[variable]
-        method = _conversion_for_a_condition(owner, classes)
-        if method is None:
+    #: How a class is asked, and how it refuses, each read once.
+    questions: "dict[str, tuple[str, str | None] | None]" = {}
+
+    def question(owner: str) -> "tuple[str, str | None] | None":
+        if owner not in questions:
+            method = _conversion_for_a_condition(owner, classes)
+            provider = _find_method(owner, method, classes) if method else None
+            refusing = _find_method(owner, "op_not", classes)
+            questions[owner] = (
+                None if method is None or provider is None
+                else (
+                    _c_name(provider, method),
+                    # Its `!f` may be an object, which the operator passes
+                    # make: named as nothing here.
+                    None if refusing is None
+                    else "" if _method_named(
+                        refusing, "op_not", classes, returns_object=True
+                    )
+                    else _c_name(refusing, "op_not"),
+                )
+            )
+        return questions[owner]
+
+    bare = _without_literals(body)
+    edits: "list[tuple[int, int, str]]" = []
+    for found in _A_NAME_ALONE.finditer(bare):
+        variable = re.sub(r"\s*(->|\.)\s*", r"\1", found.group(2))
+        owner = known.get(variable)
+        spoken = question(owner) if owner is not None else None
+        if spoken is None:
             continue
-        provider = _find_method(owner, method, classes)
-        if provider is None:
+        # `while (*link)`: the holder a pointer reaches. The pointer itself is
+        # asked whether it is null, which C does; and `*held` on a holder is
+        # what it holds, which is asked for what that is.
+        reached = variable in pointers and _a_pointer_the_program_declared(variable)
+        if reached != (found.group(1) is not None):
             continue
+        if reached and not variable.isidentifier():
+            continue
+        standing = _asked_whether_it_is_true(bare, found.start(), found.end())
+        if standing is None:
+            continue
+        first, last, refused = standing
         address = variable if variable in pointers else f"&{variable}"
-        asked = f"{_c_name(provider, method)}({address})"
-        name = re.escape(variable)
-        spellings = [
-            (rf"(?<![.\w>])(if|while)\s*\(\s*{name}\s*\)", rf"\1 ({asked})"),
-            # In front of a `?`, which is a condition and not the arm of one.
-            (rf"(?<![.\w>]){name}\s*\?(?!\?)", f"{asked} ?"),
-            (rf"(?<![.\w>&|]){name}\s*(&&|\|\|)", rf"{asked} \1"),
-            # Not `&& this->held`: an arrow is what follows a name that is
-            # being reached through, not one being asked whether it is true,
-            # and a lookahead that excluded `.` but not `->` turned
-            # `this->held` into a conversion called on `this` and reached
-            # through.
-            (rf"(&&|\|\|)\s*{name}(?![.\w(\[]|->|::)", rf"\1 {asked}"),
-            (rf"\(\s*_Bool\s*\)\s*\(\s*{name}\s*\)", f"(_Bool)({asked})"),
-            (
-                rf"\(\s*_Bool\s*\)\s*{name}(?![.\w(\[]|->|::)",
-                f"(_Bool)({asked})",
-            ),
-        ]
-        if _find_method(owner, "op_not", classes) is None:
-            spellings.append(
-                (rf"!\s*{name}(?![.\w(\[]|->|::)", f"!{asked}")
-            )
-        for pattern, written in spellings:
-            body = _map_code(
-                body, lambda part, p=pattern, w=written: re.sub(p, w, part)
-            )
+        asked, refuses = spoken
+        if refused and refuses is not None:
+            if not refuses:
+                continue
+            asked = refuses
+            first = bare.rindex("!", 0, first)
+        edits.append((first, last, f"{asked}({address})"))
+    for first, last, written in sorted(edits, reverse=True):
+        body = body[:first] + written + body[last:]
     return body
 
 
@@ -35815,7 +43617,10 @@ def _call_through_a_dereference(
 
 
 def _assign_through_a_dereference(
-    body: str, classes: "dict[str, Class]", scope: str
+    body: str,
+    classes: "dict[str, Class]",
+    scope: str,
+    references: "set[str]" = frozenset(),
 ) -> str:
     """`(*p)->m = v;` where `m` is an object whose class writes `operator=`.
 
@@ -35879,6 +43684,9 @@ def _assign_through_a_dereference(
             continue
         left = body[found.start(): closing + 1 + reached.start(1)] + reached.group(1)
         suffix = _call_suffix(spelled, "op_assign", classes, [value], scope)
+        followed = re.fullmatch(r"\(?\s*\*\s*([A-Za-z_]\w*)\s*\)?", value)
+        if followed is not None and followed.group(1) in references:
+            value = followed.group(1)
         out.append(body[at:found.start()])
         out.append(
             f"{_c_name(writer, 'op_assign', suffix)}(&{left}, {value})"
@@ -35891,7 +43699,10 @@ def _assign_through_a_dereference(
 
 
 def _arrows_through_a_dereference(
-    body: str, classes: "dict[str, Class]", scope: str
+    body: str,
+    classes: "dict[str, Class]",
+    scope: str,
+    known: "dict[str, str]" = {},
 ) -> str:
     """`(*p)->m` where what `p` points at is a holder: the arrow is its own.
 
@@ -35920,7 +43731,9 @@ def _arrows_through_a_dereference(
         inside = body[found.end(): closing].strip()
         if not inside:
             continue
-        held = _deduced_type(inside, scope)
+        # A name this body knows is what it knows it as: a block does not
+        # hold the declaration of what is declared around it.
+        held = known.get(inside) or _deduced_type(inside, scope)
         if held is None:
             continue
         owner = re.sub(
@@ -35938,18 +43751,18 @@ def _arrows_through_a_dereference(
     return "".join(out)
 
 
-#: `C__op_deref(...) = value;` - an assignment to what a class's `*`
-#: answers, before or after the pass that follows a reference return has put
-#: its `(*...)` round the call.
-_ASSIGNED_THROUGH_A_DEREF = re.compile(
-    r"(?<![\w.>])(?:\(\s*\*\s*)?([A-Za-z_]\w*__op_deref)\s*\("
+#: `C__op_deref(...) = value;` - an assignment to what a member answers a
+#: reference to: `*it`, `v[1]`, `v.back()`. Before or after the pass that
+#: follows a reference return has put its `(*...)` round the call.
+_ASSIGNED_THROUGH_A_CALL = re.compile(
+    r"(?<![\w.>])(?:\(\s*\*\s*)?([A-Za-z_]\w*__\w+)\s*\("
 )
 
 
-def _assign_through_an_operator_deref(
+def _assign_through_an_answered_reference(
     body: str, classes: "dict[str, Class]", scope: str
 ) -> str:
-    """`*it = v` on an iterator that is a class: the answer's own `operator=`.
+    """`*it = v`, `v[1] = 5`: the `operator=` of what the call answers.
 
     Where `*it` answers a number, C's assignment is the one meant and this
     leaves it; where it answers an object of a class with an `operator=`,
@@ -35957,14 +43770,15 @@ def _assign_through_an_operator_deref(
     not C.
     """
 
-    if "__op_deref" not in body:
-        return body
     signatures = _call_signatures(classes)
     bare = _without_literals(body)
     out: "list[str]" = []
     at = 0
-    for found in _ASSIGNED_THROUGH_A_DEREF.finditer(bare):
+    for found in _ASSIGNED_THROUGH_A_CALL.finditer(bare):
         if found.start() < at:
+            continue
+        entry = signatures.get(found.group(1))
+        if entry is None or not _returns_reference(entry[1]):
             continue
         starred = bare[found.start()] == "("
         group_end = (
@@ -35977,9 +43791,6 @@ def _assign_through_an_operator_deref(
         assigned = re.match(r"\s*=(?!=)\s*([^;]+);", bare[group_end + 1:])
         if assigned is None:
             continue
-        entry = signatures.get(found.group(1))
-        if entry is None or not _returns_reference(entry[1]):
-            continue
         held = re.sub(
             r"\b(?:const|volatile|struct)\b|&", " ", entry[1].returns
         ).strip()
@@ -35991,16 +43802,32 @@ def _assign_through_an_operator_deref(
         value_start = group_end + 1 + assigned.start(1)
         value_end = group_end + 1 + assigned.end(1)
         value = body[value_start:value_end].strip()
+        if not found.group(1).endswith("__op_deref"):
+            # One of its own class is a copy or a move, and those have their
+            # own passes; a value that cannot be read for its type is left.
+            given = _deduced_type(value, f"{body}\n{scope}")
+            if given is None or _class_named(
+                re.sub(r"\b(?:const|volatile|struct)\b|&", " ", given).strip()
+            ) == held:
+                continue
         picked = _chosen_overload(
             _overload_set(owner, "op_assign", classes), [value], f"{body}\n{scope}", value_start
         )
         if picked is None:
             continue
         declared = _parameter_types(picked.parameters)
-        wants_address = bool(declared) and not declared[0].endswith("_p")
+        wants_address = bool(declared) and not declared[0].endswith("_p") and (
+            "&" in picked.parameters or _class_named(declared[0]) in classes
+        )
         passed = value
         if wants_address and _has_an_address(value) and not value.startswith("&"):
-            passed = f"&{value}" if not value.startswith("*") else value[1:].strip()
+            # `&*first` for a number, which is `first`: said as an address, so
+            # that nothing after this takes one for it.
+            passed = (
+                f"&{value}"
+                if not value.startswith("*") or _class_named(declared[0]) not in classes
+                else value[1:].strip()
+            )
         elif wants_address and _class_named(declared[0]) in classes:
             # An object with no address to take: left as it was.
             continue
@@ -36047,6 +43874,20 @@ def _rewrite_holder_operators(
             # and the class's own operators are not what was written. A
             # reference to a holder is one too by now; the arrows written on
             # it were made `(*p)->` before that, which is read elsewhere.
+            # But `**p` is the class's star on what the pointer reaches.
+            owner = _find_method(known[variable], _DEREFERENCE, classes)
+            if owner is not None and not _method_named(
+                owner, _DEREFERENCE, classes, returns_object=True
+            ):
+                body = _map_code(
+                    body,
+                    lambda part, v=variable, o=owner: re.sub(
+                        rf"(?:(?<=[(,;{{}}=!<>?:&|+\-/%])|(?<=\breturn)|^)(\s*)\*\s*\*\s*{re.escape(v)}\b"
+                        r"(?!\s*(?:[.(\[]|->|\+\+|--))",
+                        rf"\1{_c_name(o, _DEREFERENCE)}({v})",
+                        part,
+                    ),
+                )
             continue
         holds = known[variable]
         address = variable if by_reference else f"&{variable}"
@@ -36327,6 +44168,10 @@ def _rewrite_value_postfix(
     return _map_code(body, lambda part: pattern.sub(one, part))
 
 
+#: A word an expression follows, and which is no operand itself.
+_WITHOUT_AN_OPERAND = re.compile(r"(?<!\w)(?:return|else|do|throw|case)$")
+
+
 def _rewrite_prefix(
     body: str, variable: str, symbol: str, call: str, a_reference: bool = False
 ) -> str:
@@ -36366,7 +44211,7 @@ def _rewrite_prefix(
         # recognised at all.
         if symbol != "!" and before and (
             before[-1].isalnum() or before[-1] in "_)]\"'"
-        ):
+        ) and _WITHOUT_AN_OPERAND.search(before) is None:
             continue
         # `a && b` ends in the same character as a prefix `&`. The second of
         # a doubled symbol is part of the operator before it, not a prefix on
@@ -36433,7 +44278,23 @@ def _member_paths(
                 if pointee in classes and pointee != held:
                     reaches.append(("->", pointee))
             for reach, holder in reaches:
-                for member, spelled in _CLASS_MEMBERS.get(holder, ()):
+                # And its bases, by the names the C has for them: what a
+                # derived object inherits is `d.__base.items` by now.
+                above = [
+                    ("__base" if index == 0 else f"__base{index}", base)
+                    for index, base in enumerate(_BASES_OF.get(holder, ()))
+                ]
+                inherited: "list[tuple[str, str]]" = []
+                waiting = [base for _step, base in above]
+                while waiting:
+                    # And by the name the program has for it, which is the one
+                    # there until that is written.
+                    base = waiting.pop(0)
+                    inherited.extend(_CLASS_MEMBERS.get(base, ()))
+                    waiting.extend(one for one in _BASES_OF.get(base, ()) if one != base)
+                for member, spelled in [
+                    *_CLASS_MEMBERS.get(holder, ()), *inherited, *above
+                ]:
                     if "*" in spelled:
                         continue
                     # A *reference* member is not a pointer the program can
@@ -36536,7 +44397,17 @@ def _rewrite_subscripts(
             held = _element_of(owner, classes)
             while end < len(bare) and bare[end] in " \t":
                 end += 1
-            if held is None or end >= len(bare) or bare[end] != "[":
+            if held is None or end >= len(bare):
+                break
+            if bare[end] == ".":
+                # `rows[0].cells[1]`: a member of the element, which is an
+                # object with a subscript of its own.
+                within = _a_member_subscripted(bare, end, held, classes)
+                if within is None:
+                    break
+                path, held, end = within
+                receiver += path
+            if bare[end] != "[":
                 break
         if not reached:
             continue
@@ -36545,6 +44416,45 @@ def _rewrite_subscripts(
         at = end
     out.append(body[at:])
     return "".join(out)
+
+
+def _a_member_subscripted(
+    bare: str, at: int, held: str, classes: "dict[str, Class]"
+) -> "tuple[str, str, int] | None":
+    """`.cells` of `.cells[1]` at `at`, on an object of the class `held`.
+
+    As the path, the class of what it reaches and where its `[` is. Only
+    through members held by value whose own class has the subscript: one of
+    a pointer or an array is C's, and is what C reads it as already.
+    """
+
+    path = ""
+    while True:
+        step = re.compile(r"\s*\.\s*([A-Za-z_]\w*)\s*").match(bare, at)
+        if step is None:
+            return None
+        spelled = next(
+            (one for name, one in _CLASS_MEMBERS.get(held, ()) if name == step.group(1)),
+            None,
+        )
+        if spelled is None or "*" in spelled or "&" in spelled or "[" in spelled:
+            return None
+        found = classes.get(held)
+        if found is not None and any(
+            one.name == step.group(1) and (one.array or one.reference)
+            for one in found.members
+        ):
+            return None
+        kind = _class_named(spelled)
+        if kind not in classes:
+            return None
+        path += f".{step.group(1)}"
+        held = kind
+        at = step.end()
+        if bare[at: at + 1] == "[":
+            if _find_method(held, "op_index", classes) is None:
+                return None
+            return path, held, at
 
 
 def _element_of(owner: str, classes: "dict[str, Class]") -> "str | None":
@@ -36790,6 +44700,9 @@ def _unnamed_parameters_named(text: str) -> str:
             continue
         opened = _paren_opening(code, shut)
         parts = _split_at_the_top(text[opened + 1: shut]) if opened > start else []
+        if any(part.split()[:1] == ["new"] for part in parts):
+            # `Held one(new Thing<char>);` is an object.
+            continue
         if any(part.rstrip().endswith(("&", ">")) for part in parts):
             written = ", ".join(
                 f"{part.strip()} __py2bin_unnamed_{index}"
@@ -37102,6 +45015,7 @@ def _convert_class_arguments(
     counter: "list[int]",
     scope: str = "",
     parameters: str = "",
+    built: "dict[str, str] | None" = None,
 ) -> str:
     """Build the temporary a parameter of class type is given.
 
@@ -37115,6 +45029,8 @@ def _convert_class_arguments(
     Where it has none this is not a conversion C++ would do either, and
     leaving the argument alone lets the type error be reported against the
     line that has it.
+
+    `built` is told each object this declares, and its class.
     """
 
     signatures = dict(_call_signatures(classes))
@@ -37193,11 +45109,30 @@ def _convert_class_arguments(
                 if value in handed:
                     # A parameter, unless the body declares the name again.
                     spelled = _deduced_type(value, body, match.start()) or handed[value]
+                elif handed and set(re.findall(r"[A-Za-z_]\w*", value)) & handed.keys():
+                    # Something made of one: `(*a)` on a `const char *&a`.
+                    spelled = _deduced_type(value, body, match.start()) or _deduced_type(
+                        value,
+                        "".join(f"{kind} {name}; " for name, kind in handed.items()),
+                    )
                 if spelled is None:
                     spelled = _deduced_type(value, reading, match.start())
                 if spelled is None:
                     continue
                 if _no_const(spelled, "").strip() == holds:
+                    continue
+                inner = value.strip()
+                while inner.startswith("(") and _closing_paren(inner, 0) == len(inner) - 1:
+                    inner = inner[1:-1].strip()
+                sides = _arithmetic_sides(inner)
+                if sides is not None and "*" not in spelled and any(
+                    side.strip().isidentifier()
+                    and "*" in (_deduced_type(side, reading, match.start()) or "*")
+                    for side in sides
+                ):
+                    # `last - 1`, which reads as the number in it where
+                    # nothing near says `last` is a pointer: no conversion is
+                    # written on a guess.
                     continue
                 if _find_method(holds, "", classes) is None:
                     continue
@@ -37205,11 +45140,21 @@ def _convert_class_arguments(
                 # being passed. Read as "one that takes one argument" it
                 # took `'"'` for a `const char *` and built a string out of
                 # a character - which is not a conversion C++ performs.
+                null = None
                 if not _constructs_from(holds, spelled, classes):
-                    continue
+                    # `v.push_back(nullptr)` to a vector of holders. Left as
+                    # it was, the 0 was the reference itself.
+                    if _is_a_null(value, spelled):
+                        null = _null_constructor(holds, classes)
+                    if null is None:
+                        continue
                 try:
-                    suffix = _call_suffix(
-                        holds, "", classes, [value], body, match.start()
+                    suffix = (
+                        _suffix_of(holds, null, classes)
+                        if null is not None
+                        else _call_suffix(
+                            holds, "", classes, [value], body, match.start()
+                        )
                     )
                 except CppTranslationError:
                     continue
@@ -37239,6 +45184,8 @@ def _convert_class_arguments(
             continue
         counter[0] += 1
         temporary = f"{_MADE_PREFIX}{counter[0]}"
+        if holds is not None and built is not None:
+            built[temporary] = holds
         given[where] = f"&{temporary}"
         begins = _statement_start(body, started)
         body = (
@@ -37345,10 +45292,20 @@ def _a_dispatched_conversion(
                 continue
             if _find_method(holds, "", classes) is None:
                 continue
+            null = None
             if not _constructs_from(holds, spelled, classes):
-                continue
+                if _is_a_null(value, spelled):
+                    null = _null_constructor(holds, classes)
+                if null is None:
+                    continue
             try:
-                suffix = _call_suffix(holds, "", classes, [value], body, cast.start())
+                suffix = (
+                    _suffix_of(holds, null, classes)
+                    if null is not None
+                    else _call_suffix(
+                        holds, "", classes, [value], body, cast.start()
+                    )
+                )
             except CppTranslationError:
                 continue
             return (
@@ -37356,6 +45313,36 @@ def _a_dispatched_conversion(
                 holds, value, suffix, given,
             )
     return None
+
+
+def _null_constructor(
+    holds: str, classes: "dict[str, Class]"
+) -> "Method | None":
+    """The constructor `nullptr` builds an object of that class with.
+
+    A null constant becomes a pointer before it becomes anything else, so a
+    class with one constructor taking a pointer is built by it.
+    """
+
+    taking = [
+        method
+        for method in classes[holds].methods
+        if method.name == ""
+        and _arity(method.parameters) == 1
+        and (_parameter_types(method.parameters) or [""])[0].endswith("_p")
+    ]
+    return taking[0] if len(taking) == 1 else None
+
+
+def _is_a_null(value: str, spelled: str) -> bool:
+    """Whether what is handed over is `nullptr`.
+
+    A plain 0 where the program wrote it, and a `void *` where a function
+    that forwards was given it: C++ converts no other `void *` to a pointer
+    or an object, so one that arrives where either is wanted was a null.
+    """
+
+    return value == "0" or _type_code(spelled) == "void_p"
 
 
 def _constructs_from(
@@ -38187,24 +46174,67 @@ def _name_for(
             owner,
             method,
             classes,
-            [_asked_as(one, known, given_as, classes) for one in given],
+            [
+                _asked_as_a_pointer(
+                    one, index, known, given_as, _overload_set(owner, method, classes),
+                    text, at if at >= 0 else before,
+                )
+                or _asked_as(one, known, given_as, classes)
+                for index, one in enumerate(given)
+            ],
             text,
             at if at >= 0 else before,
         ),
     )
 
 
+def _asked_as_a_pointer(
+    operand: str,
+    place: int,
+    known: "dict[str, str] | None",
+    given_as: "dict[str, str] | None",
+    forms: "list[Method]",
+    text: str,
+    at: int,
+) -> "str | None":
+    """`p` as `(B *)p`, where the program declared it `B *p`.
+
+    What a body knows of a name is the class it reaches, whichever way it
+    reaches it. Between a form taking a `B *` and one taking a `D *` it is
+    the pointer that is asked about, and no form takes a `B`.
+    """
+
+    spelled = operand.strip()
+    held = (known or {}).get(spelled)
+    if not held or not spelled.isidentifier() or not any(
+        _parameter_types(one.parameters)[place: place + 1][:1]
+        and _parameter_types(one.parameters)[place].endswith("_p")
+        for one in forms
+    ):
+        return None
+    read = (given_as or {}).get(spelled) or _argument_type(spelled, text, at, ())
+    if read is None or "&" in read or getattr(read, "reference", False):
+        return None
+    plain = "".join(re.sub(r"\b(?:const|volatile|struct)\b", " ", read).split())
+    return f"({held} *){spelled}" if plain == f"{held}*" else None
+
+
 def _dispatch_receiver(
-    holds: str, classes: "dict[str, Class]", receiver: str
+    holds: str, classes: "dict[str, Class]", receiver: str,
+    key: "tuple[str, int]",
 ) -> str:
     """What a virtual call hands over, which is not always the receiver.
 
     A table read out of a shared base holds entries that take a pointer to
     *it* - everything that reaches it has only that in common. So a call made
     through a class that reaches its table that way passes the shared base,
-    and not the object it was written on.
+    and not the object it was written on. And one read out of a later base's
+    table passes that base's part of the object.
     """
 
+    further = _slot_further_on(holds, key, classes)
+    if further is not None:
+        return f"&({receiver})->{further[1]}"
     carrier = _vptr_carrier(holds, classes)
     if carrier in _shared_bases(holds, classes):
         return f"({receiver})->{_vbase_pointer(carrier)}"
@@ -38221,13 +46251,23 @@ def _dispatch(
     variable's type is not what decides - the object is.
     """
 
-    if not _is_polymorphic(holds, classes):
+    if not _is_polymorphic(holds, classes) and not _later_tables(holds, classes):
         return None
     slots = _virtual_slots(holds, classes)
     path = _vptr_path(holds, classes)
 
-    def chosen(given: "list[str]") -> str:
-        key = (method, len(given))
+    def chosen(
+        given: "list[str]", key: "tuple[str, int] | None" = None
+    ) -> str:
+        key = key or (method, len(given))
+        further = _slot_further_on(holds, key, classes)
+        if further is not None:
+            # A virtual a base after the first declares: that base's own
+            # table, and its own part of the object.
+            through = _dispatch(
+                further[0], method, classes, f"&({receiver})->{further[1]}"
+            )
+            return through(given, key) if through is not None else ""
         if key not in slots:
             return ""
         declared = _slot_method(holds, key, classes)
@@ -38278,14 +46318,20 @@ def _dispatched(
         return named
 
     def chosen(given: "list[str]", at: int = -1):
-        through = virtual(given)
+        key = (method, len(given))
+        if key in _SLOTS_BY_TYPE:
+            key = _slot_called(
+                static, method, len(given),
+                named if isinstance(named, str) else named(given, at), classes,
+            )
+        through = virtual(given, key)
         if through:
             # A virtual call reads the table out of the whole object, and
             # passes the whole object. A direct call to an inherited method
             # is handed the base subobject instead - so where the two differ,
             # the receiver differs too, and applying the base adjustment to
             # both counted it twice.
-            return through, _dispatch_receiver(holds, classes, receiver)
+            return through, _dispatch_receiver(holds, classes, receiver, key)
         spelled = named if isinstance(named, str) else named(given, at)
         return (spelled, direct) if direct is not None else spelled
 
@@ -38598,6 +46644,9 @@ def _destructor_call(
     address is the same but the type is not, and C says so.
     """
 
+    if holds.startswith(cpp_parts.BLOCK):
+        back = holds.split()[-1]
+        return f"free((void *)((unsigned char *){expression} - {back}));"
     if holds.endswith(_AN_ARRAY_OF):
         # The last element first, which is the order C++ takes them in.
         held = holds[: -len(_AN_ARRAY_OF)]
@@ -38635,6 +46684,10 @@ def _built_at(name: str, body: str) -> int:
     whether that constructor threw.
     """
 
+    part = cpp_parts.built_at(name, body)
+    if part is not None:
+        return part
+
     marked = re.search(
         rf"{_BUILT_MARK}\s*\(\s*&?\s*{re.escape(name)}\s*\)", body
     )
@@ -38648,7 +46701,10 @@ def _built_at(name: str, body: str) -> int:
 #: call's answer, a constructed value, an operator's result. C++ destroys
 #: each at the end of the full expression it was made for.
 _A_TEMPORARY = re.compile(
-    r"__py2bin_(?:temp|value|operand|made|empty|brace|braced|call|throwing|discard)_\d+$"
+    r"__py2bin_(?:(?:temp|value|operand|made|empty|brace|braced|call|throwing|discard"
+    r"|given(?:_ctx)?)_\d+"
+    # A closure where it is written, which is copied to whatever holds it.
+    r"|lambda_\d+__made)$"
 )
 
 #: Written where a temporary's statement ends, and replaced by its destructor
@@ -38678,6 +46734,15 @@ def _statement_temporaries(
     holders: "dict[str, str]" = {}
     bare = _without_literals(body)
     inside = [_without_literals(one) for one in blocks]
+    # Where one C++ statement was written as several, it ends with the last.
+    wholes = [
+        (opened.start(), closed.start(), bare[opened.end(): closed.start()])
+        for opened in re.finditer(rf"\b{_WHOLE_FROM}\((\d+)\)\s*;", bare)
+        for closed in [re.compile(
+            rf"\b{_WHOLE_TO}\({opened.group(1)}\)"
+        ).search(bare, opened.end())]
+        if closed is not None
+    ]
     for name in destroyed:
         if not _A_TEMPORARY.match(name):
             continue
@@ -38738,6 +46803,14 @@ def _statement_temporaries(
                 )
             holder = holders[holder]
         found[name] = end
+    for opened, closed, between in wholes:
+        for name in list(found):
+            if opened < found[name] <= closed:
+                if re.search(r"(?:^|[;{}])\s*return\b", between):
+                    # Taken apart on the way out, with everything else.
+                    del found[name]
+                else:
+                    found[name] = closed
     return found
 
 
@@ -38796,9 +46869,12 @@ def _expired_before(
 ) -> bool:
     """Whether a temporary's statement ended above the block with this number."""
 
+    mark = _without_literals(body).find(_BLOCK_MARK % block)
+    if cpp_parts.built_at(name, body) is not None:
+        ended = _expiry_of(name, body)
+        return ended is not None and 0 <= ended <= mark
     if name not in expiring:
         return False
-    mark = _without_literals(body).find(_BLOCK_MARK % block)
     return mark >= 0 and expiring[name] <= mark
 
 
@@ -38854,6 +46930,7 @@ def _close_with_destructors(
     counter: "list[int] | None" = None,
     leaves: str = "",
     expiring: "dict[str, int] | None" = None,
+    referring: "set[str]" = frozenset(),
 ) -> str:
     """Run each destructor where the block ends - including at a `return`.
 
@@ -38889,10 +46966,12 @@ def _close_with_destructors(
         if name not in expiring
     }
     enclosed = {name: at for name, at in enclosed.items() if at is not None}
+    # A part of an object being built ends where the whole of it stands.
+    parts = [name for name in destroyed if cpp_parts.built_at(name, body) is not None]
     calls = "".join(
         f" {_destructor_call(known[name], name, classes)}"
         for name in reversed(destroyed)
-        if name not in expiring and name not in enclosed
+        if name not in expiring and name not in enclosed and name not in parts
     )
     # A `return` inside a block leaves the whole function, so it destroys what
     # the blocks around it built as well - innermost first, which is the order
@@ -38911,6 +46990,7 @@ def _close_with_destructors(
 
     ends = {name: _expiry_of(name, body) for name in expiring}
     ends.update(enclosed)
+    ends.update((name, _expiry_of(name, body)) for name in parts)
     out = []
     at = 0
     for found in re.finditer(r"\breturn\b([^;]*);", body):
@@ -39035,12 +47115,16 @@ def _close_with_destructors(
                 addressed = _a_stream_chain(value) or re.fullmatch(
                     r"[A-Za-z_]\w*__op_sh[lr]\w*\s*\(.*\)", value.strip(), re.S
                 ) is not None
-                kept = value if addressed else f"&({value})"
+                # And a reference to an object, which is its address by now.
+                kept = value if addressed or value.strip() in referring else f"&({value})"
                 out.append(
                     f"{{ {pointed} *{spelled} = {kept};{leaving} "
                     f"return *{spelled}; }}"
                 )
             else:
+                if len(_split_arguments(value)) > 1:
+                    # `return n++, n;`: one value, and not two declarators.
+                    value = f"({value})"
                 out.append(
                     f"{{ {written} {spelled} = {value};{leaving} return {spelled}; }}"
                 )
@@ -39059,6 +47143,9 @@ def _close_with_destructors(
             _destructor_call(known[name], name, classes),
             body,
         )
+
+    for name in parts:
+        body = re.sub(rf"\s*{_EXPIRED_MARK}\s*\(\s*{re.escape(name)}\s*\)\s*;", "", body)
 
     closing = body.rfind("}")
     if closing < 0:
@@ -39220,8 +47307,30 @@ _OUT_OF_LINE = re.compile(
     # first `)` ended it inside one, so the definition was not recognised at
     # all and its head was left in the C as a call to a constructor.
     r"(?<![#\w])(?:([A-Za-z_][\w \t]*?)\s*([*&]*)\s*)?"
-    r"\b([A-Za-z_]\w*)::(~?[A-Za-z_]\w*)\s*\("
+    # An operator's name is its symbol, `()` and `[]` with their brackets, or
+    # for a conversion the type it answers.
+    r"\b([A-Za-z_]\w*)::(operator\s*(?:\(\s*\)|\[\s*\]|[-+*/%^&|~!=<>,]+"
+    r"|(?<=\s)[A-Za-z_][\w\s*&]*?)|~?[A-Za-z_]\w*)\s*\("
 )
+
+def _with_the_defaults_declared(declared: str, defined: str) -> str:
+    """A definition's parameters, with what the class says may be left out.
+
+    `int f(int a = 5);` in the class and `int V::f(int a) { ... }` below it:
+    C++ takes the default from the first and the names from the second.
+    """
+
+    before = [one for one in _split_arguments(declared) if one.strip()]
+    after = [one for one in _split_arguments(defined) if one.strip()]
+    if len(before) != len(after):
+        return defined
+    return ", ".join(
+        f"{one.strip()} = {held.group(2).strip()}"
+        if held is not None and _DEFAULTED.search(one) is None
+        else one.strip()
+        for one, held in zip(after, map(_DEFAULTED.search, before))
+    )
+
 
 #: What may sit between an out-of-line member's parameters and its body.
 _AFTER_PARAMETERS = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?\{")
@@ -39287,8 +47396,10 @@ _PRAGMA_ONCE = re.compile(r"^\s*#\s*pragma\s+once\s*$")
 #: temporary a call's answer was held in, or the object built from what was
 #: written after `return`.
 _AN_ANSWER_HELD = re.compile(
-    r"\{\s*struct (?P<held>\w+) (?P<name>__py2bin_(?:value|answer)_\d+);\s*"
-    r"(?P<call>[A-Za-z_]\w*)\(&(?P=name)(?=[,)])"
+    r"(?P<lead>[{;}])\s*struct (?P<held>\w+) (?P<name>__py2bin_(?:value|answer)_\d+);\s*"
+    # A method is handed its object first.
+    r"(?P<call>[A-Za-z_]\w*|\(\(void \(\*\)\([^;{}()]*\)\)\([^;{}()]*\)\))"
+    r"\((?P<first>[^;(){}\"]*,\s*)?&(?P=name)(?=\s*[,)])"
 )
 
 
@@ -39316,7 +47427,7 @@ def _answers_built_where_they_go(text: str) -> str:
     destructor of something else - and the statement is left as it stands.
     """
 
-    if "__py2bin_copy_into(__ret, &__py2bin_" not in text:
+    if not re.search(r"__py2bin_copy_into\(__ret, &\(?__py2bin_", text):
         return text
     pieces: "list[str]" = []
     done = 0
@@ -39329,7 +47440,8 @@ def _answers_built_where_they_go(text: str) -> str:
         if close < 0:
             continue
         arguments = text[found.end(): close]
-        if re.search(rf"\b{name}\b", arguments) or "__ret" in arguments:
+        first = found.group("first") or ""
+        if re.search(rf"\b{name}\b", first + arguments) or "__ret" in first + arguments:
             continue
         # The copy may stand in braces of its own, with the destructors of
         # what else the function built between it and the `return`: those
@@ -39339,6 +47451,7 @@ def _answers_built_where_they_go(text: str) -> str:
             rf"__py2bin_copy_into\(__ret, &\(?{name}\)?\);\s*"
             rf"(?:{held}__dtor\(&{name}\);\s*)?"
             rf"(?P<others>(?:[A-Za-z_]\w*__dtor\(&[A-Za-z_]\w*\);\s*)*)return;"
+            rf"(?P<shut>(?(open)\s*\}}))"
             rf"(?:\s*{held}__dtor\(&{name}\);)?"
         ).match(text, close + 1)
         if rest is None:
@@ -39362,8 +47475,8 @@ def _answers_built_where_they_go(text: str) -> str:
             continue
         pieces.append(text[done: found.start()])
         pieces.append(
-            f"{{ {found.group('call')}(__ret{arguments}); "
-            f"{rest.group('open') or ''}{rest.group('others')}return;"
+            f"{found.group('lead')} {found.group('call')}({first}__ret{arguments}); "
+            f"{rest.group('open') or ''}{rest.group('others')}return;{rest.group('shut')}"
         )
         done = rest.end()
     if not pieces:
@@ -39963,6 +48076,18 @@ def _translate(source: str, filename: str = "<c++>") -> str:
     _FUNCTION_POINTER_NAMES.clear()
     for found in _A_FUNDAMENTAL_TYPEDEF.finditer(source):
         _UNIT_TYPEDEFS[found.group(2)] = found.group(1)
+    for found in _A_FUNDAMENTAL_USING.finditer(source):
+        _UNIT_TYPEDEFS[found.group(1)] = found.group(2)
+    # A name with two meanings - each class its own `value_type` - has none
+    # that can be read from the name alone, so it is left to the scopes.
+    for found in _ANY_ALIAS.finditer(source):
+        name = found.group(1) or found.group(3)
+        means = " ".join((found.group(2) or found.group(4)).split())
+        if name in _UNIT_TYPEDEFS and " ".join(_UNIT_TYPEDEFS[name].split()) != means:
+            del _UNIT_TYPEDEFS[name]
+    # `bool` is `_Bool` by the time an overload is chosen.
+    for name, means in _UNIT_TYPEDEFS.items():
+        _UNIT_TYPEDEFS[name] = re.sub(r"\bbool\b", "_Bool", means)
     # The generic lambdas are this unit's own, and a unit read while another
     # is being translated must not leave its own behind.
     generic_saved = dict(_GENERIC_LAMBDAS)
@@ -40277,6 +48402,410 @@ def _bodies_that_are_a_try(text: str) -> str:
     return "".join(out)
 
 
+#: The operators C++ also spells as words, which are keywords there.
+_OPERATOR_WORDS = {
+    "and": "&&", "or": "||", "not": "!", "not_eq": "!=", "and_eq": "&=",
+    "or_eq": "|=", "xor": "^", "xor_eq": "^=", "bitand": "&", "bitor": "|",
+    "compl": "~",
+}
+_AN_OPERATOR_WORD = re.compile(rf"\b(?:{'|'.join(_OPERATOR_WORDS)})\b")
+
+
+def _operators_spelled_as_words(text: str) -> str:
+    """`if (a and not b)` with the operators as signs; never in a directive."""
+
+    if _AN_OPERATOR_WORD.search(text) is None:
+        return text
+
+    def one(match: "re.Match[str]") -> str:
+        line = match.string.rfind("\n", 0, match.start()) + 1
+        if match.string[line: match.start()].lstrip().startswith("#"):
+            return match.group(0)
+        return f" {_OPERATOR_WORDS[match.group(0)]} "
+
+    return _map_code(text, lambda part: _AN_OPERATOR_WORD.sub(one, part))
+
+
+#: A word in front of a `const` that is not the type it is said of.
+_NO_TYPE_OF_ITS_OWN = frozenset(
+    "static extern inline mutable volatile register thread_local constexpr "
+    "consteval constinit virtual friend explicit typedef using typename "
+    "struct class enum union template return throw new delete else do case "
+    "goto operator noexcept override final const public private protected "
+    "co_return co_yield co_await and or not in".split()
+)
+
+
+def _const_in_front(text: str) -> str:
+    """`int const &n` as `const int &n`, which is the same declaration.
+
+    The two spell one type, and every reader below knows the second. A
+    `const` after a `)` is a method's and one after a `*` is the pointer's:
+    neither is about the type in front of it.
+    """
+
+    if re.search(r"[\w>]\s*\bconst\b", text) is None:
+        return text
+    bare = _without_literals(text)
+
+    def back_over_space(at: int) -> int:
+        while at >= 0 and bare[at].isspace():
+            at -= 1
+        return at
+
+    def back_over_word(at: int) -> int:
+        while at >= 0 and (bare[at].isalnum() or bare[at] == "_"):
+            at -= 1
+        return at
+
+    def back_over_angles(at: int) -> int:
+        """Before the `<` that the `>` at `at` closes, or -1."""
+
+        depth = 0
+        while at >= 0 and bare[at] not in ";{}":
+            if bare[at] == ">" and bare[at - 1: at] != "-":
+                depth += 1
+            elif bare[at] == "<":
+                depth -= 1
+                if depth == 0:
+                    return back_over_space(at - 1)
+            at -= 1
+        return -1
+
+    out: "list[str]" = []
+    done = 0
+    for found in re.finditer(r"\bconst\b", bare):
+        at = back_over_space(found.start() - 1)
+        if at < 0 or not (bare[at].isalnum() or bare[at] in "_>"):
+            continue
+        line = bare.rfind("\n", 0, at) + 1
+        while line > 1 and bare[line - 2] == "\\":
+            line = bare.rfind("\n", 0, line - 1) + 1
+        if bare[line: at].lstrip().startswith("#"):
+            continue
+        if bare[at] == ">":
+            at = back_over_angles(at)
+            if at < 0 or not (bare[at].isalnum() or bare[at] == "_"):
+                continue
+        start = back_over_word(at)
+        word = bare[start + 1: at + 1]
+        if word in _NO_TYPE_OF_ITS_OWN or word[:1].isdigit():
+            continue
+        # `std::map<int, int>::iterator const it`, from its beginning.
+        while True:
+            scope = back_over_space(start)
+            if bare[scope - 1: scope + 1] != "::":
+                break
+            named = back_over_space(scope - 2)
+            if named >= 0 and bare[named] == ">":
+                named = back_over_angles(named)
+            if named < 0 or not (bare[named].isalnum() or bare[named] == "_"):
+                start = scope - 2
+                break
+            start = back_over_word(named)
+        # And `unsigned long const n`, `struct Node const *p`.
+        while True:
+            earlier = back_over_space(start)
+            if earlier < 0 or not (bare[earlier].isalnum() or bare[earlier] == "_"):
+                break
+            begun = back_over_word(earlier)
+            before = bare[begun + 1: earlier + 1]
+            if before not in _TYPE_WORDS and before not in (
+                "struct", "class", "enum", "union", "typename"
+            ):
+                break
+            start = begun
+        earlier = back_over_space(start)
+        if earlier >= 0 and bare[back_over_word(earlier) + 1: earlier + 1] == "const":
+            continue
+        if start + 1 < done:
+            continue
+        out.append(text[done: start + 1])
+        out.append("const ")
+        out.append(text[start + 1: found.start()].rstrip(" \t"))
+        done = found.end()
+        if text[done: done + 1].isalnum():
+            out.append(" ")
+    out.append(text[done:])
+    return "".join(out)
+
+
+def _autos_given_in_braces(text: str) -> str:
+    """`auto a{3}, b{4};` as `auto a = 3, b = 4;`: one value in braces is it."""
+
+    if re.search(r"\bauto\b[^;{}()]*[A-Za-z_]\w*\s*\{", text) is None:
+        return text
+    declarator = re.compile(r"[\s*&]*(?:const\s+)?([A-Za-z_]\w*)\s*([={])")
+    out: "list[str]" = []
+    done = 0
+    bare = _without_literals(text)
+    for found in re.finditer(r"\bauto\b", bare):
+        at = found.end()
+        while True:
+            one = declarator.match(bare, at)
+            if one is None or one.group(1) == "const":
+                break
+            if one.group(2) == "{":
+                try:
+                    shut = _matching(bare, one.end() - 1)
+                except ValueError:
+                    break
+                value = text[one.end(): shut - 1]
+                follows = re.compile(r"\s*([,;)])").match(bare, shut)
+                if (
+                    not value.strip()
+                    or len(_split_arguments(value)) != 1
+                    or follows is None
+                ):
+                    break
+                out.append(text[done: one.start(2)])
+                out.append(f"{'' if out[-1][-1:].isspace() else ' '}= {value.strip()}")
+                done = at = shut
+            else:
+                depth = 0
+                at = one.end()
+                while at < len(bare):
+                    if bare[at] in "([{":
+                        depth += 1
+                    elif bare[at] in ")]}":
+                        depth -= 1
+                    if depth < 0 or (depth == 0 and bare[at] in ",;"):
+                        break
+                    at += 1
+            more = re.compile(r"\s*,").match(bare, at)
+            if more is None:
+                break
+            at = more.end()
+    out.append(text[done:])
+    return "".join(out)
+
+
+#: `auto a = f(), b = g();` as a statement; a loop's head is not one.
+_AUTOS_TOGETHER = re.compile(
+    r"(?<=[;{}\n])([ \t]*)((?:(?:const|static|constexpr)\s+)*auto(?:\s+const)?\b)"
+    r"(\s*[*&]*\s*[A-Za-z_]\w*\s*=(?!=)[^;{}]*,[^;{}]*);"
+)
+
+
+def _autos_declared_together(text: str) -> str:
+    """`auto a = f(), b = g();` as two declarations, each with its own type.
+
+    Every reader of an `auto` reads one name and the value it is given.
+    """
+
+    def one(match: "re.Match[str]", whole: str) -> "str | None":
+        rest = whole[match.start(3): match.end(3)]
+        # In a `for` head the statement in front of this one is still open.
+        depth = 0
+        for char in reversed(_without_literals(whole[max(0, match.start() - 400): match.start()])):
+            if char in "{};":
+                break
+            depth += (char == ")") - (char == "(")
+        if depth < 0:
+            return None
+        pieces = [piece.strip() for piece in _split_arguments(rest)]
+        if len(pieces) < 2 or not all(
+            re.match(r"[*&\s]*[A-Za-z_]\w*\s*=(?!=)", piece) for piece in pieces
+        ):
+            return None
+        return match.group(1) + " ".join(f"{match.group(2)} {piece};" for piece in pieces)
+
+    if "auto" not in text:
+        return text
+    return _sub_code(_AUTOS_TOGETHER, _loops_over_two_autos(text), one)
+
+
+#: `, &name = value` or `, &name{value}`: a reference declared after a comma,
+#: or before one.
+_A_REFERENCE_AMONG = re.compile(r"&&?\s*[A-Za-z_]\w*\s*(?:=(?!=)|\{)")
+
+
+def _references_declared_together(text: str) -> str:
+    """`int a = 1, &ra = a, *pa = &a;` as three declarations.
+
+    C declares no reference, so each is turned into a pointer where it is
+    declared, by passes that read one name with its type in front of it. The
+    names come into scope one after another either way, so `&ra = a` in the
+    second declaration is bound to the `a` of the first.
+    """
+
+    if _A_REFERENCE_AMONG.search(text) is None:
+        return text
+    code = _without_literals(text)
+    edits: "dict[int, tuple[int, str]]" = {}
+    for found in _A_REFERENCE_AMONG.finditer(code):
+        # `int b[2] = {1, 2}, &last = b[1];`: past the list in front of it.
+        from_here = found.start()
+        while True:
+            listed = re.before(r"\}\s*,[^;{}()\[\]]*$", code, from_here)
+            if listed is None:
+                break
+            from_here = _braces_open_at(code, listed.start())[-1]
+        start = _statement_begins(code, from_here)
+        if start < 0 or start in edits:
+            continue
+        end = _end_of_the_statement(code, start)
+        if end <= found.start() or code[end: end + 1] != ";":
+            continue
+        while code[start].isspace():
+            start += 1
+        whole = code[start:end]
+        first = re.match(r"[A-Za-z_]\w*", whole)
+        if first is None or first.group() in _NOT_A_DECLARATION or start in edits:
+            continue
+        named = _first_name_declared(whole)
+        if named <= 0 or "," not in whole:
+            continue
+        written = _declarators_apart(text, code, start, start + named, end)
+        if len(written) < 2 or not all(
+            re.search(r"[\w>\s*&][\s*&]*[A-Za-z_]\w*\s*(?:;|=(?!=)|[({\[])", one)
+            for one in written
+        ):
+            continue
+        edits[start] = (end + 1, " ".join(written))
+    for start in sorted(edits, reverse=True):
+        end, written = edits[start]
+        text = text[:start] + written + text[end:]
+    return text
+
+
+#: `const int &k = 7;`: a reference to a number, and what it is bound to.
+_A_NUMBER_KEPT = re.compile(
+    r"(?<=[;{}])(\s*const\s+(?:(?:unsigned|signed|long|short|int|char|bool|float|double"
+    r"|size_t)\s+)*(?:unsigned|signed|long|short|int|char|bool|float|double|size_t)\s*)"
+    r"&(\s*[A-Za-z_]\w*\s*=(?!=)([^;{}]+);)"
+)
+
+
+def _references_to_numbers_made_here(text: str) -> str:
+    """`const int &k = 7;` as `const int k = 7;`.
+
+    What a literal or an operator answers is no object, so C++ makes one and
+    keeps it as long as the reference: a constant of the reference's own
+    type. C has no address to take of it. What is only a name or a call may
+    be an object already, and is not read here.
+    """
+
+    if "&" not in text or "const" not in text:
+        return text
+
+    def one(match: "re.Match[str]", whole: str) -> "str | None":
+        value = match.group(3).strip()
+        bare = _outside_brackets(value)
+        if not re.fullmatch(r"[+\-~!\s]*(?:[\d.][\w.+\-]*|'[^']*'|true|false)", value) and not (
+            re.search(r"(?:[\w)\]]\s*(?:[+\-*/%^|]|&&?|\|\||[<>!=]=|<<|>>)\s*[\w(~!\-])", bare)
+            and "?" not in bare and "," not in bare and "->" not in bare
+            # Of a class whose operator answers a reference, there is one.
+            and re.search(r"&\s*operator\s*(?:[-+*/%^&|!]|[<>!=]=|[<>])\s*\(", whole) is None
+        ):
+            return None
+        return whole[match.start(1): match.end(1)] + whole[match.start(2): match.end(2)]
+
+    return _sub_code(_A_NUMBER_KEPT, text, one)
+
+
+#: `int (&arr)[3] = p.y;`, and `auto &all = b;`, each naming an array or
+#: what may be one.
+_AN_ARRAY_NAMED_AGAIN = re.compile(
+    r"(?<=[;{}])\s*(?:(?:const|constexpr)\s+)*[A-Za-z_][\w:\s]*?(?:<[^<>;{}]*>\s*)?\*?\s*"
+    r"(?:\(\s*&\s*(?P<wrapped>[A-Za-z_]\w*)\s*\)\s*(?:\[[^\[\];]*\]\s*)+"
+    r"|(?<=[\s*])&\s*(?P<plain>[A-Za-z_]\w*)\s*)"
+    r"=\s*(?P<held>[A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*|\s*\[\s*\d+\s*\])*)\s*;"
+)
+
+
+def _array_references_as_the_array(text: str) -> str:
+    """`int (&arr)[3] = p.y;` gone, and each `arr` below it written `p.y`.
+
+    A reference to an array is another name for it, with its bound: `sizeof`
+    of one is the array's, and `for (int x : arr)` goes round all of it. As a
+    pointer it would be neither. Only where what it is bound to is a name, or
+    a member or a numbered element reached from one, which means the same
+    thing everywhere in the block; and where nothing in the block declares
+    either name again. Anything else is left, and refused as it was.
+    """
+
+    at = 0
+    while True:
+        code = _without_literals(text)
+        found = _AN_ARRAY_NAMED_AGAIN.search(code, at)
+        if found is None:
+            return text
+        at = found.end() - 1
+        name = found.group("wrapped") or found.group("plain")
+        held = text[found.start("held"): found.end("held")]
+        root = re.match(r"\w+", held).group()
+        opening = _enclosing_brace(code, found.start("held"))
+        if opening < 0 or not _opens_a_block(code, opening):
+            continue
+        if found.group("wrapped") is None:
+            # `auto &all = b;` says nothing about an array; `b` has to.
+            if not re.search(r"\bauto\b", found.group()) or held != root:
+                continue
+            nearest = None
+            for nearest in re.finditer(
+                rf"[\w>*]\s+[*&\s]*{root}\s*([=;,)({{\[])", code[:found.start()]
+            ):
+                pass
+            if nearest is None or nearest.group(1) != "[" or not re.search(
+                rf"(?:^|[;{{}}])\s*(?:(?:static|const)\s+)*"
+                rf"(?!(?:return|delete|else|case)\b)[A-Za-z_][\w:]*[^;{{}}()=]*$",
+                code[:nearest.start() + 1],
+            ):
+                continue
+        closing = _matching(code, opening) - 1
+        rest = code[found.end():closing]
+        again = re.compile(
+            rf"(?:^|[;{{}}(,])\s*(?:(?:const|static|unsigned|signed|struct)\s+)*"
+            rf"(?!(?:return|delete|else|case|throw|goto|new)\b)[A-Za-z_][\w:]*"
+            rf"(?:\s*<[^;{{}}]*>)?(?:\s*[*&]+\s*|\s+)(?:{name}|{root})\s*(?:[=;,)({{\[:]|$)"
+        )
+        if again.search(rest):
+            continue
+        written = []
+        done = found.end()
+        for use in re.finditer(rf"(?<![\w.])(?<!->){name}\b(?!\s*::)", rest):
+            place = found.end() + use.start()
+            written.append(text[done:place])
+            written.append(held)
+            done = place + len(name)
+        written.append(text[done:])
+        text = text[: found.start()] + " " + "".join(written)
+        at = found.start()
+
+
+#: `for (auto it = v.begin(), end = v.end();`
+_A_LOOP_ON_AUTOS = re.compile(r"\bfor\s*\(\s*((?:const\s+)?auto\b[^;{}]*?=(?!=)[^;{}]*,[^;{}]*);")
+
+
+def _loops_over_two_autos(text: str) -> str:
+    """`for (auto it = v.begin(), end = v.end(); ...)` with its variables
+    declared in a block of their own around the loop, which is their scope."""
+
+    at = 0
+    while True:
+        bare = _without_literals(text)
+        found = _A_LOOP_ON_AUTOS.search(bare, at)
+        if found is None:
+            return text
+        at = found.end()
+        close = _closing_paren(bare, bare.index("(", found.start()))
+        opened = re.compile(r"\s*\{").match(bare, close + 1) if close > 0 else None
+        if opened is None:
+            continue
+        head = re.match(r"((?:const\s+)?auto\b)(.*)$", text[found.start(1): found.end(1)], re.S)
+        pieces = [piece.strip() for piece in _split_arguments(head.group(2))]
+        if len(pieces) < 2 or not all(
+            re.match(r"[*&\s]*[A-Za-z_]\w*\s*=(?!=)", piece) for piece in pieces
+        ):
+            continue
+        end = _matching(bare, opened.end() - 1)
+        made = " ".join(f"{head.group(1)} {piece};" for piece in pieces)
+        text = (
+            f"{text[:found.start()]}{{ {made} for (;{text[found.end(): end]} }}{text[end:]}"
+        )
+
+
 def _translate_text(source: str, filename: str = "<c++>") -> str:
     """The translation itself; `_translate` puts the literals back after it."""
 
@@ -40291,6 +48820,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # left in, it reached the C stage as a `:` where an expression goes.
     # Only where nothing stands in front of it: `Owner::name` is a different
     # thing entirely.
+    _OUTSIDE_IN.clear()
+    _VALUE_TYPES.clear()
+    text = _outside_calls_told_apart(text, set())
     text = _map_code(
         text, lambda part: re.sub(r"(?<![A-Za-z_0-9>:])::\s*(?=[A-Za-z_])", "", part)
     )
@@ -40306,7 +48838,12 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # arms are emptied: those are told apart by what a directive says. See
     # `_protect_literals`.
     text = _protect_literals(text)
+    text = _operators_spelled_as_words(text)
     text = _objects_off_the_class(text)
+    # Before any pass takes the braces of `: n{3} {` for a body, or those of
+    # `static const int n{4};` for a method's.
+    text = cpp_braced_members.in_parentheses(text)
+    text = cpp_braced_members.statics_given_with_equals(text)
     # Before anything reads a function's head for what it answers with.
     text = _answers_written_after(text)
     text = _bodies_that_are_a_try(text)
@@ -40320,6 +48857,11 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # statement after a label is in front of the label.
     text = _brace_case_sections(text)
     text = _brace_labelled_statements(text)
+    text = _const_in_front(text)
+    text = _autos_declared_together(_autos_given_in_braces(text))
+    text = _references_declared_together(text)
+    text = _references_to_numbers_made_here(text)
+    text = _array_references_as_the_array(text)
     text = _statics_one_to_a_line(text)
     # Before the classes are read: a friend is not a member, and reading one
     # as a member gave `friend` for a return type.
@@ -40329,7 +48871,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # Before the namespace qualifiers go: what makes one of these the
     # standard `move` rather than a function the program wrote is the `std::`
     # in front of it, and that is gone three lines below.
-    text = _copies_and_moves_told_apart(text, filename)
+    text = _copies_and_moves_told_apart(text)
     text = _strip_moves(text)
     # Before anything else reads the text: a class inside a namespace is a
     # class, and every pass below looks for classes at the top level.
@@ -40341,13 +48883,16 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # C's `math.h` here and declares no namespace, so nothing collected the
     # name - and `std::sqrt(x)`, which is how C++ spells it, reached the C
     # compiler with the `::` still in it.
+    text = _outside_calls_told_apart(text, namespaces | aliases | {"std"})
     text = _strip_namespace_qualifiers(text, namespaces | aliases | {"std"})
     # Before anything reads a template's head: every pass that does reads a
     # head with no `<` in it and a parameter as its last word, and a default
     # is neither. With the qualifiers gone, so `std::deque<T>` in one is the
     # `deque<T>` every use is completed with.
     text = _file_scope_one_to_a_line(text)
-    text = _unnamed_parameters_named(text)
+    text = _names_brought_from_bases(text, filename)
+    text = _local_classes_apart(text)
+    text = _array_references_as_arrays(_unnamed_parameters_named(text))
     text = _const_twins_told_apart(text, filename)
     # `Item *const p`: that the pointer itself is never moved says nothing
     # this needs, and the readers of a declaration expect the name after
@@ -40360,6 +48905,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             part,
         ),
     )
+    # Before the pointers to functions are read: what is named where one is a
+    # value is then a function like any other.
+    text = _lambdas_as_functions(_members_as_functions(text))
     text = _pointers_to_functions_answering_objects(text)
     text = _fill_default_template_arguments(text, filename)
     # After the qualifiers go, and not before. `std::ostream &operator<<(...)`
@@ -40368,6 +48916,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # so every qualified free operator was left where it was and never became
     # a member of anything.
     text = _inherited_constructors(text)
+    text = _numbers_made_operands(text)
     text = _number_first_operators(text)
     text = _name_listed_answers(text)
     text = _free_operators_as_members(text)
@@ -40423,7 +48972,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     text = _strip_namespace_qualifiers(text, scoped_enums)
     # Before the lambdas, because a member initialised from one is still an
     # initialiser list; after the spellings, because a cast may appear in one.
-    text = _rewrite_defaulted_members(text)
+    text = _assignments_answering_objects(_rewrite_defaulted_members(text))
     text = _rewrite_initialiser_lists(text)
     # Before the brace initialisers, which read `Bag b = {1, 2, 3};` as a
     # constructor taking three: where the class takes an initializer_list,
@@ -40461,7 +49010,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     text = _expand_lambdas(text, filename)
     # After the lambdas, because what a `std::function` is given is a closure
     # by then - an object with a name and a class, which is what this reads.
+    text = _templates_holding_callables(text)
     text = _rewrite_std_function(text, filename)
+    text = _aliases_in_arguments(text)
     # A generic lambda's copies for the calls the program itself makes, whose
     # types can be read already; the ones a template makes on it are written
     # while the templates are. After the pass above: a `std::function` given
@@ -40492,7 +49043,10 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     text = _rewrite_variant_alternatives(text)
     text = _rewrite_duration_cast(text)
     text, operator_templates = _hold_back_operator_templates(text)
-    text = _expand_templates(text, filename)
+    text = _refuse_types_not_read(_expand_templates(text, filename), filename)
+    # And those of a function template, one more for every copy of it.
+    text = _local_classes_apart(text)
+    text = _constants_ahead_of_copies(text)
     # Again, for the copies just written: a pattern's `void (*f)(T &)` is a
     # pointer to a function taking a real type only now.
     text = _pointers_to_functions_answering_objects(text)
@@ -40508,6 +49062,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     if operator_templates:
         text = _operator_templates_for_each_copy(text, operator_templates)
         text = _free_operators_as_members(text)
+        text = _number_first_operators(text)
     # An argument of one class handed where another goes, which C++ converts
     # through a constructor template - `v.push_back(make_unique<Sq>(2))`
     # into a vector of `unique_ptr<Shape>`. Spelled as the construction it
@@ -40535,6 +49090,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # After the copies too: what a binding is written against is often one of
     # them, and its members are not there to be read until it exists.
     text = _rewrite_structured_bindings(text, filename)
+    # What braces in an initialiser list mean, now that a member's type is a
+    # type: before the passes below, which read what this writes.
+    text = cpp_braced_members.built_in_place(text)
     # After the copies, because what says a class takes `push_back` is the
     # copy written for these arguments.
     text = _rewrite_list_initialisers(text)
@@ -40557,14 +49115,18 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # class built from the list. Named here, so the passes that build a
     # temporary from `Person{...}` build this one too.
     text = _name_brace_arguments(text)
+    text = _objects_from_lists(text)
     text = _rewrite_braced_temporaries(text, filename)
     # After it, so `string{}` has already gone: a class is not what this one
     # is for.
     text = _rewrite_braced_numbers(text, filename)
     text = _rewrite_scalar_value_initialisers(text)
     text = _rewrite_scalar_functional_casts(text)
+    text = _rewrite_scalar_direct_initialisers(text)
+    text = _statics_worked_out_once(text)
     # After them, because `return ok ? made : string{};` has an object in an
     # arm only once the braces have become one.
+    _note_class_names(text)
     text = _split_object_conditionals(text, filename)
     # And one written as an argument rather than as what a `return` answers.
     text = _split_argument_conditionals(text, filename)
@@ -40577,13 +49139,14 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # container from one has been and gone, and what read the braces next
     # took them for a constructor's arguments: four fives.
     text = _rewrite_list_initialisers(text)
-    text = _rewrite_brace_initialisers(text, filename)
+    text = _rewrite_brace_initialisers(text, filename, last=True)
     # Again, because a member template inside a class template could not be
     # read until the class had been written out: until then its calls are on
     # objects of a type that does not exist yet. `ComPtr<T>::As` is one -
     # `webView_.As(&extendedWebView)` says which copy it wants only once
     # `ComPtr<ICoreWebView2>` is a class.
     text = _expand_member_templates(text, filename)
+    text = cpp_braced_members.built_in_place(text)
     # A copy that pass wrote may name a template by its arguments - `Box<U>`
     # with `U` settled is `Box<int>` - and the patterns are gone by now. The
     # copy it means was written out earlier, so it is pointed at that.
@@ -40607,7 +49170,14 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # operator, and until the copy is written there is no such class to ask.
     text = _deduce_return_types(text, filename, last=True)
     text = _rewrite_auto(text)
+    # Again, for one declared `auto` until the line above.
+    text = _statics_worked_out_once(text)
     text = _mangle_overloaded_functions(text, filename)
+    # What `nullptr` is of has said which function it chooses; what it holds
+    # is a pointer to nothing.
+    text = _map_code(
+        text, lambda part: re.sub(r"(?<![.\w>])nullptr_t\b", "void *", part)
+    )
     #: Whether a pass above has already made this text something other than
     #: what the author wrote. The shortcut below hands the source straight
     #: back, which threw away every expansion made here.
@@ -40634,6 +49204,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     global _TYPEDEF_NAMES
     _CLASS_NAMES = {m.group(2) for m in _CLASS_HEAD.finditer(text)}
     _TYPEDEF_NAMES = set(_typedef_names_declared(text))
+    _ALIASES_THROWN.clear()
+    _ALIASES_THROWN.update(_aliases_thrown(text))
     # A number given to a class in one file means nothing in the next.
     _THROWN_KINDS.clear()
     _LAMBDA_RESULTS.clear()
@@ -40642,6 +49214,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     _CLASS_OPERATORS.clear()
     _ARROW_TARGET.clear()
     _ANSWERED_BY_VALUE.clear()
+    _WRITTEN_FROM_NOTHING.clear()
+    _LEFT_UNBUILT.clear()
     _CLASS_PACK.clear()
     packing = _pack_regions(text)
     for one in _CLASS_HEAD.finditer(text):
@@ -40723,6 +49297,11 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # program may be there to catch, and then it does not throw at all.
     text = _settle_library_throws(text)
     throws = _THROWS.search(text) is not None
+    # And what the containers put back where an element's copy leaves by an
+    # exception: a `try` where one can, and nothing at all where none can.
+    from .cpp_unwinding import settle_attempts
+
+    text = settle_attempts(text, sys.modules[__name__], throws and _GUARDING)
     # After the names are known, because telling `T &&o` from `a && b` is
     # exactly the question of whether the first word names a type.
     text = _rvalue_references_to_references(text)
@@ -40730,6 +49309,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # into one whose head is a statement inside it, where an object can be
     # made - every pass that makes one puts it ahead of its statement.
     text = _name_the_object_itself(text)
+    text = _operators_called_by_name(text)
     # An operator that can throw is given a name and each use of it written
     # as the call it is, so the exception pass below finds it the way it
     # finds any call. Before the loops and the conditionals are read: a use
@@ -40744,7 +49324,13 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             if not named - _OPERATORS_NAMED:
                 break
             _OPERATORS_NAMED.update(named)
+    # `return open;` where `open` is an object that converts to a `bool`: the
+    # call it is, while the classes are here to say what each thing is.
+    from .cpp_throwing_operators import write_conversions
+
+    text = write_conversions(text, filename, sys.modules[__name__])
     text = _loops_whose_heads_make_objects(text)
+    text = _conditions_that_make_objects(text)
     # And the other two places what is written first is not evaluated first:
     # a chain written to a stream, whose operands C++17 sequences left to
     # right, and the side of a conditional that may not be evaluated at all.
@@ -40752,6 +49338,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # only what follows what was already written.
     text = _stream_chains_that_make_objects(text)
     text = _short_circuits_that_make_objects(text, filename)
+    text = _stars_unparenthesised(text)
     # And an assignment, whose right side C++17 evaluates before its left.
     text = _assignments_that_evaluate_right_first(text)
     _note_converting_constructors(text)
@@ -40761,6 +49348,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         # first - so it goes before them.
         text = _rewrite_exceptions_early(text, filename)
         patterned = True
+    # An object built from a list, as its parts and then the whole of it.
+    text = cpp_parts.settle(text, sys.modules[__name__], filename)
 
     classes: dict[str, Class] = {}
     order: list[str] = []
@@ -41039,20 +49628,36 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             "" if method == owner else method
         )
         written = "" if parameters.strip() in ("", "void") else parameters.strip()
+        constant = re.match(r"\s*const\b", text[shut + 1: opening]) is not None
+        if re.match(r"operator\b", method):
+            # Named as the reader of a class names it, which is what the
+            # declaration was read by.
+            read = _method_from(
+                f"{returns} {method}({written})".strip(), body, filename,
+                _line_of(text, out.start()),
+            )
+            wanted, written, returns = read.name, read.parameters, read.returns
         # Which of the declarations this defines. By name alone, two
         # constructors written outside their class both matched the first,
         # so one lost its body and the other was never given one - and the
         # class ended up with two members of the same shape.
         matching = [item for item in held.methods if item.name == wanted]
         count = _arity(written)
-        chosen = next(
-            (
-                item
-                for item in matching
-                if not (item.body or "").strip()
-                and _arity(item.parameters) == count
+        # By what each takes first, and whether it is `const`: `put(double)`
+        # defined above `put(int)` is not the first one declared.
+        taken = _parameter_types(written)
+        waiting = [
+            item
+            for item in matching
+            if not (item.body or "").strip() and _arity(item.parameters) == count
+        ]
+        chosen = min(
+            waiting,
+            key=lambda item: (
+                _parameter_types(item.parameters) != taken,
+                item.readonly != constant,
             ),
-            None,
+            default=None,
         )
         if chosen is None:
             chosen = next(
@@ -41063,7 +49668,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
             chosen = matching[0]
         if chosen is not None:
             chosen.body = body
-            chosen.parameters = written
+            chosen.parameters = _with_the_defaults_declared(
+                chosen.parameters, written
+            )
         else:
             held.methods.append(
                 Method(
@@ -41105,6 +49712,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         # the program the author actually wrote.
         if not any(m.name == "" for m in found.methods):
             found.methods.append(Method("", "void", "", "{ }", 0))
+            _WRITTEN_FROM_NOTHING.add(name)
 
     # Everything the classes did not claim is ordinary code, rewritten so its
     # declarations and calls speak C.
@@ -41335,6 +49943,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # The tables, now that every destructor C++ writes is written: a class
     # that got one only here had its base's in the slot, and `delete` through
     # a pointer took apart the base and nothing the class itself held.
+    global _SLOTS_BY_TYPE
+    _SLOTS_BY_TYPE = _slots_told_by_type(classes)
     tables = _emit_vtables(order, classes)
     if tables:
         declarations += "\n" + tables
@@ -41360,9 +49970,20 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # written below are told which of their parts to copy that way.
     global _OWNING
     _OWNING = _owning_classes(classes)
-    definitions = "\n".join(
-        _emit_methods(classes[name], classes, scope) for name in order
-    )
+    # A method calls the functions of the file as anything else does, and one
+    # that answers `int &` answers where the number is.
+    by_reference = _answering_a_number_by_reference(remainder, classes)
+    if by_reference:
+        for name in order:
+            for method in classes[name].methods:
+                reached = {
+                    one for one in by_reference
+                    if one in method.body
+                    and _find_method(name, one, classes) is None
+                }
+                if reached:
+                    method.body = _read_through_calls(method.body, reached)
+    reached = _Reached(order, classes, scope, filename)
     # The copy members C++ writes for those classes, and the line that tells
     # the C stage what copies each one: from there on every copy of one -
     # however the translation came to write it - is a call to them.
@@ -41371,7 +49992,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         for name in order
         if name in _OWNING
     ]
-    definitions += "\n" + "\n".join(one for one in implicit_copies if one)
+    reached.offer("\n".join(one for one in implicit_copies if one))
     owning_lines = "".join(
         f"#pragma py2bin owning {name} {_copy_function_name(name, classes)} "
         f"{_assign_function_name(name, classes)}\n"
@@ -41381,6 +50002,12 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # And which constructor builds each class from nothing, for the
     # containers' `__py2bin_default_into`: a place a vector has made room
     # for is filled the way `T()` fills one.
+    # And what moves one, where it has a move: see `_strip_moves`.
+    moving_lines, moving_code = _moving_lines(
+        order, classes, _classes_that_move(order, classes)
+    )
+    owning_lines += moving_lines
+    reached.offer(moving_code)
     owning_lines += "".join(
         f"#pragma py2bin builds {name} {_c_name(name, '', _call_suffix(name, '', classes, []))}\n"
         for name in order
@@ -41426,14 +50053,212 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # carries: it is a D if that table is D's own or belongs to a class
     # derived from D. Written after the bodies, because the calls it answers
     # are in them.
-    rewritten, wanted_name = _rewrite_typeid(rewritten, classes, filename)
-    if wanted_name:
-        definitions += "\n" + _emit_type_names(order, classes)
-    rewritten, asked = _rewrite_dynamic_casts(rewritten, classes, filename)
-    if asked:
-        definitions += "\n" + "\n".join(
-            _emit_dynamic_cast(name, order, classes) for name in asked
+    rewritten = reached.answered(rewritten)
+    for name in order:
+        reached.offer(_emit_heap_helpers(
+            classes[name], classes, f"{_c_name(name, 'new_copy')}("
+        ))
+    reached.told(owning_lines)
+    reached.follow(f"{tables}\n{rewritten}\n" + "\n".join(tagged_after))
+    while True:
+        added = reached.answers(order)
+        definitions = f"{reached.definitions()}\n{added}"
+        whole = _finished_unit(
+            text, order, classes, directives, throws, definitions, rewritten,
+            tagged_after, owning_lines, typedefs, declarations,
         )
+        # A pass over the whole of it may have been the first to call one.
+        missed = reached.missed(whole)
+        if not missed and added == reached.answers(order):
+            return whole
+        reached.follow(missed)
+
+
+class _Reached:
+    """The member functions a unit calls, written out as they are reached.
+
+    A member of a class template is written only where it is used: that is
+    the language's rule, and a member nothing calls may be one that could not
+    be written for this type at all. The classes of py2bin's own headers are
+    held to the same rule, since a program that prints a line has no use for
+    the other four hundred functions of its streams. A class the program
+    itself wrote is written whole.
+
+    What is called is read off the C: the name a call goes by is the name
+    the function is defined under. What the C stage calls by a type and not
+    by a name - the copy of an object, its move, what takes it apart - counts
+    as called wherever the class is so much as named.
+    """
+
+    def __init__(
+        self, order: "list[str]", classes: "dict[str, Class]", scope: str,
+        filename: str = "<c++>",
+    ) -> None:
+        self.classes = classes
+        self.scope = scope
+        self.filename = filename
+        #: Whether a type's name was asked for, and each `dynamic_cast`.
+        self.names_types = False
+        self.casts: "list[tuple[str, str]]" = []
+        self.asks_the_whole = False
+        #: Every function there is, in the order they are written in, and
+        #: those of them that have been.
+        self.names: "list[str]" = []
+        self.waiting: "dict[str, tuple[Class, Method]]" = {}
+        self.ready: "dict[str, str]" = {}
+        self.written: "dict[str, str]" = {}
+        self.uses: "dict[str, list[str]]" = {}
+        self.seen: "set[str]" = set()
+        shipped = _classes_shipped()
+        eagerly: "list[tuple[str, Class, Method]]" = []
+        for name in order:
+            found = classes[name]
+            waits = (
+                name in _INSTANTIATED or name in shipped or name.startswith("__py2bin_")
+            ) and not _shared_bases(name, classes)
+            for index, method in enumerate(found.methods):
+                if not method.body:
+                    continue  # declared here, defined outside
+                spelled = _c_name(
+                    name, method.name, _suffix_of(name, method, classes)
+                )
+                if spelled in self.waiting or not waits:
+                    spelled = f"{spelled}#{index}" if waits else f"{name}#{index}"
+                    eagerly.append((spelled, found, method))
+                else:
+                    self.waiting[spelled] = (found, method)
+                self.names.append(spelled)
+            destroys = _find_method(name, "~", classes)
+            self.uses[name] = [
+                *_WORD.findall(_emit_class(found, classes)),
+                *([_c_name(destroys, "~")] if destroys is not None else []),
+                *(
+                    _c_name(name, one.name, _suffix_of(name, one, classes))
+                    for one in found.methods
+                    if one.name.startswith(_CONVERSION_PREFIX)
+                ),
+            ]
+        # A constructor that could not be run says so of its class as it is
+        # written, and a declaration that would run it is refused on that: so
+        # those are written before anything is read, what is held first.
+        for name in _by_dependency(order, classes):
+            if any(
+                held in classes and _not_built_from_nothing(held, classes)
+                for held, _address in _subobjects(classes[name], classes)
+            ):
+                for spelled, (found, method) in list(self.waiting.items()):
+                    if found.name == name and method.name == "" and not method.parameters:
+                        self._write(spelled)
+        for spelled, found, method in eagerly:
+            self.written[spelled] = self.answered(
+                _emit_one(found, method, classes, scope)
+            )
+
+    def answered(self, code: str) -> str:
+        """`code` with what it asks of an object's type at run time written."""
+
+        if "typeid" in code:
+            code, wanted = _rewrite_typeid(code, self.classes, self.filename)
+            self.names_types = self.names_types or wanted
+            self.asks_the_whole = self.asks_the_whole or _WHOLE_TABLE in code
+        if "dynamic_cast" in code:
+            code, asked = _rewrite_dynamic_casts(code, self.classes, self.filename)
+            self.casts.extend(one for one in asked if one not in self.casts)
+        return code
+
+    def answers(self, order: "list[str]") -> str:
+        """The functions those questions are answered by."""
+
+        made = [
+            _emit_dynamic_cast(wanted, held, order, self.classes)
+            for wanted, held in self.casts
+        ]
+        if self.names_types:
+            made.append(_emit_type_names(order, self.classes))
+        if self.asks_the_whole:
+            made.append(_emit_whole_table(order, self.classes))
+        return "\n".join(made)
+
+    def _write(self, spelled: str) -> str:
+        found, method = self.waiting.pop(spelled)
+        self.written[spelled] = self.answered(
+            _emit_one(found, method, self.classes, self.scope)
+        )
+        return self.written[spelled]
+
+    def offer(self, code: str) -> None:
+        """C functions written already, each kept only if something calls it."""
+
+        starts = [found.start() for found in re.finditer(r"(?m)^static\s", code)]
+        for start, end in zip(starts, [*starts[1:], len(code)]):
+            one = code[start:end].rstrip("\n")
+            named = re.search(r"([A-Za-z_]\w*)\s*\(", one)
+            assert named is not None
+            self.names.append(named.group(1))
+            self.ready[named.group(1)] = one
+
+    def told(self, lines: str) -> None:
+        """What the C stage is told to call: by a class's name, or another's."""
+
+        for line in lines.splitlines():
+            words = line.split()
+            self.uses.setdefault(words[3], []).extend(words[4:])
+
+    def missed(self, unit: str) -> str:
+        """The functions a finished unit calls and does not have."""
+
+        words = {
+            word.removesuffix(_ALL_IN_PLACE)
+            for line in unit.splitlines()
+            if not line.startswith("#")
+            for word in _WORD.findall(line)
+        }
+        return " ".join(sorted(words & (self.waiting.keys() | self.ready.keys())))
+
+    def follow(self, code: str) -> None:
+        """Write out whatever `code` calls, and what that calls."""
+
+        texts = [code]
+        # What was written before anything was followed calls things too.
+        texts.extend(self.written.values())
+        while texts:
+            words = set(_WORD.findall(texts.pop()))
+            # An object thrown is taken apart by a function written last.
+            words |= {
+                _c_name(kind, "delete") for kind in _THROWN_KINDS if kind in self.classes
+            }
+            for word in words - self.seen:
+                self.seen.add(word)
+                word = word.removesuffix(_ALL_IN_PLACE)
+                if word in self.waiting:
+                    texts.append(self._write(word))
+                elif word in self.ready:
+                    self.written[word] = self.ready.pop(word)
+                    texts.append(self.written[word])
+                if word in self.uses:
+                    texts.append(" ".join(self.uses.pop(word)))
+
+    def definitions(self) -> str:
+        return "\n".join(
+            self.written[name] for name in self.names if name in self.written
+        )
+
+
+def _finished_unit(
+    text: str,
+    order: "list[str]",
+    classes: "dict[str, Class]",
+    directives: "list[str]",
+    throws: bool,
+    definitions: str,
+    rewritten: str,
+    tagged_after: "list[str]",
+    owning_lines: str,
+    typedefs: str,
+    declarations: str,
+) -> str:
+    """The parts of a unit put together, and what is asked of the whole."""
+
     head = "\n".join(directives)
     if throws:
         head = f"{_EXCEPTION_STATE}{head}"
@@ -41441,7 +50266,8 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # the caller's room with the placement form, in a program that may never
     # have written `new` at all.
     if _wants_heap(text) or re.search(
-        r"__place\w*\s*\(|\b__py2bin_atexit_with\s*\(", f"{definitions}\n{rewritten}"
+        r"__place\w*\s*\(|\b__py2bin_atexit_with\s*\(|\bmalloc\(|\bfree\(",
+        f"{definitions}\n{rewritten}",
     ):
         # Only a file that allocates gets the allocator. `new` compiles to
         # malloc, which lives in <stdlib.h>; including it here rather than
@@ -41466,7 +50292,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
         ]
         definitions += "\n" + "\n".join(
             _emit_heap_helpers(classes[name], classes, reading)
-            for name in [*order, *allocated]
+            for name in allocated
         )
     if tagged_after:
         definitions += "\n" + "\n".join(tagged_after)
@@ -41505,6 +50331,7 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     whole = _bind_pointer_references(whole, pointer_positions, pointer_held, True)
     whole = _constants_before_their_uses(_fold_constant_definitions(whole))
     whole = _ask_a_class_whether_it_is_true(whole, classes)
+    whole = _ask_what_a_call_answers(whole, classes)
     through, through_types = _pointer_call_signatures(whole, classes)
     if through:
         whole = _address_reference_arguments(
@@ -41514,9 +50341,13 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # The marks of where an object comes into existence have done their work:
     # every destructor that reads them has been placed.
     whole = re.sub(rf"\s*{_BUILT_MARK}\s*\([^()]*\)\s*;", " ", whole)
+    whole = cpp_parts.without_marks(whole)
+    whole = cpp_parts.built_there(whole, sys.modules[__name__])
+    whole = cpp_parts.made_there(whole, sys.modules[__name__])
     # Last, on the C itself, because that is where every type is written out
     # and a pointer to a base can be told from a pointer to what holds it.
-    return _move_to_second_base(whole, classes)
+    whole = _move_to_second_base(_hand_over_to_tables(whole, classes), classes)
+    return _parameters_whose_copies_throw(whole, classes) if throws and _GUARDING else whole
 
 
 
@@ -41625,13 +50456,16 @@ def _rewrite_placement_new(
             for one in _split_arguments(given)
         ] if given else []
         reading = f"{text}\n{scope}" if scope else text
+        read = (
+            _deduced_type(given, reading, found.start()) or ""
+            if len(asked) == 1 and _copy_constructor(named, classes) is None
+            else ""
+        )
         if (
-            len(asked) == 1
-            and _copy_constructor(named, classes) is None
-            and _has_an_address(given)
-            and _no_const(
-                _deduced_type(given, reading, found.start()) or "", ""
-            ).replace("struct ", "").replace("&", "").strip() == named
+            read
+            and (_has_an_address(given) or getattr(read, "answers_a_reference", False))
+            and _no_const(_what_is_copied(read), "")
+            .replace("struct ", "").replace("&", "").strip() == named
         ):
             # An object of the class itself, where the author wrote no copy
             # constructor: the copy C++ writes, as `_copied_in` says.
@@ -41719,7 +50553,8 @@ def _rewrite_typeid(
         )
         if owner in classes and _is_polymorphic(owner, classes):
             reach = "->" if "*" in (deduced or "") else "."
-            return f"((void *)({held}){reach}{_vptr_path(owner, classes)})"
+            read = f"((void *)({held}){reach}{_vptr_path(owner, classes)})"
+            return f"{_WHOLE_TABLE}({read})" if _has_part_tables(classes) else read
         raise CppTranslationError(
             filename, _line_of(body, where),
             f"typeid({held}) - py2bin answers this from the table an object "
@@ -41768,6 +50603,51 @@ def _rewrite_typeid(
     return "".join(out), wanted_name
 
 
+#: The function that answers an object's own table, given the one some part
+#: of it carries.
+_WHOLE_TABLE = "__py2bin_whole_table"
+
+
+def _has_part_tables(classes: "dict[str, Class]") -> bool:
+    """Whether some object here carries a table for a part of it."""
+
+    return any(
+        found.mixins or found.virtual_bases for found in classes.values()
+    )
+
+
+def _part_tables(
+    name: str, classes: "dict[str, Class]"
+) -> "list[tuple[str, str, str]]":
+    """Each base of `name` with a table of its own in it: which base, the
+    member it is in a complete object, and the table's name."""
+
+    return [
+        (base, member, _mixin_vtable_name(name, label))
+        for base, member, label in [
+            *_later_tables(name, classes),
+            *(
+                (shared, _vbase_storage(shared), shared)
+                for shared in _shared_bases(name, classes)
+                if _is_polymorphic(shared, classes)
+            ),
+        ]
+    ]
+
+
+def _emit_whole_table(order: "list[str]", classes: "dict[str, Class]") -> str:
+    """`__py2bin_whole_table(t)`: a second base's table is not the object's
+    identity, the class whose object it is part of is."""
+
+    arms = "".join(
+        f"    if (__t == (void *)&{table}) {{ return (void *)&{_vtable_name(name)}; }}\n"
+        for name in order
+        if _is_polymorphic(name, classes)
+        for _base, _member, table in _part_tables(name, classes)
+    )
+    return f"static void *{_WHOLE_TABLE}(void *__t) {{\n{arms}    return __t;\n}}"
+
+
 def _emit_type_names(order: "list[str]", classes: "dict[str, Class]") -> str:
     """`__py2bin_type_name(table)` - the class a table belongs to, by name."""
 
@@ -41786,16 +50666,20 @@ def _emit_type_names(order: "list[str]", classes: "dict[str, Class]") -> str:
 
 def _rewrite_dynamic_casts(
     body: str, classes: "dict[str, Class]", filename: str
-) -> "tuple[str, list[str]]":
-    """`dynamic_cast<D *>(p)` becomes a call that checks and then casts."""
+) -> "tuple[str, list[tuple[str, str]]]":
+    """`dynamic_cast<D *>(p)` becomes a call that checks and then casts.
 
-    asked: "list[str]" = []
+    With it, each cast asked for: to which class, and from which where that
+    matters.
+    """
+
+    asked: "list[tuple[str, str]]" = []
     out: list[str] = []
     at = 0
     for found in _DYNAMIC_CAST.finditer(body):
         if found.start() < at:
             continue
-        wanted = found.group(1).replace("*", "").replace("struct", "").strip()
+        wanted = re.sub(r"\b(?:const|volatile|struct|class)\b|\*", " ", found.group(1)).strip()
         close = _closing_paren(body, found.end() - 1)
         if close < 0:
             continue
@@ -41814,19 +50698,116 @@ def _rewrite_dynamic_casts(
                 "dynamic_cast to a reference throws when it fails, and this "
                 "subset has no way to say so; cast to a pointer and test it",
             )
-        if wanted not in asked:
-            asked.append(wanted)
-        out.append(body[at:found.start()])
-        out.append(
-            f"{_dynamic_cast_name(wanted)}((void *)({body[found.end(): close]}))"
+        given = body[found.end(): close]
+        # What the pointer is declared as says where in the object it points,
+        # which matters once an object has parts reached through a pointer of
+        # their own.
+        read = (
+            re.sub(
+                r"\b(?:const|volatile|struct|class)\b|&", " ",
+                _deduced_type(given.strip(), body, found.start()) or "",
+            )
+            if _has_part_tables(classes)
+            else ""
         )
+        held = read.replace("*", " ").strip()
+        if read.count("*") == 1 and held in classes and _is_polymorphic(held, classes):
+            if (wanted, held) not in asked:
+                asked.append((wanted, held))
+            named = f"{_dynamic_cast_name(wanted)}__from__{held}"
+            given = f"({given})"
+        else:
+            if (wanted, "") not in asked:
+                asked.append((wanted, ""))
+            named, given = _dynamic_cast_name(wanted), f"(void *)({given})"
+        out.append(body[at:found.start()])
+        out.append(f"{named}({given})")
         at = close + 1
     out.append(body[at:])
     return "".join(out), asked
 
 
+def _emit_cast_between_parts(
+    wanted: str, held: str, order: "list[str]", classes: "dict[str, Class]"
+) -> str:
+    """`dynamic_cast<W *>(p)` where `p` is an `H *`, by where each may sit.
+
+    The table `p` reaches says which class the whole object is, and which part
+    of it `p` points at. From there the object, and the part of it that is a
+    `W`, are both a fixed way off.
+    """
+
+    def in_place(path: str) -> str:
+        # A shared base is kept in the object that is the whole of it.
+        shared = [*re.finditer(r"__vbase_(\w+)\[0\]", path)]
+        if not shared:
+            return path
+        return _vbase_storage(shared[-1].group(1)) + path[shared[-1].end():]
+
+    def ends_in(name: str, path: str) -> str:
+        for step in filter(None, path.split(".")):
+            name = next(
+                (
+                    base for base, at, _shared in _base_steps(classes[name], classes)
+                    if at == step
+                ),
+                "",
+            )
+            if not name:
+                break
+        return name
+
+    carrier = _vptr_carrier(held, classes)
+    lines: "list[str]" = []
+    for name in order:
+        if not (
+            _derives_from(name, wanted, classes) and _derives_from(name, held, classes)
+        ):
+            continue
+        onward = _subobject_path(name, wanted, classes)
+        places: "list[tuple[str, str]]" = []
+        if carrier in _shared_bases(name, classes):
+            places.append((
+                _mixin_vtable_name(name, carrier),
+                in_place(_subobject_path(name, held, classes) or ""),
+            ))
+        else:
+            tables = [("", _vtable_name(name), name)] if _is_polymorphic(name, classes) else []
+            tables += [
+                (f"{member}.", table, base)
+                for base, member, table in _part_tables(name, classes)
+            ]
+            for ahead, table, base in tables:
+                where = ahead + _vptr_path(base, classes)
+                own = _vptr_path(held, classes)
+                if where != own and not where.endswith(f".{own}"):
+                    continue
+                part = where[: -len(own)].rstrip(".")
+                if part.startswith("__vstore_") or ends_in(name, part) != held:
+                    if part != _vbase_storage(held):
+                        continue
+                places.append((table, part))
+        for table, part in places:
+            back = f" - {_offset_of(name, part)}" if part else ""
+            found = f"&__whole->{onward}" if onward else "__whole"
+            lines.append(
+                f"    if (__held == {table}) {{ struct {name} *__whole; "
+                f"__whole = (struct {name} *)((char *)__p{back}); return {found}; }}\n"
+            )
+    return (
+        f"static struct {wanted} *{_dynamic_cast_name(wanted)}__from__{held}"
+        f"(struct {held} *__p) {{\n"
+        f"    void **__held;\n"
+        f"    if (__p == 0) {{ return 0; }}\n"
+        f"    __held = __p->{_vptr_path(held, classes)};\n"
+        f"{''.join(lines)}"
+        f"    return 0;\n"
+        f"}}"
+    )
+
+
 def _emit_dynamic_cast(
-    wanted: str, order: "list[str]", classes: "dict[str, Class]"
+    wanted: str, held: str, order: "list[str]", classes: "dict[str, Class]"
 ) -> str:
     """The function that answers whether an object really is a `wanted`.
 
@@ -41835,6 +50816,8 @@ def _emit_dynamic_cast(
     translation unit is the program and there is no class it has not seen.
     """
 
+    if held:
+        return _emit_cast_between_parts(wanted, held, order, classes)
     root = wanted
     while classes[root].base and _carries_vptr(classes[root].base, classes):
         root = classes[root].base
@@ -41868,8 +50851,9 @@ def _allocates(text: str, name: str) -> bool:
 
     # Or its placement form: `return V(k);` is built in the caller's room
     # with one, so a program that never writes `new` calls it all the same.
+    # Or only what frees it: `new P{1, 2}` is a function of its own.
     return re.search(
-        rf"(?<![.\w>]){re.escape(name)}__(?:new(?:_array)?|place)\w*\s*\(", text
+        rf"(?<![.\w>]){re.escape(name)}__(?:new(?:_array)?|place|delete)\w*\s*\(", text
     ) is not None
 
 
@@ -41904,6 +50888,7 @@ def _emit_heap_helpers(
     # One `T__new` per constructor, told apart the same way the constructors
     # themselves are: by how many arguments they take.
     constructors = [m for m in found.methods if m.name == ""]
+    runs_none = not constructors and _find_method(name, "", classes) is None
     if not constructors:
         constructors = [Method("", "void", "", "{ }", 0)]
     for constructor in constructors:
@@ -41936,8 +50921,9 @@ def _emit_heap_helpers(
         )
         # A plain struct has no constructor to run. `new P()` still has to
         # answer storage, and `P()` value-initialises in C++ - which is what
-        # the zeroing below is.
-        if not found.methods:
+        # the zeroing below is. Nor does one with other methods and nothing
+        # to construct: `struct A { int v; ~A(); };`.
+        if runs_none:
             made.append(
                 f"static struct {name} *{_c_name(name, 'new', suffix)}(void) {{\n"
                 f"    unsigned long __i;\n"
@@ -41981,7 +50967,7 @@ def _emit_heap_helpers(
             if part.strip()
         )
         head = f"void *__where{', ' + converted if converted.strip() else ''}"
-        if not found.methods:
+        if runs_none:
             made.append(
                 f"static struct {name} *{_c_name(name, 'place', suffix)}"
                 f"(void *__where) {{ return (struct {name} *)__where; }}"
@@ -42042,8 +51028,9 @@ def _emit_heap_helpers(
         f"}}"
     )
     each_dtor = (
-        f"    for (__i = 0; __i < __n; __i++) "
-        f"{_destructor_call(name, '__a[__i]', classes)}\n"
+        # The last built first, as C++ takes an array apart.
+        f"    for (__i = __n; __i > 0; __i--) "
+        f"{_destructor_call(name, '__a[__i - 1]', classes)}\n"
         if runs_dtor
         else ""
     )
@@ -42117,8 +51104,16 @@ def _hoist_new_initialisers(
         "becomes a statement of its own and this one never stops asking",
     )
 
+def _plain_name(held: str) -> str:
+    """A type as the class it names, for one or a reference to one."""
+
+    return re.sub(
+        r"\b(?:const|volatile|struct|class|static|inline)\b|&", " ", held
+    ).strip()
+
+
 def _an_object_of(
-    value: str, name: str, body: str, before: int, scope: str
+    value: str, name: str, body: str, before: int, scope: str, unit: str = ""
 ) -> bool:
     """Whether what is written is an object of the class, with an address.
 
@@ -42127,6 +51122,24 @@ def _an_object_of(
     """
 
     spelled = value.strip()
+    taken = re.match(rf"{_TAKEN}(?:__\w+)?\s*\(", spelled)
+    if taken is not None and _closing_paren(spelled, taken.end() - 1) == len(spelled) - 1:
+        # `new T(std::move(other))`.
+        spelled = spelled[taken.end(): -1].strip().lstrip("&").strip()
+    called = re.match(r"[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*\s*\(", spelled)
+    if called is not None and _closing_paren(spelled, called.end() - 1) == len(spelled) - 1:
+        # What a call answers, by value or by reference.
+        return _plain_name(
+            _argument_type(spelled, body, before, ())
+            or _ANSWERED_BY_VALUE.get(spelled[: called.end() - 1].strip())
+            or next(
+                (
+                    answered for answered, defined, _parameters, _depth in _definitions(unit)
+                    if defined == spelled[: called.end() - 1].strip()
+                ),
+                "",
+            )
+        ) == name
     if not re.fullmatch(
         r"\*?\s*[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[[^\[\]()]*\])*", spelled
     ):
@@ -42145,7 +51158,9 @@ def _an_object_of(
     return plain.strip() == name
 
 
-def _rewrite_new(body: str, classes: "dict[str, Class]", scope: str = "") -> str:
+def _rewrite_new(
+    body: str, classes: "dict[str, Class]", scope: str = "", unit: str = ""
+) -> str:
     """`new T(a)` becomes `T__new(a)`; `new int[n]` becomes a malloc."""
 
     out: list[str] = []
@@ -42191,7 +51206,7 @@ def _rewrite_new(body: str, classes: "dict[str, Class]", scope: str = "") -> str
             if (
                 len(given) == 1
                 and _user_copy_constructor(type_name, classes) is None
-                and _an_object_of(given[0], type_name, body, found.start(), scope)
+                and _an_object_of(given[0], type_name, body, found.start(), scope, unit)
             ):
                 # `new T(other)`: a copy, by the copy C++ writes for the
                 # class. No constructor its author wrote takes one of it.
@@ -42275,13 +51290,52 @@ def _rewrite_delete(
     classes: "dict[str, Class]",
     known: "dict[str, str]",
     pointer_arrays: "dict[str, str] | None" = None,
+    scope: "Callable[[], str] | None" = None,
 ) -> str:
     """`delete p` becomes `T__delete(p)`, using what `p` was declared as.
 
-    Where the type is not known - a pointer that came from elsewhere - the
-    storage is still returned, but no destructor runs. Saying that plainly
-    beats guessing at a type and calling the wrong destructor.
+    What is deleted is any expression - `list->head`, `v[0]`, `found->second`,
+    `*it`, a cast - and its type is read as an argument's is. Where nothing
+    says what it is, the storage is still returned, but no destructor runs.
     """
+
+    #: The text types are read from, made the first time one is asked for.
+    reading: "list[str]" = []
+
+    def pointed_at(expression: str, at: int) -> "str | None":
+        """The class `expression` is a pointer to, or None."""
+
+        if scope is None:
+            return None
+        while expression.startswith("(") and (
+            _closing_paren(expression, 0) == len(expression) - 1
+        ):
+            expression = expression[1:-1].strip()
+        if not reading:
+            reading.append(scope())
+        read = _argument_type(expression, reading[0], at, ())
+        held, stars = pointed(read)
+        if stars == 2:
+            # `v.back()` answers `T *&`, which is a `T **` in the C.
+            for call in re.finditer(r"(?:\.|->)\s*([A-Za-z_]\w*)\s*\(", expression):
+                if _closing_paren(expression, call.end() - 1) != len(expression) - 1:
+                    continue
+                owner, _stars = pointed(_argument_type(
+                    expression[: call.start()].strip(), reading[0], at, ()
+                ))
+                found = _find_method(owner, call.group(1), classes)
+                if found is not None and all(
+                    _returns_reference(one)
+                    for one in _overload_set(found, call.group(1), classes)
+                ):
+                    return held
+        return held if stars == 1 else None
+
+    def pointed(read: "str | None") -> "tuple[str, int]":
+        """A type as the class it names and how many pointers reach it."""
+
+        plain = re.sub(r"\b(?:const|volatile|struct|class)\b|&", " ", read or "")
+        return " ".join(plain.replace("*", " ").split()), plain.count("*")
 
     def one(match: "re.Match[str]") -> str:
         array, expression = match.group(1), match.group(2).strip()
@@ -42292,6 +51346,8 @@ def _rewrite_delete(
         element = re.fullmatch(r"([A-Za-z_]\w*)\s*\[[^\]]*\]", expression)
         if held is None and element is not None and pointer_arrays:
             held = pointer_arrays.get(element.group(1))
+        if held is None:
+            held = pointed_at(expression, match.start())
         if held is None or held not in classes:
             return f"free((void *){expression});"
         suffix = "delete_array" if array else "delete"
@@ -42487,8 +51543,9 @@ def _deref_references(
             # left the element itself where its address was asked for.
             body = _map_code(
                 body,
+                # Nor the second half of an `&&`: `ready && in` asks `in`.
                 lambda part, n=name: re.sub(
-                    rf"&\s*(?<![.\w>])\b{re.escape(n)}\b"
+                    rf"(?<!&)&\s*(?<![.\w>])\b{re.escape(n)}\b"
                     rf"(?!\s*(?:[\w(\[.]|->))",
                     n,
                     part,
@@ -42501,7 +51558,7 @@ def _deref_references(
             body = _map_code(
                 body,
                 lambda part, n=name: re.sub(
-                    rf"(?<![\w\]])(\s*)&\s*\(\s*{re.escape(n)}\s*\)",
+                    rf"(?<![\w\]&])(\s*)(?<!&)&\s*\(\s*{re.escape(n)}\s*\)",
                     lambda found, held=n: f"{found.group(1)}({held})",
                     part,
                 ),
@@ -42509,7 +51566,8 @@ def _deref_references(
             body = _map_code(
                 body,
                 lambda part, n=name: re.sub(
-                    rf"\b{re.escape(n)}\s*\.", f"{n}->", part
+                    # Not a member of the same name: `s.s.size()`.
+                    rf"(?<![.\w])(?<!->){re.escape(n)}\s*\.", f"{n}->", part
                 ),
             )
             # `sizeof r` asks how big the object is, and the pointer standing
@@ -42567,13 +51625,23 @@ _TEMPLATED_RESULT = re.compile(
 
 _DEFINITION = re.compile(r"\b([A-Za-z_][\w\s*]*?(?:&&?\s*)?)\b([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*\{")
 
+#: What a function answers, where its parameters have parentheses of their
+#: own: words and stars, or a template with its arguments. The two kinds are
+#: a pattern each above; `vector<T> kept(const vector<T> &v, bool (*ok)(T))`
+#: is neither, and was read as no function at all.
+_ANY_RESULT = (
+    r"[A-Za-z_][\w\s*]*?(?:&&?\s*)?"
+    r"|(?:const\s+)?[A-Za-z_]\w*\s*<(?:[^<>;{}]|<(?:[^<>;{}]|<[^<>;{}]*>)*>)*>\s*"
+    r"(?:const\s*)?[*&]*\s*"
+)
+
 #: `long size(T (&a)[N])` - a function taking an array by reference, which is
 #: how the standard library asks for one whose length it wants to know:
 #: `std::size`, `std::begin` and `std::end` over a plain array are all this
 #: shape. The parentheses in the parameter belong to the declarator, so the
 #: ordinary pattern - which allows none - never saw a function here at all.
 _ARRAY_REF_DEFINITION = re.compile(
-    r"\b([A-Za-z_][\w\s*]*?(?:&&?\s*)?)\b([A-Za-z_]\w*)\s*"
+    rf"\b({_ANY_RESULT})\b([A-Za-z_]\w*)\s*"
     r"\(([^;{}]*\(\s*&\s*[A-Za-z_]\w*\s*\)\s*\[[^\]]*\][^;{}]*)\)\s*\{"
 )
 
@@ -42581,7 +51649,7 @@ _ARRAY_REF_DEFINITION = re.compile(
 #: written out rather than through a name for its type. The parentheses are
 #: the declarator's again, and the ordinary pattern allows none.
 _POINTER_PARAMETER_DEFINITION = re.compile(
-    r"\b([A-Za-z_][\w\s*]*?(?:&&?\s*)?)\b([A-Za-z_]\w*)\s*"
+    rf"\b({_ANY_RESULT})\b([A-Za-z_]\w*)\s*"
     r"\(([^;{}]*\(\s*\*\s*(?:[A-Za-z_]\w*)?\s*\)\s*\([^;{}()]*\)[^;{}]*)\)\s*\{"
 )
 
@@ -42639,6 +51707,10 @@ def _array_bound(spelled: str, text: str, before: int = -1) -> "str | None":
     name = spelled.strip()
     if not re.fullmatch(r"[A-Za-z_]\w*", name):
         return None
+    if before >= 0:
+        seen = _bounds_in_sight(name, text, before)
+        if seen is not None:
+            return seen[1][0] if seen[1] else None
     where = _without_literals(text)
     if before >= 0:
         where = where[:before]
@@ -42704,7 +51776,7 @@ def _array_reference_as_a_pointer(copy: str) -> str:
             written.append(part.strip())
             continue
         held = (array.group(1) or "").strip()
-        written.append(f"{held} *{array.group(2)}".strip())
+        written.append(f"{held} {array.group(2)}[{array.group(3)}]".strip())
     return (
         copy[: head.start(3)] + ", ".join(written) + copy[head.end(3):]
     )
@@ -42865,11 +51937,97 @@ def _fold_constant_definitions(whole: str) -> str:
     return whole
 
 
-#: `while (f(...))` or `if (f(...))` - a condition that is one call. Or the
-#: object one answers by reference, which is written `(*f(...))`.
-_CONDITION_CALL = re.compile(
-    r"(?<![.\w>])(if|while)\s*\(\s*(\(\s*\*\s*)?([A-Za-z_]\w*)\s*\("
-)
+#: `v[1] ? a : b`, `m[k] && ok`, `!q.front()` - an object a call answers by
+#: reference, which is written `(*f(...))`, asked whether it is true where the
+#: condition is more than the one call.
+_AN_ANSWER_ASKED = re.compile(r"\(\s*\*\s*([A-Za-z_]\w*)\s*\(")
+
+
+def _ask_what_a_call_answers(whole: str, classes: "dict[str, Class]") -> str:
+    """The conversion written wherever such an object is what is asked.
+
+    And its `operator->` where what follows it is an arrow.
+    """
+
+    asking = {
+        owner: _conversion_for_a_condition(owner, classes)
+        for owner in classes
+        if _conversion_for_a_condition(owner, classes) is not None
+        or _find_method(owner, "op_arrow", classes) is not None
+        or _find_method(owner, "op_deref", classes) is not None
+    }
+    if not asking:
+        return whole
+    bare = _without_literals(whole)
+    answers: "dict[str, str]" = {
+        found.group(2): found.group(1)
+        for found in re.finditer(
+            r"(?<![.\w>])([A-Za-z_]\w*)\s*\*\s*([A-Za-z_]\w*)\s*\((?=[^()]*\)\s*\{)", bare
+        )
+        if found.group(1) in asking
+    }
+    if not answers:
+        return whole
+    edits: "list[tuple[int, str]]" = []
+    for found in _AN_ANSWER_ASKED.finditer(bare):
+        owner = answers.get(found.group(1))
+        if owner is None:
+            continue
+        shut = _closing_paren(bare, found.start())
+        inner = _closing_paren(bare, found.end() - 1)
+        if shut < 0 or inner < 0 or bare[inner + 1: shut].strip():
+            continue
+        # In as many more parentheses as were written: `(*o)->n`.
+        first, last = found.start(), shut
+        while True:
+            before = bare[:first].rstrip()
+            behind = re.compile(r"\s*\)").match(bare, last + 1)
+            if behind is None or not before.endswith("(") or (
+                before[:-1].rstrip()[-1:].isalnum() or before[:-1].rstrip()[-1:] in ("_", ")", "]")
+            ):
+                break
+            first, last = len(before) - 1, behind.end() - 1
+        arrow = bare[last + 1: last + 40].lstrip().startswith("->")
+        if arrow or bare[:first].rstrip().endswith("*"):
+            # An object with an arrow after it, or a star in front: what its
+            # `operator->` answers, and its `operator*`.
+            method = "op_arrow" if arrow else "op_deref"
+            if _find_method(owner, method, classes) is not None:
+                provider = _find_method(owner, method, classes) or owner
+                edits.append((found.start(), f"{_c_name(provider, method)}("))
+                edits.append((shut, ")"))
+                edits.append((-found.start() - 1, ""))
+            continue
+        if asking[owner] is None:
+            continue
+        ahead = bare[: found.start()].rstrip()
+        after = bare[shut + 1: shut + 40].lstrip()
+        begins = ahead.endswith(("&&", "||", "(", ";", "=", ",", "return", "?", ":", "{", "}"))
+        asked = (
+            (after.startswith(("?", "&&", "||")) and (begins or ahead.endswith("!")))
+            or (ahead.endswith("!") and not after.startswith((".", "->", "[", "(")))
+            or (
+                ahead.endswith(("&&", "||"))
+                and after.startswith((")", ";", "?", "&&", "||", ","))
+            )
+        )
+        if not asked:
+            continue
+        method = asking[owner]
+        provider = _find_method(owner, method, classes) or owner
+        edits.append((found.start(), f"{_c_name(provider, method)}("))
+        edits.append((shut, ")"))
+        # `(*f(...))` becomes `asks(f(...))`: the `(*` in front goes.
+        edits.append((-found.start() - 1, ""))
+    out = whole
+    dropped = {-at - 1 for at, _text in edits if at < 0}
+    for at, text in sorted((one for one in edits if one[0] >= 0), reverse=True):
+        if at in dropped:
+            star = bare.index("*", at)
+            out = out[:at] + text + out[star + 1:]
+        else:
+            out = out[:at] + text + out[at + 1:]
+    return out
 
 
 def _conversion_for_a_condition(
@@ -42884,9 +52042,11 @@ def _conversion_for_a_condition(
     old spelling, did not find one, and quietly left the condition testing the
     pointer - which is never null. So the class is asked what conversions it
     has rather than told what to have. Any that answers a plain value is one a
-    condition can test; one that answers a pointer or another object is not.
+    condition can test; one that answers a pointer or another object is not -
+    and of a class with more than one, `operator bool` is what is asked.
     """
 
+    plain: "str | None" = None
     for seen in [owner, *_every_base(owner, classes)]:
         found = classes.get(seen)
         if found is None:
@@ -42905,8 +52065,136 @@ def _conversion_for_a_condition(
             ]
             if not words or words[-1] in classes:
                 continue
-            return method.name
-    return None
+            if words[-1] in ("_Bool", "bool"):
+                return method.name
+            plain = plain or method.name
+    return plain
+
+
+#: What may stand in front of an expression that is the whole of one side of
+#: `&&` and `||`, or the whole of what is in front of a `?`.
+_AN_EXPRESSION_BEGINS = re.compile(
+    r"(?:&&|\|\||[(;,?{}!]|(?<!:):|(?<![=!<>])=|(?<!\w)(?:return|else|do))$"
+)
+#: And what may stand after one.
+_AN_EXPRESSION_ENDS = re.compile(r"&&|\|\||[);,?}\]]|:(?!:)")
+
+
+def _asked_whether_it_is_true(
+    bare: str, first: int, last: int
+) -> "tuple[int, int, bool] | None":
+    """Whether C++ asks `bare[first:last]`, a whole call, whether it is true.
+
+    In an `if`, a `while` and the middle of a `for`; on either side of `&&`
+    and `||`, after a `!` and in front of a `?`; where it is cast to a
+    `bool` or a `bool` is declared from it - however many parentheses are
+    around it, and whether it is the last of what commas separate or an arm of
+    a conditional that is asked itself. The answer is the call with the
+    parentheses that hold nothing else, and whether a `!` is right in front.
+    """
+
+    def before(at: int) -> int:
+        while at > 0 and bare[at - 1] in " \t\n\r":
+            at -= 1
+        return at
+
+    def after(at: int) -> int:
+        while at < len(bare) and bare[at] in " \t\n\r":
+            at += 1
+        return at
+
+    held = (first, last)
+    alone = True
+    while True:
+        ahead, behind = before(first), after(last)
+        left = bare[max(0, ahead - 8): ahead]
+        right = bare[behind: behind + 2]
+        if left.endswith("!"):
+            return (*held, alone)
+        if _AN_EXPRESSION_ENDS.match(right) is None:
+            return None
+        if re.search(r"\(\s*_Bool\s*\)$", bare[max(0, ahead - 24): ahead]):
+            return (*held, False)
+        if _AN_EXPRESSION_BEGINS.search(left) is None:
+            return None
+        if right.startswith(("&&", "||", "?")) or left.endswith(("&&", "||")):
+            return (*held, False)
+        if left.endswith("=") and right[:1] in (";", ","):
+            told = re.search(
+                r"(?<!\w)_Bool\s+[A-Za-z_]\w*\s*=$", bare[max(0, ahead - 200): ahead]
+            )
+            return (*held, False) if told is not None else None
+        if left.endswith(";") and right.startswith(";"):
+            # The middle of a `for`: what is in front of its first `;` is
+            # opened by the parenthesis the `for` owns.
+            index, depth = ahead - 1, 0
+            while index > 0:
+                index -= 1
+                if bare[index] in ")]}":
+                    depth += 1
+                elif bare[index] in "([{":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif bare[index] == ";" and depth == 0:
+                    return None
+            owned = re.search(r"(?<!\w)for\s*\($", bare[max(0, index - 8): index + 1])
+            return (*held, False) if owned is not None else None
+        if left.endswith("?") or left.endswith(":"):
+            # An arm of a conditional: what is asked, if anything is, is
+            # the whole of it.
+            index, depth = ahead - 1, 0
+            while index > 0:
+                if bare[index - 1] in ")]}":
+                    depth += 1
+                elif bare[index - 1] in "([{":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and (
+                    bare[index - 1] in ";,"
+                    or re.search(r"(?<![=!<>])=$", bare[index - 2: index])
+                ):
+                    break
+                index -= 1
+            ends, depth = behind, 0
+            while ends < len(bare):
+                if bare[ends] in "([{":
+                    depth += 1
+                elif bare[ends] in ")]}":
+                    if depth == 0:
+                        break
+                    depth -= 1
+                elif depth == 0 and bare[ends] in ";,":
+                    break
+                ends += 1
+            if (index, ends) == (first, last):
+                return None
+            first, last, alone = index, ends, False
+            continue
+        if not right.startswith(")"):
+            return None
+        # In parentheses, the last thing in them. A statement's own say it is
+        # asked; ones that only group are read past.
+        opening = _opening_paren(bare, behind)
+        if opening < 0:
+            return None
+        if not left.endswith("("):
+            if not left.endswith(","):
+                return None
+            alone = False
+        owner = before(opening)
+        word = re.search(r"[A-Za-z_]\w*$", bare[max(0, owner - 64): owner])
+        if word is not None and word.group(0) in ("if", "while"):
+            return (*held, False)
+        if (word is not None and word.group(0) != "return") or (
+            owner > 0 and bare[owner - 1] in ")]"
+            and re.search(r"\(\s*_Bool\s*\)$", bare[max(0, owner - 24): owner]) is None
+        ):
+            return None
+        first, last = opening, behind + 1
+        if alone:
+            held = (first, last)
 
 
 def _ask_a_class_whether_it_is_true(
@@ -42916,73 +52204,70 @@ def _ask_a_class_whether_it_is_true(
 
     An operator that answers a reference to its own class answers a pointer
     here, and a pointer in a condition is true whenever it is not null - so
-    `while (in >> n)` never ended. C++ asks the class: it has a conversion to
-    bool, and that is what the condition means.
+    `while (in >> n)` never ended, and `if (!(in >> n))` never found that a
+    read had failed. C++ asks the class: it has a conversion to bool, and
+    that is what a condition means wherever it is written.
 
-    Only for a call to one of the class's own operators, and only where the
-    class has that conversion. A function that answers a plain pointer is
-    being tested for null, which is what the C already says.
+    Only for a call to a method of a class that has that conversion. A
+    function that answers a plain pointer is being tested for null, which is
+    what the C already says.
     """
 
-    for _round in range(_HOIST_ROUNDS):
-        changed = False
-        bare = _without_literals(whole)
-        for found in _CONDITION_CALL.finditer(bare):
-            called = found.group(3)
-            owner, mark, _rest = called.partition("__op_")
-            if not mark or owner not in classes:
-                # Or one of its methods that answers the object itself:
-                # `while (cin.get(c))` asks the stream, as `while (cin >> c)`
-                # does. Its owner is the longest class name it begins with -
-                # a copy of a template has `__` in its own name.
-                owner = max(
-                    (one for one in classes if called.startswith(one + "__")),
-                    key=len,
-                    default="",
-                )
-                if not owner:
-                    continue
-            method = _conversion_for_a_condition(owner, classes)
-            if method is None:
-                continue
-            asked = _c_name(_find_method(owner, method, classes) or owner, method)
-            if re.search(rf"(?<![.\w>]){re.escape(asked)}\s*\(", bare) is None:
-                continue
-            # It has to answer a reference to its own class; an operator that
-            # answers a number is already the condition it looks like.
-            if re.search(
-                rf"(?<![.\w>]){re.escape(owner)}\s*\*\s*{re.escape(called)}\s*\(",
-                bare,
-            ) is None:
-                continue
-            opening = found.end() - 1
-            close = _closing_paren(bare, opening)
-            if close < 0:
-                continue
-            begins = found.start(3)
-            ends = close + 1
-            if found.group(2):
-                # `(*f(...))` is the object; the call is what is asked.
-                shut = _closing_paren(bare, found.start(2))
-                if shut < 0 or bare[close + 1: shut].strip():
-                    continue
-                begins, ends = found.start(2), shut + 1
-                whole = (
-                    whole[:begins]
-                    + f"{asked}({whole[found.start(3): close + 1]})"
-                    + whole[ends:]
-                )
-                changed = True
-                break
-            whole = (
-                whole[:begins]
-                + f"{asked}({whole[begins: ends]})"
-                + whole[ends:]
+    asks: "dict[str, str]" = {}
+    refuses: "dict[str, str]" = {}
+    for called, (_owner, method) in _call_signatures(classes).items():
+        if not _returns_reference(method):
+            continue
+        held = _class_named(
+            re.sub(r"\b(?:const|volatile|struct)\b|&", " ", method.returns).strip()
+        )
+        if held not in classes:
+            continue
+        conversion = _conversion_for_a_condition(held, classes)
+        if conversion is None:
+            continue
+        asks[called] = _c_name(_find_method(held, conversion, classes) or held, conversion)
+        refusing = _find_method(held, "op_not", classes)
+        if refusing is not None:
+            refuses[called] = (
+                "" if _method_named(refusing, "op_not", classes, returns_object=True)
+                else _c_name(refusing, "op_not")
             )
-            changed = True
-            break
-        if not changed:
-            return whole
+    if not asks:
+        return whole
+    bare = _without_literals(whole)
+    edits: "list[tuple[int, int, str]]" = []
+    for found in re.finditer(r"(?<![.\w>])([A-Za-z_]\w*)\s*\(", bare):
+        asked = asks.get(found.group(1))
+        if asked is None:
+            continue
+        shut = _closing_paren(bare, found.end() - 1)
+        if shut < 0:
+            continue
+        begins, ends = found.start(), shut + 1
+        star = re.search(r"\(\s*\*\s*$", bare[max(0, begins - 8): begins])
+        if star is not None:
+            # `(*f(...))` is the object; the call is what is asked.
+            around = begins - len(star.group(0))
+            closing = _closing_paren(bare, around)
+            if closing < 0 or bare[ends:closing].strip():
+                continue
+            standing = _asked_whether_it_is_true(bare, around, closing + 1)
+        else:
+            standing = _asked_whether_it_is_true(bare, begins, ends)
+        if standing is None:
+            continue
+        first, last, refused = standing
+        spoken = asked
+        if refused and found.group(1) in refuses:
+            spoken = refuses[found.group(1)]
+            if not spoken:
+                continue
+            first = bare.rindex("!", 0, first)
+        edits.append((first, begins, f"{spoken}("))
+        edits.append((ends, last, ")"))
+    for first, last, written in sorted(edits, reverse=True):
+        whole = whole[:first] + written + whole[last:]
     return whole
 
 
@@ -43214,6 +52499,26 @@ _OPENS_A_TYPE = frozenset(
 )
 
 
+def _before_the_edits(
+    at: int, edits: "list[tuple[int, int, int, int, int]]"
+) -> int:
+    """Where `at` was before those edits, each made to what the last one left.
+
+    An edit puts so much in at one place, and writes the text between two
+    places after it anew, so long.
+    """
+
+    for begins, put_in, opened, close, written in reversed(edits):
+        if at < begins:
+            continue
+        at = max(begins, at - put_in)
+        if at >= opened + written:
+            at += (close - opened) - written
+        elif at > opened:
+            at = min(at, close)
+    return at
+
+
 def _bind_reference_literals(
     text: str,
     signatures: "dict[str, list[int]]",
@@ -43237,12 +52542,17 @@ def _bind_reference_literals(
     # temporaries than there were rounds was left with some unmade.
     for _round in range(_HOIST_ROUNDS):
         changed = False
+        # What an argument is does not change as temporaries go in, so it is
+        # asked of the text as this round found it, at the place this one was
+        # then: a text nothing has been asked about is read from the start.
+        asked = text
+        edits: "list[tuple[int, int, int, int, int]]" = []
+        bare = _without_literals(text)
         for name, positions in signatures.items():
             calls = re.compile(rf"(?<![.\w>]){re.escape(name)}\s*\(")
             resume = 0
             while True:
                 edited = False
-                bare = _without_literals(text)
                 for found in calls.finditer(bare, resume):
                     close = _closing_paren(bare, found.end() - 1)
                     if close < 0 or _is_a_definition(bare, close):
@@ -43271,6 +52581,7 @@ def _bind_reference_literals(
                         held = bound_types.get((name, index))
                         if held is None or not argument:
                             continue
+                        itself = False
                         if argument.startswith("&") or _has_an_address(argument):
                             # An object of another type has an address, but not
                             # one of this type: C++ binds the reference to a
@@ -43278,33 +52589,56 @@ def _bind_reference_literals(
                             # an `int i` into a vector of `long long`, which by
                             # here is already `&i`. Of the same type, or one that
                             # cannot be read, the object itself is handed over.
+                            bare_value = not argument.startswith("&")
                             if argument.startswith("&"):
                                 argument = argument[1:].strip()
                                 if not argument or not _has_an_address(argument):
                                     continue
-                            given = _deduced_type(argument, text, found.start())
-                            if given is None or "*" in given or "&" in given:
+                            given = (
+                                _deduced_type(argument, text, found.start())
+                                if _BOUND_PREFIX in argument
+                                else _deduced_type(
+                                    argument, asked, _before_the_edits(found.start(), edits)
+                                )
+                            )
+                            points = argument.isidentifier() and _names_a_free_function(
+                                argument, asked
+                            )
+                            if not points and (given is None or "*" in given or "&" in given):
                                 continue
-                            mine = _canonical_builtin(
+                            mine = "" if points else _canonical_builtin(
                                 re.sub(r"\b(?:const|volatile)\b", " ", given).strip()
                             )
                             wanted = _canonical_builtin(
                                 re.sub(r"\b(?:const|volatile)\b", " ", held).strip()
                             )
-                            if mine == wanted or not (
+                            # `items(count, value)` in a constructor's list
+                            # is written after the pass that takes addresses.
+                            itself = (
+                                bare_value and mine == wanted and mine not in _CLASS_NAMES
+                            )
+                            if not points and not itself and (mine == wanted or not (
                                 all(word in _ARITHMETIC_WORDS for word in mine.split())
                                 and all(word in _ARITHMETIC_WORDS for word in wanted.split())
-                            ):
+                            )):
                                 continue
                         if _BOUND_PREFIX in argument:
                             continue  # bound already, inside a loop's head
-                        made = f"__py2bin_bound_{_marked(found.start(), index)}"
+                        made = (
+                            f"{_BOUND_PREFIX}"
+                            f"{'kept_' if _goes_on_being_there(argument) else ''}"
+                            f"{_marked(found.start(), index)}"
+                        )
                         # Offsets move as temporaries go in, so two in one body
                         # could be handed one name; C would refuse the second.
                         while re.search(rf"(?<![\w$]){made}(?![\w$])", text):
                             made += "_"
                         looped = _loop_head_around(text, found.start())
-                        if looped is not None:
+                        if itself:
+                            parts[index] = f"&{argument}"
+                            begins = _statement_start(text, found.start())
+                            made_here = ""
+                        elif looped is not None:
                             # Declared ahead of the loop and filled where the
                             # value is asked for, every time it is.
                             parts[index] = f"({made} = {argument}, &{made})"
@@ -43314,12 +52648,23 @@ def _bind_reference_literals(
                             parts[index] = f"&{made}"
                             begins = _statement_start(text, found.start())
                             made_here = f" {held} {made} = {argument}; "
+                        handed = ", ".join(one.strip() for one in parts)
+                        edits.append(
+                            (begins, len(made_here), found.end(), close, len(handed))
+                        )
                         text = (
                             text[:begins]
                             + made_here
                             + text[begins: found.end()]
-                            + ", ".join(one.strip() for one in parts)
+                            + handed
                             + text[close:]
+                        )
+                        bare = (
+                            bare[:begins]
+                            + _without_literals(made_here)
+                            + bare[begins: found.end()]
+                            + _without_literals(handed)
+                            + bare[close:]
                         )
                         changed = edited = True
                         resume = begins
@@ -43342,6 +52687,7 @@ def _address_reference_arguments(
     also: "dict[tuple[str, int], str]" = {},
     nearer: "tuple[str, ...]" = (),
     written_out: bool = False,
+    known: "dict[str, str]" = {},
 ) -> str:
     """`bump(a, 9)` becomes `bump(&a, 9)` where the parameter is a reference.
 
@@ -43469,6 +52815,13 @@ def _address_reference_arguments(
                     continue
                 if not _has_an_address(argument):
                     continue
+                if (name, declared_at) in pointer_held and re.fullmatch(
+                    r"this\s*->\s*[A-Za-z_]\w*", argument
+                ):
+                    # `swap(next_, o.next_)` on `Box *` members: what is bound
+                    # is the pointer, whose own address is the one wanted.
+                    parts[index] = f"&{argument}"
+                    continue
                 # A reference this body already carries as a pointer is the
                 # address; taking one of it gave a `T **`.
                 if argument in already:
@@ -43488,7 +52841,13 @@ def _address_reference_arguments(
                 # was answered by an `HINSTANCE instance` in another file.
                 held = _nearest_type(
                     argument, (text[: found.start()], *nearer)
-                ) or _deduced_type(argument, reading, found.start())
+                    # And what the scope knows the name as: a parameter of
+                    # the constructor whose list this is stands in no text
+                    # here, and read out of the file it was some other
+                    # function's local of the same name.
+                ) or known.get(argument) or _deduced_type(
+                    argument, reading, found.start()
+                )
                 # A reference to a class binds to an object of that class,
                 # and only then. `escapeJson(state)` where `state` is a
                 # `const char *` and the parameter is a `const string &` is a
@@ -43561,6 +52920,69 @@ _ADDRESSABLE = re.compile(
     r"(?:\s*(?:\.|->)\s*[A-Za-z_]\w*|\s*\[[^\]]*\])*"
     r")$"
 )
+
+
+#: The functions each of the last texts asked about writes at its top.
+_FREE_FUNCTION_NAMES: "dict[int, set[str]]" = {}
+
+
+def _names_a_free_function(name: str, text: str) -> bool:
+    """Whether `name` is a function the file defines, as a value is asked for.
+
+    Such a name has an address and is no object: a reference to a pointer
+    binds to a pointer made from it.
+    """
+
+    held = _FREE_FUNCTION_NAMES.get(hash(text))
+    if held is None:
+        if len(_FREE_FUNCTION_NAMES) > 8:
+            _FREE_FUNCTION_NAMES.clear()
+        held = {
+            one.group(1)
+            for one in re.finditer(
+                r"(?<=[\w*&>])\s*(?<![\w.])([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{",
+                _bodies_blanked(_without_literals(text)),
+            )
+        }
+        _FREE_FUNCTION_NAMES[hash(text)] = held
+    return name in held
+
+
+def _goes_on_being_there(expression: str) -> bool:
+    """Whether this names one that goes on being there: `++k`, `(a = b)`.
+
+    Each is handed over through a copy of the number, and between a form
+    taking `const int &` and one taking `int &&` it still asks for the first.
+    """
+
+    spelled = expression.strip()
+    while spelled.startswith("(") and _closing_paren(spelled, 0) == len(spelled) - 1:
+        spelled = spelled[1:-1].strip()
+    if spelled.startswith(("++", "--")) or _has_an_address(spelled):
+        return True
+    bare = _without_literals(spelled)
+    depth = 0
+    asks = -1
+    for index, char in enumerate(bare):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0 and char == "?" and asks < 0:
+            asks = index
+        elif depth == 0 and char == ":" and asks >= 0:
+            return _goes_on_being_there(spelled[asks + 1: index]) and _goes_on_being_there(
+                spelled[index + 1:]
+            )
+        elif (
+            depth == 0
+            and char == "="
+            and bare[index + 1: index + 2] != "="
+            and (bare[index - 1: index] not in ("=", "!", "<", ">")
+                 or bare[max(0, index - 2): index] in ("<<", ">>"))
+        ):
+            return True
+    return False
 
 
 def _has_an_address(argument: str) -> bool:
@@ -43790,12 +53212,24 @@ def _dereference_scalar_references(text: str, shapes) -> str:
     the `*` has to be written where the call is.
     """
 
+    return _read_through_calls(text, _answering_a_number_by_reference(text, shapes))
+
+
+def _answering_a_number_by_reference(text: str, shapes) -> "set[str]":
+    """The functions of the file that answer `T &`, `T` not a class."""
+
     named = set()
     for match in _SCALAR_REFERENCE_RESULT.finditer(_without_literals(text)):
         held = match.group(1).split()[-1]
         if held not in shapes and held not in _NOT_A_TYPE:
             named.add(match.group(2))
-    for name in named:
+    return named
+
+
+def _read_through_calls(text: str, named: "set[str]") -> str:
+    """`text` with a `*` in front of each call of one of `named`."""
+
+    for name in sorted(named):
         while True:
             changed = False
             bare = _without_literals(text)
@@ -43806,9 +53240,9 @@ def _dereference_scalar_references(text: str, shapes) -> str:
                 if close < 0 or _is_a_definition(bare, close):
                     continue
                 before = text[:match.start()].rstrip()
-                # Already read through, or having its address taken rather
-                # than its answer used.
-                if before.endswith(("(*", "&")):
+                # Already read through. One having its address taken is read
+                # through as well: `&(*spot(z))` is the address it answered.
+                if before.endswith("(*"):
                     continue
                 text = (
                     text[:match.start()]
@@ -43879,6 +53313,9 @@ def _rewrite_functions(
             if kind == "literal" and part.lstrip().startswith("#"):
                 cut = max(cut, offset + len(part))
             offset += len(part)
+        # And the space after it, the line break that ends a directive most of
+        # all: a head rebuilt without it was the end of the `#include` above.
+        cut += len(head[cut:]) - len(head[cut:].lstrip())
         lead, head = head[:cut], head[cut:]
         opened = _opens_the_parameters(head)
         references = (
@@ -43991,6 +53428,8 @@ def _rewrite_functions(
                         rf"\g<1>{referred})",
                         inner,
                     )
+        answering = re.match(r"^(.*?)([A-Za-z_]\w*)$", spelled_result)
+        answers = answering.group(1).strip() if answering else ""
         rewritten = _rewrite_body(
             inner, classes, known, pointers,
             unit=f"{unit}\n{head[_opens_the_parameters(head) + 1: head.rfind(')')]};"
@@ -44003,9 +53442,9 @@ def _rewrite_functions(
             # `S *pick` splits into the type `S *` and the name `pick`;
             # splitting on whitespace put the star with the name and lost it.
             returns=(
-                re.match(r"^(.*?)([A-Za-z_]\w*)$", spelled_result).group(1).strip()
-                if re.match(r"^(.*?)([A-Za-z_]\w*)$", spelled_result)
-                else ""
+                # A reference says so, as a method's does: the head it is
+                # read from has a star by now.
+                re.sub(r"\*$", "&", answers) if by_reference else answers
             ),
             referenced=set(references),
         )
@@ -44014,14 +53453,16 @@ def _rewrite_functions(
             # picked from are pointers here, so `return b;` answers with one.
             # A reference to a number is not - `return slot[i];` *is* the
             # number, and what has to go back is where it lives.
-            rewritten = _return_the_address(rewritten)
+            rewritten = _return_the_address(
+                _return_what_an_answer_holds(rewritten, classes)
+            )
         elif by_reference:
             # Almost always a pointer already - but not when what is handed
             # back is an object this body declares. `R &one() { static R
             # held; return held; }` is how a program writes a singleton, and
             # it answered with the object where a pointer was wanted.
             rewritten = _address_a_returned_object(
-                rewritten, returned, f"{head}{rewritten}\n{text[:at]}"
+                rewritten, returned, f"{head}{rewritten}\n{text[:at]}{lead}"
             )
         out.append(_rewrite_declarations(lead, classes))
         out.append(_rewrite_declarations(head, classes))
@@ -44178,7 +53619,8 @@ _FILE_SCOPE_OBJECT = re.compile(
     # construction spelled with an `=`. Unread, a file-scope `std::string
     # name = "x";` was not an object this file builds at all: it reached the
     # C as `struct string name = "x";`, which C refuses.
-    r"(?:\(([^;{}()]*)\)|\[([^\];]*)\]|=[ \t]*([^;]*))?[ \t]*;"
+    # What a call answers, too: `unique_ptr<A> held(make());`.
+    r"(?:\(((?:[^;{}()]|\([^;{}()]*\))*)\)|\[([^\];]*)\]|=[ \t]*([^;]*))?[ \t]*;"
 )
 
 
@@ -44283,6 +53725,8 @@ def _looks_like_parameters(arguments: str, classes: "dict[str, Class]") -> bool:
     for part in _split_arguments(arguments):
         spelled = _no_const(part.replace("*", " ").replace("&", " "), " ")
         words = spelled.split()
+        if words[:1] == ["new"]:
+            return False
         if len(words) >= 2 and all(word.isidentifier() for word in words):
             continue
         if len(words) == 1 and (words[0] in classes or words[0] in _LEADS_A_TYPE):
@@ -44516,10 +53960,11 @@ def _construct_before_main(text: str, made: "dict[str, str]", classes) -> str:
             steps.append(ended(held, variable))
             continue
         # What a pass above wrote for a list given to a container: calls on
-        # the object, left beside its declaration.
+        # the object, or for a map a value for each key, left beside its
+        # declaration.
         if re.match(r"[A-Za-z_]\w*\s*(?:\.|->)\s*[A-Za-z_]\w*\s*\(", whole) or (
             re.match(r"[A-Za-z_]\w*\s*\(\s*&", whole)
-        ):
+        ) or re.match(r"[A-Za-z_]\w*\s*\[[^;]*\]\s*=(?!=)", whole):
             edits.append((start, end + 1, ""))
             built = re.match(r"[A-Za-z_]\w*\s*\(\s*&\s*([A-Za-z_]\w*)", whole)
             if built is not None and built.group(1) in filled:
@@ -44529,7 +53974,7 @@ def _construct_before_main(text: str, made: "dict[str, str]", classes) -> str:
                 continue
             steps.append(f"{text[start:end].strip()};")
             continue
-        if re.match(rf"{_FILLED_MARK}\b", whole):
+        if re.match(rf"(?:{_FILLED_MARK}|{cpp_parts.PART}|{cpp_parts.FINISHED})\b", whole):
             edits.append((start, end + 1, ""))
             continue
         named = _first_name_declared(whole)
@@ -44604,6 +54049,65 @@ _A_PLAIN_VALUE = re.compile(
 )
 
 
+#: `struct Bag kept__py2bin_once`, as a block that builds one declares it.
+_BUILT_FOR_GOOD = re.compile(
+    rf"(?<![\w.>])((?:const\s+)?(?:struct\s+)?[A-Za-z_]\w*)\s+"
+    rf"([A-Za-z_]\w*{_ONCE_SUFFIX})\s*(=(?!=)|;)"
+)
+
+
+def _built_for_good(
+    body: str, destroyed: "list[str]", known: "dict[str, str]", classes
+) -> str:
+    """The object a guarded block builds, kept when the block is left.
+
+    See `_static_objects_built_once`, which writes the block.
+    """
+
+    def keep(match: "re.Match[str]", whole: str) -> str:
+        spelled, name, after = match.groups()
+        if after == ";":
+            return f"static {spelled} {name};"
+        plain = _no_const(spelled, " ").strip()
+        if re.match(r"\s*\{", whole[match.end():]):
+            # A list only a declaration can be given.
+            return (
+                f"static {plain} {name}; {plain} {name}__list =\x00keep{name}\x00"
+            )
+        return f"static {plain} {name}; {name} ="
+
+    body = _sub_code(_BUILT_FOR_GOOD, body, keep)
+    while "\x00keep" in body:
+        found = re.search(r"\x00keep([A-Za-z_]\w*)\x00", body)
+        end = _statement_end(_without_literals(body), found.end())
+        name = found.group(1)
+        body = (
+            f"{body[: found.start()]}{body[found.end(): end + 1]} "
+            f"{name} = {name}__list;{body[end + 1:]}"
+        )
+    for name in re.findall(rf"([A-Za-z_]\w*{_ONCE_SUFFIX}){_KEPT_SUFFIX}\s*;", body):
+        if re.search(rf"\bstatic\s[^;{{}}]*\b{re.escape(name)}\s*;", body) is None:
+            written = name[: -len(_ONCE_SUFFIX)]
+            raise CppTranslationError(
+                "<c++>", 0,
+                f"`static ... {written}` in a function is given a value this translator "
+                f"does not know how to keep between calls. Declare {written} first and "
+                f"give it its value in a function that returns it",
+            )
+    for name in [one for one in destroyed if one.endswith(_ONCE_SUFFIX)]:
+        destroyed.remove(name)
+        noted = _noted_for_the_end(known[name], name, classes)
+        body = _map_code(
+            body,
+            lambda part, name=name, noted=noted: re.sub(
+                rf"\b{re.escape(name)}{_KEPT_SUFFIX}\s*;", noted, part
+            ),
+        )
+    return _map_code(
+        body, lambda part: re.sub(rf"[A-Za-z_]\w*{_KEPT_SUFFIX}\s*;\s*", "", part)
+    )
+
+
 def _noted_for_the_end(held: str, place: str, classes) -> str:
     """Have leaving the program take the object at `place` apart."""
 
@@ -44642,6 +54146,8 @@ def translate_file(path: Path) -> str:
 #: flattened, so `std::string` resolves to it exactly as the qualifier says.
 _STRING_HEADER = r'''
 #include <utility>
+#include <initializer_list>
+#include <iterator>
 /* Where the library throws. Defined at the end of <stdexcept>: as a throw of
    the standard class where the program has a handler that could catch it,
    and otherwise as what an exception nothing catches does - which the
@@ -44817,6 +54323,19 @@ public:
     string() { __data = 0; __size = 0; __room = 0; }
     string(const char *__s_text) { __data = 0; __size = 0; __room = 0; __set(__s_text, __length(__s_text)); }
     string(const char *__s_text, unsigned long __s_many) { __data = 0; __size = 0; __room = 0; __set(__s_text, __s_many); }
+    /* The part of another from one place on, at most so many. */
+    string(const string &__s_other, unsigned long __s_from, unsigned long __s_count) {
+        __data = 0; __size = 0; __room = 0;
+        __s_other.__check(__s_from);
+        if (__s_count > __s_other.__size - __s_from) { __s_count = __s_other.__size - __s_from; }
+        if (__s_count > 0) { __set(__s_other.__data + __s_from, __s_count); }
+    }
+    /* And all of it from that place on. */
+    string(const string &__s_other, unsigned long __s_from) {
+        __data = 0; __size = 0; __room = 0;
+        __s_other.__check(__s_from);
+        if (__s_from < __s_other.__size) { __set(__s_other.__data + __s_from, __s_other.__size - __s_from); }
+    }
     /* Where what a string does with a `string_view` is written in, when the
        program has one: see `_STRING_TAKES_VIEWS`. A view is <string_view>'s
        name, and a program that never includes that header may have a
@@ -44868,6 +54387,21 @@ public:
        constructor joined the one-argument constructors and every call that
        relied on there being one became a question of types. The translator
        sees these and has every copy of a string made with them. */
+    /* Moved, the storage changes hands and what is left is empty. */
+    void __py2bin_move_from(string &__s_other) {
+        __data = __s_other.__data;
+        __size = __s_other.__size;
+        __room = __s_other.__room;
+        __s_other.__data = 0;
+        __s_other.__size = 0;
+        __s_other.__room = 0;
+    }
+    string &__py2bin_move_over(string &__s_other) {
+        if (this == &__s_other) { return *this; }
+        free(__data);
+        __py2bin_move_from(__s_other);
+        return *this;
+    }
     void __py2bin_copy_from(const string &__s_other) {
         __data = 0;
         __size = 0;
@@ -45233,6 +54767,13 @@ public:
     wstring() { __data = 0; __size = 0; __room = 0; }
     wstring(const wchar_t *__s_text) { __data = 0; __size = 0; __room = 0; __set(__s_text, __length(__s_text)); }
     wstring(const wchar_t *__s_text, unsigned long __s_many) { __data = 0; __size = 0; __room = 0; __set(__s_text, __s_many); }
+    /* The part of another from one place on, at most so many. */
+    wstring(const wstring &__s_other, unsigned long __s_from, unsigned long __s_count) {
+        __data = 0; __size = 0; __room = 0;
+        __s_other.__check(__s_from);
+        if (__s_count > __s_other.__size - __s_from) { __s_count = __s_other.__size - __s_from; }
+        if (__s_count > 0) { __set(__s_other.__data + __s_from, __s_count); }
+    }
     /* `string held(n, 0);` - room made up front, which is how a program
        gives a C interface somewhere to write. */
     wstring(unsigned long __s_count, wchar_t __s_fill) {
@@ -45269,6 +54810,21 @@ public:
        constructor joined the one-argument constructors and every call that
        relied on there being one became a question of types. The translator
        sees these and has every copy of a string made with them. */
+    /* Moved, the storage changes hands and what is left is empty. */
+    void __py2bin_move_from(wstring &__s_other) {
+        __data = __s_other.__data;
+        __size = __s_other.__size;
+        __room = __s_other.__room;
+        __s_other.__data = 0;
+        __s_other.__size = 0;
+        __s_other.__room = 0;
+    }
+    wstring &__py2bin_move_over(wstring &__s_other) {
+        if (this == &__s_other) { return *this; }
+        free(__data);
+        __py2bin_move_from(__s_other);
+        return *this;
+    }
     void __py2bin_copy_from(const wstring &__s_other) {
         __data = 0;
         __size = 0;
@@ -45634,6 +55190,8 @@ float stof(const string &__s_text) {
 #: pretending otherwise would be the dishonest part, not the leak.
 _VECTOR_HEADER = r"""
 #include <utility>
+#include <initializer_list>
+#include <iterator>
 /* Where the library throws. Defined at the end of <stdexcept>: as a throw of
    the standard class where the program has a handler that could catch it,
    and otherwise as what an exception nothing catches does - which the
@@ -45651,7 +55209,12 @@ namespace std {
    Storage is taken with malloc and holds no objects until one is built in
    it: `__py2bin_copy_into` builds a copy of an element, `__py2bin_default_into`
    builds one from nothing, and neither assumes anything was there before.
-   `~T()` takes one apart and leaves storage again. */
+   `~T()` takes one apart and leaves storage again.
+
+   `if (__py2bin_attempt) { ... } else { ... }` is a step an element's own
+   copy may leave by throwing, and what puts the vector back as it was, or
+   takes apart what had been built, before the exception goes on. The second
+   part is dropped where nothing a T does can throw. */
 template<typename T>
 class vector {
 public:
@@ -45694,12 +55257,43 @@ public:
         items = 0;
         count = 0;
         room = 0;
-        while (__v_first != __v_last) { T __v_one = *__v_first; push_back(__v_one); ++__v_first; }
+        if (__py2bin_attempt) {
+            if constexpr (__py2bin_is_one_of(T *, __py2bin_iterator)) {
+                /* From a pointer the whole of the room is known at once, and
+                   each element is one copy of what it stands on. */
+                if (__v_first != __v_last) {
+                    room = (unsigned long)(__v_last - __v_first);
+                    items = (T *)malloc(sizeof(T) * room);
+                }
+                while (count < room) { __py2bin_copy_into(&items[count], &__v_first[count]); count = count + 1; }
+            } else {
+                while (__v_first != __v_last) { T __v_one = *__v_first; push_back(__v_one); ++__v_first; }
+            }
+        } else {
+            __destroy_all();
+            free(items);
+        }
     }
     /* `vector<uint8_t> result(n);` - n elements, each value-initialised,
        which is what a program writes when it is about to fill a buffer.
        Exactly that much room, and each element built on its own, as libc++
        builds them. */
+    /* From a list that has a name - `held(l)` in a class built from one. A
+       brace list is written out as its elements, and does not come here. */
+    vector(const initializer_list<T> &__named_list) {
+        unsigned long __v_i;
+        items = 0;
+        count = 0;
+        room = 0;
+        reserve(__named_list.__count);
+        __v_i = 0;
+        if (__py2bin_attempt) {
+            while (__v_i < __named_list.__count) { push_back(__named_list.__first[__v_i]); __v_i = __v_i + 1; }
+        } else {
+            __destroy_all();
+            free(items);
+        }
+    }
     vector(unsigned long __v_many) {
         unsigned long __v_i;
         items = 0;
@@ -45707,7 +55301,12 @@ public:
         room = 0;
         if (__v_many > 0) { items = (T *)malloc(sizeof(T) * __v_many); room = __v_many; }
         __v_i = 0;
-        while (__v_i < __v_many) { __py2bin_default_into(&items[__v_i]); __v_i = __v_i + 1; }
+        if (__py2bin_attempt) {
+            while (__v_i < __v_many) { __py2bin_default_into(&items[__v_i]); __v_i = __v_i + 1; }
+        } else {
+            while (__v_i > 0) { __v_i = __v_i - 1; items[__v_i].~T(); }
+            free(items);
+        }
         count = __v_many;
     }
     /* `vector<int> row(n, 7);` - n copies of one value. */
@@ -45718,7 +55317,12 @@ public:
         room = 0;
         if (__v_many > 0) { items = (T *)malloc(sizeof(T) * __v_many); room = __v_many; }
         __v_i = 0;
-        while (__v_i < __v_many) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+        if (__py2bin_attempt) {
+            while (__v_i < __v_many) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+        } else {
+            while (__v_i > 0) { __v_i = __v_i - 1; items[__v_i].~T(); }
+            free(items);
+        }
         count = __v_many;
     }
     /* A copy is a vector of its own: storage of its own, exactly as much as
@@ -45735,11 +55339,33 @@ public:
             room = __v_other.count;
         }
         __v_i = 0;
-        while (__v_i < __v_other.count) {
-            __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
-            __v_i = __v_i + 1;
+        if (__py2bin_attempt) {
+            while (__v_i < __v_other.count) {
+                __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
+                __v_i = __v_i + 1;
+            }
+        } else {
+            while (__v_i > 0) { __v_i = __v_i - 1; items[__v_i].~T(); }
+            free(items);
         }
         count = __v_other.count;
+    }
+    /* Moved, a vector is handed the storage and leaves nothing behind: no
+       element is touched. */
+    void __py2bin_move_from(vector &__v_other) {
+        items = __v_other.items;
+        count = __v_other.count;
+        room = __v_other.room;
+        __v_other.items = 0;
+        __v_other.count = 0;
+        __v_other.room = 0;
+    }
+    vector &__py2bin_move_over(vector &__v_other) {
+        if (this == &__v_other) { return *this; }
+        __destroy_all();
+        free(items);
+        __py2bin_move_from(__v_other);
+        return *this;
     }
     /* Assigned, the elements that are already here are assigned to, the rest
        built or taken apart - unless there is not room, in which case all of
@@ -45753,18 +55379,27 @@ public:
             items = (T *)malloc(sizeof(T) * __v_other.count);
             room = __v_other.count;
             __v_i = 0;
-            while (__v_i < __v_other.count) {
-                __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
-                __v_i = __v_i + 1;
+            if (__py2bin_attempt) {
+                while (__v_i < __v_other.count) {
+                    __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
+                    __v_i = __v_i + 1;
+                }
+            } else {
+                count = __v_i;
             }
             count = __v_other.count;
             return *this;
         }
         __v_i = 0;
         while (__v_i < count && __v_i < __v_other.count) { items[__v_i] = __v_other.items[__v_i]; __v_i = __v_i + 1; }
-        while (__v_i < __v_other.count) {
-            __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
-            __v_i = __v_i + 1;
+        if (__py2bin_attempt) {
+            while (__v_i < __v_other.count) {
+                __py2bin_copy_into(&items[__v_i], &__v_other.items[__v_i]);
+                __v_i = __v_i + 1;
+            }
+        } else {
+            /* What was built is the vector's: libc++ keeps it. */
+            if (__v_i > count) { count = __v_i; }
         }
         while (count > __v_other.count) { count = count - 1; items[count].~T(); }
         count = __v_other.count;
@@ -45787,12 +55422,20 @@ public:
         if (__v_twice > __v_want) { return __v_twice; }
         return __v_want;
     }
-    /* What is here, moved into new storage: each element copied in order,
-       then each taken apart, then the old storage given back. */
+    /* What is here, moved into new storage: each element built there in
+       order, then each taken apart, then the old storage given back. Built
+       by its move where that is one that cannot throw, or the only one it
+       has, and by its copy otherwise - which is C++'s rule, so that a copy
+       that throws half way leaves the vector as it was. The new storage is
+       the caller's to give back then: it may hold more than what is here. */
     void __relocate(T *__v_fresh) {
         unsigned long __v_i;
         __v_i = 0;
-        while (__v_i < count) { __py2bin_copy_into(&__v_fresh[__v_i], &items[__v_i]); __v_i = __v_i + 1; }
+        if (__py2bin_attempt) {
+            while (__v_i < count) { __py2bin_relocate_into(&__v_fresh[__v_i], &items[__v_i]); __v_i = __v_i + 1; }
+        } else {
+            while (__v_i > 0) { __v_i = __v_i - 1; __v_fresh[__v_i].~T(); }
+        }
         __v_i = 0;
         while (__v_i < count) { items[__v_i].~T(); __v_i = __v_i + 1; }
         free(items);
@@ -45802,7 +55445,7 @@ public:
         T *__v_fresh;
         if (__v_want <= room) { return; }
         __v_fresh = (T *)malloc(sizeof(T) * __v_want);
-        __relocate(__v_fresh);
+        if (__py2bin_attempt) { __relocate(__v_fresh); } else { free(__v_fresh); }
         room = __v_want;
     }
     /* Taken by reference, as C++ takes it. Where the vector has to grow, the
@@ -45815,11 +55458,27 @@ public:
         if (count == room) {
             __v_want = __grown(count + 1);
             __v_fresh = (T *)malloc(sizeof(T) * __v_want);
-            __py2bin_copy_into(&__v_fresh[count], &__v_value);
-            __relocate(__v_fresh);
+            if (__py2bin_attempt) { __py2bin_copy_into(&__v_fresh[count], &__v_value); } else { free(__v_fresh); }
+            if (__py2bin_attempt) { __relocate(__v_fresh); } else { __v_fresh[count].~T(); free(__v_fresh); }
             room = __v_want;
         } else {
             __py2bin_copy_into(&items[count], &__v_value);
+        }
+        count = count + 1;
+    }
+    /* The same given an object to take from: one `std::move` was asked for,
+       or a temporary. */
+    void __taking_push_back(T &__v_value) {
+        T *__v_fresh;
+        unsigned long __v_want;
+        if (count == room) {
+            __v_want = __grown(count + 1);
+            __v_fresh = (T *)malloc(sizeof(T) * __v_want);
+            if (__py2bin_attempt) { __py2bin_move_into(&__v_fresh[count], &__v_value); } else { free(__v_fresh); }
+            if (__py2bin_attempt) { __relocate(__v_fresh); } else { __v_fresh[count].~T(); free(__v_fresh); }
+            room = __v_want;
+        } else {
+            __py2bin_move_into(&items[count], &__v_value);
         }
         count = count + 1;
     }
@@ -45834,8 +55493,8 @@ public:
         if (count == room) {
             __v_want = __grown(count + 1);
             __v_fresh = (T *)malloc(sizeof(T) * __v_want);
-            new ((void *)(&__v_fresh[count])) T(__args...);
-            __relocate(__v_fresh);
+            if (__py2bin_attempt) { new ((void *)(&__v_fresh[count])) T(__args...); } else { free(__v_fresh); }
+            if (__py2bin_attempt) { __relocate(__v_fresh); } else { __v_fresh[count].~T(); free(__v_fresh); }
             room = __v_want;
         } else {
             new ((void *)(&items[count])) T(__args...);
@@ -45847,7 +55506,7 @@ public:
     template<typename... __A>
     T *emplace(T *__v_where, __A... __args) {
         T __v_made = T(__args...);
-        return __insert_one(__v_where, __v_made);
+        return __taking_insert(__v_where, __v_made);
     }
     void pop_back() { if (count > 0) { count = count - 1; items[count].~T(); } }
     /* Smaller: the elements past the new end are taken apart, last first.
@@ -45865,12 +55524,21 @@ public:
             __v_grown = __grown(__v_want);
             __v_fresh = (T *)malloc(sizeof(T) * __v_grown);
             __v_i = count;
-            while (__v_i < __v_want) { __py2bin_default_into(&__v_fresh[__v_i]); __v_i = __v_i + 1; }
-            __relocate(__v_fresh);
+            if (__py2bin_attempt) {
+                while (__v_i < __v_want) { __py2bin_default_into(&__v_fresh[__v_i]); __v_i = __v_i + 1; }
+                __relocate(__v_fresh);
+            } else {
+                while (__v_i > count) { __v_i = __v_i - 1; __v_fresh[__v_i].~T(); }
+                free(__v_fresh);
+            }
             room = __v_grown;
         } else {
             __v_i = count;
-            while (__v_i < __v_want) { __py2bin_default_into(&items[__v_i]); __v_i = __v_i + 1; }
+            if (__py2bin_attempt) {
+                while (__v_i < __v_want) { __py2bin_default_into(&items[__v_i]); __v_i = __v_i + 1; }
+            } else {
+                count = __v_i;
+            }
         }
         count = __v_want;
     }
@@ -45886,12 +55554,21 @@ public:
             __v_grown = __grown(__v_want);
             __v_fresh = (T *)malloc(sizeof(T) * __v_grown);
             __v_i = count;
-            while (__v_i < __v_want) { __py2bin_copy_into(&__v_fresh[__v_i], &__v_value); __v_i = __v_i + 1; }
-            __relocate(__v_fresh);
+            if (__py2bin_attempt) {
+                while (__v_i < __v_want) { __py2bin_copy_into(&__v_fresh[__v_i], &__v_value); __v_i = __v_i + 1; }
+                __relocate(__v_fresh);
+            } else {
+                while (__v_i > count) { __v_i = __v_i - 1; __v_fresh[__v_i].~T(); }
+                free(__v_fresh);
+            }
             room = __v_grown;
         } else {
             __v_i = count;
-            while (__v_i < __v_want) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+            if (__py2bin_attempt) {
+                while (__v_i < __v_want) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+            } else {
+                count = __v_i;
+            }
         }
         count = __v_want;
     }
@@ -45901,7 +55578,7 @@ public:
         if (count == room) { return; }
         __v_fresh = 0;
         if (count > 0) { __v_fresh = (T *)malloc(sizeof(T) * count); }
-        __relocate(__v_fresh);
+        if (__py2bin_attempt) { __relocate(__v_fresh); } else { free(__v_fresh); }
         room = count;
     }
     T &at(unsigned long __v_i) {
@@ -45920,12 +55597,12 @@ public:
     T *data() { return items; }
     unsigned long capacity() { return room; }
     /* `erase` is written against the pointer an iterator is here: everything
-       after the hole is assigned down one, and the last element, a copy of
-       the one before it now, is taken apart. */
+       after the hole is moved down one, and the last element, which the one
+       before it was moved from, is taken apart. */
     T *erase(T *__v_where) {
         unsigned long __v_at;
         __v_at = (unsigned long)(__v_where - items);
-        while (__v_at + 1 < count) { items[__v_at] = items[__v_at + 1]; __v_at = __v_at + 1; }
+        while (__v_at + 1 < count) { __py2bin_assign_by_move(&items[__v_at], &items[__v_at + 1]); __v_at = __v_at + 1; }
         if (count > 0) { count = count - 1; items[count].~T(); }
         return __v_where;
     }
@@ -45935,7 +55612,7 @@ public:
         __v_from = (unsigned long)(__v_first - items);
         __v_to = (unsigned long)(__v_last - items);
         if (__v_from == __v_to) { return __v_first; }
-        while (__v_to < count) { items[__v_from] = items[__v_to]; __v_from = __v_from + 1; __v_to = __v_to + 1; }
+        while (__v_to < count) { __py2bin_assign_by_move(&items[__v_from], &items[__v_to]); __v_from = __v_from + 1; __v_to = __v_to + 1; }
         while (count > __v_from) { count = count - 1; items[count].~T(); }
         return __v_first;
     }
@@ -45958,28 +55635,96 @@ public:
         if (count < room) {
             if (__v_at == count) {
                 __py2bin_copy_into(&items[count], &__v_value);
+                count = count + 1;
             } else {
                 __v_source = &__v_value;
                 if (__v_source >= items + __v_at && __v_source < items + count) {
                     __v_source = __v_source + 1;
                 }
-                __py2bin_copy_into(&items[count], &items[count - 1]);
+                __py2bin_move_into(&items[count], &items[count - 1]);
                 __v_j = count - 1;
-                while (__v_j > __v_at) { items[__v_j] = items[__v_j - 1]; __v_j = __v_j - 1; }
+                /* Counted as soon as it is built: what follows may throw. */
+                count = count + 1;
+                while (__v_j > __v_at) { __py2bin_assign_by_move(&items[__v_j], &items[__v_j - 1]); __v_j = __v_j - 1; }
                 items[__v_at] = *__v_source;
             }
-            count = count + 1;
             return items + __v_at;
         }
         __v_want = __grown(count + 1);
         __v_fresh = (T *)malloc(sizeof(T) * __v_want);
-        __py2bin_copy_into(&__v_fresh[__v_at], &__v_value);
+        if (__py2bin_attempt) { __py2bin_copy_into(&__v_fresh[__v_at], &__v_value); } else { free(__v_fresh); }
         __v_j = __v_at;
-        while (__v_j < count) { __py2bin_copy_into(&__v_fresh[__v_j + 1], &items[__v_j]); __v_j = __v_j + 1; }
+        if (__py2bin_attempt) {
+            while (__v_j < count) { __py2bin_relocate_into(&__v_fresh[__v_j + 1], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > __v_at) { __v_fresh[__v_j].~T(); __v_j = __v_j - 1; }
+            __v_fresh[__v_at].~T();
+            free(__v_fresh);
+        }
         __v_j = __v_at;
         while (__v_j < count) { items[__v_j].~T(); __v_j = __v_j + 1; }
         __v_j = 0;
-        while (__v_j < __v_at) { __py2bin_copy_into(&__v_fresh[__v_j], &items[__v_j]); __v_j = __v_j + 1; }
+        if (__py2bin_attempt) {
+            while (__v_j < __v_at) { __py2bin_relocate_into(&__v_fresh[__v_j], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > 0) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            __v_j = count + 1;
+            while (__v_j > __v_at) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            free(__v_fresh);
+            count = __v_at;
+        }
+        __v_j = 0;
+        while (__v_j < __v_at) { items[__v_j].~T(); __v_j = __v_j + 1; }
+        free(items);
+        items = __v_fresh;
+        room = __v_want;
+        count = count + 1;
+        return items + __v_at;
+    }
+    /* And given one to take from. */
+    T *__taking_insert(T *__v_where, T &__v_value) {
+        unsigned long __v_at;
+        unsigned long __v_j;
+        unsigned long __v_want;
+        T *__v_fresh;
+        __v_at = (unsigned long)(__v_where - items);
+        if (count < room) {
+            if (__v_at == count) {
+                __py2bin_move_into(&items[count], &__v_value);
+                count = count + 1;
+            } else {
+                __py2bin_move_into(&items[count], &items[count - 1]);
+                __v_j = count - 1;
+                /* Counted as soon as it is built: what follows may throw. */
+                count = count + 1;
+                while (__v_j > __v_at) { __py2bin_assign_by_move(&items[__v_j], &items[__v_j - 1]); __v_j = __v_j - 1; }
+                __py2bin_assign_by_move(&items[__v_at], &__v_value);
+            }
+            return items + __v_at;
+        }
+        __v_want = __grown(count + 1);
+        __v_fresh = (T *)malloc(sizeof(T) * __v_want);
+        if (__py2bin_attempt) { __py2bin_move_into(&__v_fresh[__v_at], &__v_value); } else { free(__v_fresh); }
+        __v_j = __v_at;
+        if (__py2bin_attempt) {
+            while (__v_j < count) { __py2bin_relocate_into(&__v_fresh[__v_j + 1], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > __v_at) { __v_fresh[__v_j].~T(); __v_j = __v_j - 1; }
+            __v_fresh[__v_at].~T();
+            free(__v_fresh);
+        }
+        __v_j = __v_at;
+        while (__v_j < count) { items[__v_j].~T(); __v_j = __v_j + 1; }
+        __v_j = 0;
+        if (__py2bin_attempt) {
+            while (__v_j < __v_at) { __py2bin_relocate_into(&__v_fresh[__v_j], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > 0) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            __v_j = count + 1;
+            while (__v_j > __v_at) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            free(__v_fresh);
+            count = __v_at;
+        }
         __v_j = 0;
         while (__v_j < __v_at) { items[__v_j].~T(); __v_j = __v_j + 1; }
         free(items);
@@ -46007,12 +55752,92 @@ public:
         }
         return items + __v_start;
     }
+    /* A list put in at a position. With the room there, what follows the
+       place is moved up - built where nothing stood, assigned where
+       something did - and the list written over what is left; without it,
+       the list is built in new storage first. libc++'s order, both ways. */
+    T *insert(T *__v_where, const initializer_list<T> &__v_list) {
+        unsigned long __v_at = (unsigned long)(__v_where - items);
+        unsigned long __v_many = __v_list.__count;
+        unsigned long __v_was = count;
+        unsigned long __v_after = count - __v_at;
+        unsigned long __v_over;
+        unsigned long __v_j;
+        unsigned long __v_want;
+        T *__v_fresh;
+        if (__v_many == 0) { return items + __v_at; }
+        if (count + __v_many <= room) {
+            __v_over = __v_many;
+            if (__v_many > __v_after) {
+                __v_over = __v_after;
+                __v_j = __v_after;
+                while (__v_j < __v_many) { __py2bin_copy_into(&items[count], &__v_list.__first[__v_j]); count = count + 1; __v_j = __v_j + 1; }
+            }
+            if (__v_over == 0) { return items + __v_at; }
+            __v_j = count - __v_many;
+            while (__v_j < __v_was) { __py2bin_move_into(&items[count], &items[__v_j]); count = count + 1; __v_j = __v_j + 1; }
+            __v_j = __v_was;
+            while (__v_j > __v_at + __v_many) { __v_j = __v_j - 1; __py2bin_assign_by_move(&items[__v_j], &items[__v_j - __v_many]); }
+            __v_j = 0;
+            while (__v_j < __v_over) { items[__v_at + __v_j] = __v_list.__first[__v_j]; __v_j = __v_j + 1; }
+            return items + __v_at;
+        }
+        __v_want = __grown(count + __v_many);
+        __v_fresh = (T *)malloc(sizeof(T) * __v_want);
+        __v_j = 0;
+        if (__py2bin_attempt) {
+            while (__v_j < __v_many) { __py2bin_copy_into(&__v_fresh[__v_at + __v_j], &__v_list.__first[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > 0) { __v_j = __v_j - 1; __v_fresh[__v_at + __v_j].~T(); }
+            free(__v_fresh);
+        }
+        __v_j = __v_at;
+        if (__py2bin_attempt) {
+            while (__v_j < count) { __py2bin_relocate_into(&__v_fresh[__v_j + __v_many], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            __v_j = __v_j + __v_many;
+            while (__v_j > __v_at) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            free(__v_fresh);
+        }
+        __v_j = __v_at;
+        while (__v_j < count) { items[__v_j].~T(); __v_j = __v_j + 1; }
+        __v_j = 0;
+        if (__py2bin_attempt) {
+            while (__v_j < __v_at) { __py2bin_relocate_into(&__v_fresh[__v_j], &items[__v_j]); __v_j = __v_j + 1; }
+        } else {
+            while (__v_j > 0) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            __v_j = count + __v_many;
+            while (__v_j > __v_at) { __v_j = __v_j - 1; __v_fresh[__v_j].~T(); }
+            free(__v_fresh);
+            count = __v_at;
+        }
+        __v_j = 0;
+        while (__v_j < __v_at) { items[__v_j].~T(); __v_j = __v_j + 1; }
+        free(items);
+        items = __v_fresh;
+        room = __v_want;
+        count = count + __v_many;
+        return items + __v_at;
+    }
     void assign(unsigned long __v_many, const T &__v_value) {
-        unsigned long __v_i;
-        __destroy_all();
-        reserve(__v_many);
-        __v_i = 0;
-        while (__v_i < __v_many) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+        unsigned long __v_i = 0;
+        /* libc++'s: with the room there, the elements it has are assigned
+           to, and the rest built or taken apart; without it, it starts over. */
+        if (__v_many > room) {
+            __destroy_all();
+            free(items);
+            items = 0; count = 0;
+            unsigned long __v_room = __grown(__v_many);
+            room = 0;
+            reserve(__v_room);
+        }
+        while (__v_i < count && __v_i < __v_many) { items[__v_i] = __v_value; __v_i = __v_i + 1; }
+        if (__py2bin_attempt) {
+            while (__v_i < __v_many) { __py2bin_copy_into(&items[__v_i], &__v_value); __v_i = __v_i + 1; }
+        } else {
+            if (__v_i > count) { count = __v_i; }
+        }
+        while (__v_i < count) { items[__v_i].~T(); __v_i = __v_i + 1; }
         count = __v_many;
     }
     /* Two of these exchange what they hold. It is how a program takes a
@@ -46318,7 +56143,7 @@ _STREAM_WRITES = r"""
     @NAME@ &operator<<(float __v) { return __floating((double)__v); }
     @NAME@ &operator<<(double __v) { return __floating(__v); }
     @NAME@ &operator<<(const char *__v) { return __padded(__v, __py2bin_text_length(__v), 0); }
-    @NAME@ &operator<<(string __v) { return __padded(__v.c_str(), (long)__v.size(), 0); }
+    @NAME@ &operator<<(string __kept_v) { return __padded(__kept_v.c_str(), (long)__kept_v.size(), 0); }
 """
 
 
@@ -46329,6 +56154,432 @@ def _writes(name: str) -> str:
 
 
 
+#: The reading side every stream class has, written once over the three things
+#: that differ: looking at the next character, taking it, and giving the last
+#: one back. The file and string streams each had a few readers of their own -
+#: no `short`, no `float`, no `long long`, a fraction added up a digit at a
+#: time - and an end of file that was seen before anything had met it.
+_STREAM_READS = r"""    /* What a read that skips nothing does first: a stream that has failed or
+       ended is not read from again until it is cleared. */
+    int __open_still() {
+        __count = 0;
+        if (__fail || __eof) { __fail = 1; return 0; }
+        return 1;
+    }
+    int peek() {
+        int __c;
+        if (!__open_still()) { return -1; }
+        __c = @PEEK@;
+        if (__c < 0) { __eof = 1; }
+        return __c;
+    }
+    int __space(int __c) {
+        return __c == ' ' || __c == '\t' || __c == '\n' || __c == '\r' || __c == 11 || __c == 12;
+    }
+    /* What every formatted read does first. */
+    int __ready() {
+        int __c;
+        if (__fail || __eof) { __fail = 1; return 0; }
+        if ((__flags & 4096) != 0) {
+            __c = @PEEK@;
+            while (__c >= 0 && __space(__c)) { @TAKE@; __c = @PEEK@; }
+        }
+        if (@PEEK@ < 0) { __eof = 1; __fail = 1; return 0; }
+        return 1;
+    }
+    int __digit(int __c, int __base) {
+        if (__c >= '0' && __c <= '9') { return __c - '0' < __base ? __c - '0' : -1; }
+        if (__base == 16 && __c >= 'a' && __c <= 'f') { return __c - 'a' + 10; }
+        if (__base == 16 && __c >= 'A' && __c <= 'F') { return __c - 'A' + 10; }
+        return -1;
+    }
+    /* A sign and the digits of the base the flags say. One when there were
+       digits, minus one when there were more than sixty-four bits hold,
+       zero when there were none. */
+    int __whole(unsigned long long *__magnitude, int *__negative) {
+        int __base = (__flags & 8) != 0 ? 16 : ((__flags & 16) != 0 ? 8 : 10);
+        int __c = @PEEK@;
+        int __digits = 0;
+        int __over = 0;
+        int __d;
+        unsigned long long __v = 0ULL;
+        *__negative = 0;
+        if (__c == '-' || __c == '+') {
+            *__negative = __c == '-';
+            @TAKE@;
+            __c = @PEEK@;
+        }
+        if (__base == 16 && __c == '0') {
+            @TAKE@;
+            __digits = 1;
+            __c = @PEEK@;
+            if (__c == 'x' || __c == 'X') { @TAKE@; __digits = 0; __c = @PEEK@; }
+        }
+        __d = __digit(__c, __base);
+        while (__d >= 0) {
+            if (__v > (18446744073709551615ULL - (unsigned long long)__d) / (unsigned long long)__base) {
+                __over = 1;
+            } else {
+                __v = __v * (unsigned long long)__base + (unsigned long long)__d;
+            }
+            __digits = __digits + 1;
+            @TAKE@;
+            __c = @PEEK@;
+            __d = __digit(__c, __base);
+        }
+        if (__c < 0) { __eof = 1; }
+        *__magnitude = __v;
+        if (__digits == 0) { return 0; }
+        return __over ? -1 : 1;
+    }
+    /* Into a signed type whose range is `low` to `high`. Past it, the read
+       fails and leaves the end of the range it went past. */
+    @NAME@ &__signed_into(long long *__into, long long __low, long long __high) {
+        unsigned long long __m;
+        int __negative;
+        int __got;
+        if (!__ready()) { return *this; }
+        __got = __whole(&__m, &__negative);
+        if (__got == 0) { __fail = 1; *__into = 0; return *this; }
+        if (__negative) {
+            if (__got < 0 || __m > (unsigned long long)(-(__low + 1)) + 1ULL) { __fail = 1; *__into = __low; return *this; }
+            *__into = (long long)(0ULL - __m);
+            return *this;
+        }
+        if (__got < 0 || __m > (unsigned long long)__high) { __fail = 1; *__into = __high; return *this; }
+        *__into = (long long)__m;
+        return *this;
+    }
+    /* Into an unsigned type that holds up to `high`. A minus sign is read
+       the way `strtoull` reads one - the value taken from zero - and C++
+       reads it so as well. */
+    @NAME@ &__unsigned_into(unsigned long long *__into, unsigned long long __high) {
+        unsigned long long __m;
+        int __negative;
+        int __got;
+        if (!__ready()) { return *this; }
+        __got = __whole(&__m, &__negative);
+        if (__got == 0) { __fail = 1; *__into = 0ULL; return *this; }
+        if (__negative) { __m = 0ULL - __m; }
+        if (__got < 0 || __m > __high) { __fail = 1; *__into = __high; return *this; }
+        *__into = __m;
+        return *this;
+    }
+    @NAME@ &__floating_into(double *__into) {
+        char __t[512];
+        long __n = 0;
+        int __digits = 0;
+        int __c;
+        if (!__ready()) { return *this; }
+        __c = @PEEK@;
+        if (__c == '-' || __c == '+') { __t[__n] = (char)__c; __n = __n + 1; @TAKE@; __c = @PEEK@; }
+        while (__c >= '0' && __c <= '9' && __n < 500) {
+            __t[__n] = (char)__c; __n = __n + 1; __digits = __digits + 1;
+            @TAKE@; __c = @PEEK@;
+        }
+        if (__c == '.' && __n < 500) {
+            __t[__n] = '.'; __n = __n + 1;
+            @TAKE@; __c = @PEEK@;
+            while (__c >= '0' && __c <= '9' && __n < 500) {
+                __t[__n] = (char)__c; __n = __n + 1; __digits = __digits + 1;
+                @TAKE@; __c = @PEEK@;
+            }
+        }
+        if (__digits > 0 && (__c == 'e' || __c == 'E') && __n < 500) {
+            __t[__n] = 'e'; __n = __n + 1;
+            @TAKE@; __c = @PEEK@;
+            if ((__c == '-' || __c == '+') && __n < 500) {
+                __t[__n] = (char)__c; __n = __n + 1;
+                @TAKE@; __c = @PEEK@;
+            }
+            while (__c >= '0' && __c <= '9' && __n < 500) {
+                __t[__n] = (char)__c; __n = __n + 1;
+                @TAKE@; __c = @PEEK@;
+            }
+        }
+        if (__c < 0) { __eof = 1; }
+        __t[__n] = 0;
+        if (__digits == 0) { __fail = 1; *__into = 0.0; return *this; }
+        *__into = strtod(__t, 0);
+        return *this;
+    }
+    @NAME@ &operator>>(short &__v) { long long __t = __v; __signed_into(&__t, -32768LL, 32767LL); __v = (short)__t; return *this; }
+    @NAME@ &operator>>(int &__v) { long long __t = __v; __signed_into(&__t, -2147483648LL, 2147483647LL); __v = (int)__t; return *this; }
+    @NAME@ &operator>>(long &__v) {
+        long long __t = __v;
+        if (sizeof(long) == 4) { __signed_into(&__t, -2147483648LL, 2147483647LL); }
+        else { __signed_into(&__t, -9223372036854775807LL - 1LL, 9223372036854775807LL); }
+        __v = (long)__t;
+        return *this;
+    }
+    @NAME@ &operator>>(long long &__v) { long long __t = __v; __signed_into(&__t, -9223372036854775807LL - 1LL, 9223372036854775807LL); __v = __t; return *this; }
+    @NAME@ &operator>>(unsigned short &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 65535ULL); __v = (unsigned short)__t; return *this; }
+    @NAME@ &operator>>(unsigned int &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 4294967295ULL); __v = (unsigned int)__t; return *this; }
+    @NAME@ &operator>>(unsigned long &__v) {
+        unsigned long long __t = __v;
+        __unsigned_into(&__t, sizeof(long) == 4 ? 4294967295ULL : 18446744073709551615ULL);
+        __v = (unsigned long)__t;
+        return *this;
+    }
+    @NAME@ &operator>>(unsigned long long &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 18446744073709551615ULL); __v = __t; return *this; }
+    @NAME@ &operator>>(double &__v) { double __t = __v; __floating_into(&__t); __v = __t; return *this; }
+    @NAME@ &operator>>(float &__v) { double __t = __v; __floating_into(&__t); __v = (float)__t; return *this; }
+    @NAME@ &operator>>(bool &__v) {
+        unsigned long long __m;
+        int __negative;
+        int __got;
+        if (!__ready()) { return *this; }
+        __got = __whole(&__m, &__negative);
+        if (__got == 0) { __fail = 1; __v = 0; return *this; }
+        if (__got < 0 || __negative || __m > 1ULL) { __fail = 1; __v = 1; return *this; }
+        __v = __m == 1ULL;
+        return *this;
+    }
+    @NAME@ &operator>>(char &__v) {
+        if (!__ready()) { return *this; }
+        __v = (char)@TAKE@;
+        return *this;
+    }
+    /* A word: everything up to the next space, or `width` characters of it
+       where a width was given for this read - which then goes. */
+    @NAME@ &operator>>(string &__v) {
+        long __limit;
+        int __c;
+        if (!__ready()) { return *this; }
+        __v.clear();
+        __limit = __width > 0 ? (long)__width : -1L;
+        __width = 0;
+        __c = @PEEK@;
+        while (__c >= 0 && !__space(__c) && __limit != 0) {
+            __v.push_back((char)__c);
+            @TAKE@;
+            __c = @PEEK@;
+            if (__limit > 0) { __limit = __limit - 1; }
+        }
+        if (__c < 0) { __eof = 1; }
+        return *this;
+    }
+    @NAME@ &operator>>(__manip __v) { __flags = (__flags & ~__v.__mask) | __v.__on; return *this; }
+    @NAME@ &operator>>(__setw __v) { __width = __v.__n; return *this; }
+    @NAME@ &operator>>(__ws __v) {
+        int __c = @PEEK@;
+        while (__c >= 0 && __space(__c)) { @TAKE@; __c = @PEEK@; }
+        if (__c < 0) { __eof = 1; }
+        return *this;
+    }
+    int get() {
+        int __c;
+        if (!__open_still()) { return -1; }
+        __c = @TAKE@;
+        if (__c < 0) { __eof = 1; __fail = 1; return -1; }
+        __count = 1;
+        return __c;
+    }
+    @NAME@ &get(char &__c) {
+        int __got = get();
+        if (__got >= 0) { __c = (char)__got; }
+        return *this;
+    }
+    @NAME@ &unget() {
+        __eof = 0;
+        __count = 0;
+        if (__fail || !@BACK@) { __fail = 1; }
+        return *this;
+    }
+    @NAME@ &putback(char __c) { return unget(); }
+    @NAME@ &ignore() { return ignore(1L, -1); }
+    @NAME@ &ignore(long __n) { return ignore(__n, -1); }
+    /* As many as `n`, or up to and past `delim`. The largest `streamsize`
+       is no limit at all, which is how a program asks for the rest of a
+       line. */
+    @NAME@ &ignore(long __n, int __delim) {
+        int __c;
+        int __endless = __n >= (sizeof(long) == 4 ? 2147483647L : 9223372036854775807L);
+        if (!__open_still()) { return *this; }
+        while (__endless || __n > 0) {
+            __c = @TAKE@;
+            if (__c < 0) { __eof = 1; break; }
+            __count = __count + 1;
+            if (__c == __delim) { break; }
+            if (!__endless) { __n = __n - 1; }
+        }
+        return *this;
+    }
+    @NAME@ &read(char *__s, long __n) {
+        int __c;
+        if (!__open_still()) { return *this; }
+        while (__count < __n) {
+            __c = @TAKE@;
+            if (__c < 0) { __eof = 1; __fail = 1; break; }
+            __s[__count] = (char)__c;
+            __count = __count + 1;
+        }
+        return *this;
+    }
+    long gcount() { return __count; }
+    @NAME@ &getline(char *__s, long __n) { return getline(__s, __n, '\n'); }
+    /* Into a buffer of `n`, the line up to `delim` and not it - and a line
+       that does not fit is a failure, with as much of it as fits kept. */
+    @NAME@ &getline(char *__s, long __n, char __delim) {
+        int __c;
+        long __at = 0;
+        __count = 0;
+        if (__fail || __eof) { __fail = 1; if (__n > 0) { __s[0] = 0; } return *this; }
+        while (1) {
+            __c = @PEEK@;
+            if (__c < 0) { __eof = 1; if (__count == 0) { __fail = 1; } break; }
+            if (__c == (int)(unsigned char)__delim) { @TAKE@; __count = __count + 1; break; }
+            if (__at + 1 >= __n) { __fail = 1; break; }
+            __s[__at] = (char)__c;
+            __at = __at + 1;
+            __count = __count + 1;
+            @TAKE@;
+        }
+        if (__n > 0) { __s[__at] = 0; }
+        return *this;
+    }
+    /* As `getline` reads a line: nothing at all, the string left as it
+       was, where the stream had already failed or ended. */
+    int __line(string &__written, char __stop) {
+        int __c;
+        __count = 0;
+        if (__fail || __eof) { __fail = 1; return 0; }
+        __written.clear();
+        __c = @TAKE@;
+        if (__c < 0) { __eof = 1; __fail = 1; return 0; }
+        while (__c >= 0 && __c != (int)(unsigned char)__stop) {
+            __written.push_back((char)__c);
+            __count = __count + 1;
+            __c = @TAKE@;
+        }
+        if (__c < 0) { __eof = 1; } else { __count = __count + 1; }
+        return 1;
+    }
+    int eof() { return __eof; }
+    int fail() { return __fail; }
+    int bad() { return 0; }
+    int good() { return !__eof && !__fail; }
+    void clear() { __eof = 0; __fail = 0; }
+    explicit operator bool() { return __fail == 0; }
+    int operator!() { return __fail != 0; }
+"""
+
+#: The format state of a stream that only reads; `_STREAM_WRITES` has its own.
+_STREAM_FLAGS = r"""    int flags() { return __flags; }
+    int flags(int __f) { int __was = __flags; __flags = __f; return __was; }
+    int setf(int __f) { int __was = __flags; __flags = __flags | __f; return __was; }
+    int setf(int __f, int __mask) { int __was = __flags; __flags = (__flags & ~__mask) | (__f & __mask); return __was; }
+    void unsetf(int __mask) { __flags = __flags & ~__mask; }
+"""
+
+
+def _reads(name: str, peek: str, take: str, back: str) -> str:
+    """The reading side, for the class called `name`."""
+
+    return (
+        _STREAM_READS.replace("@NAME@", name)
+        .replace("@PEEK@", peek)
+        .replace("@TAKE@", take)
+        .replace("@BACK@", back)
+    )
+
+
+#: What a file stream of any kind is made of: the handle, what was read ahead
+#: of the program, and the place in the file with that taken off. A place is a
+#: `long long`: a `long` has four bytes on Windows.
+_FILE_STATE = r"""
+    long long __handle = -1;
+    int __eof = 0;
+    int __fail = 0;
+    long __count = 0;
+    int __text = 0;
+    int __last = 0;
+    int __at = 0;
+    int __end = 0;
+    char __buf[513];
+    int __file_way(int mode) {
+        if ((mode & 1) == 0) { return (mode & 8) != 0 ? 5 : ((mode & 2) != 0 ? 1 : 0); }
+        if ((mode & 8) != 0) { return 4; }
+        if ((mode & 2) == 0) { return 0; }
+        return (mode & 16) != 0 ? 3 : 2;
+    }
+    void __begin(const char *where, int way, int mode) {
+        __shut();
+        __eof = 0; __at = 0; __end = 0;
+        __handle = __py2bin_file_open(where, way == 5 ? 1 : way, way == 5);
+        __fail = __handle < 0;
+        __text = __py2bin_file_is_text(mode & 4);
+        __last = way == 4;
+        if (__handle >= 0 && (mode & 32) != 0) { __py2bin_file_seek(__handle, 0, 2); }
+    }
+    void __shut() { if (__handle >= 0) { __py2bin_file_close(__handle); __handle = -1; } }
+    int is_open() { return __handle >= 0; }
+    void close() { if (__handle >= 0) { __shut(); } else { __fail = 1; } }
+    void __move(long long offset, int whence) {
+        if (__fail) { return; }
+        if (whence == 1) { offset = offset - (long long)(__end - __at); }
+        __at = 0; __end = 0;
+        if (__handle < 0 || __py2bin_file_seek(__handle, offset, whence) < 0) { __fail = 1; }
+    }
+    long long __place() {
+        if (__fail || __handle < 0) { return -1; }
+        return __py2bin_file_seek(__handle, 0, 1) - (long long)(__end - __at);
+    }
+    void __put_out(const char *data, long count) {
+        if (__fail || __handle < 0) { __fail = 1; return; }
+        if (__last) { __py2bin_file_seek(__handle, 0, 2); }
+        else if (__at < __end) { __py2bin_file_seek(__handle, (long long)(__at - __end), 1); }
+        __at = 0; __end = 0;
+        if (__py2bin_file_write(__handle, data, count) != count) { __fail = 1; }
+    }
+"""
+
+#: Reading one, on top of that. A file opened as text on Windows has its
+#: `\\r\\n` read as `\\n`; a file opened as binary, or on any other system, is
+#: read as it is.
+_FILE_READS = r"""
+    int __fill() {
+        long long n;
+        if (__handle < 0) { return 0; }
+        if (__end > 0) { __buf[0] = __buf[__end - 1]; __at = 1; __end = 1; }
+        n = __py2bin_file_read(__handle, __buf + 1, 512);
+        if (n <= 0) { return 0; }
+        __at = 1; __end = 1 + (int)n;
+        return 1;
+    }
+    int __ahead() {
+        int c;
+        if (__at >= __end) { if (!__fill()) { return -1; } }
+        c = (int)(unsigned char)__buf[__at];
+        if (c == '\r' && __text) {
+            __at = __at + 1;
+            if (__at >= __end) { if (!__fill()) { __at = __at - 1; return c; } }
+            if (__buf[__at] == '\n') { return '\n'; }
+            __at = __at - 1;
+        }
+        return c;
+    }
+    int __next() { int c; c = __ahead(); if (c >= 0) { __at = __at + 1; } return c; }
+    int __return_one() { if (__at <= 0) { return 0; } __at = __at - 1; return 1; }
+"""
+
+
+def _opens(name: str, mode: str) -> str:
+    """Every way a file stream is given a file, for the class called `name`."""
+
+    lines = [f"    {name}() {{ }}\n", f"    ~{name}() {{ __shut(); }}\n"]
+    for given, text in (
+        ("const char *where", "where"),
+        ("string where", "where.c_str()"),
+        ("path where", "where.c_str()"),
+    ):
+        lines.append(f"    {name}({given}) {{ __start({text}, {mode}); }}\n")
+        lines.append(f"    {name}({given}, int mode) {{ __start({text}, mode); }}\n")
+        lines.append(f"    void open({given}) {{ __start({text}, {mode}); }}\n")
+        lines.append(f"    void open({given}, int mode) {{ __start({text}, mode); }}\n")
+    return "".join(lines)
+
+
 _FSTREAM_HEADER = r"""
 #include <stdio.h>
 #include <string>
@@ -46336,262 +56587,45 @@ _FSTREAM_HEADER = r"""
 #include <filesystem>
 #include <__py2bin_ios>
 namespace std {
-/* A file read as a stream, over the file helpers <filesystem> brought in:
-   py2bin's string holds 255 characters, and a file read into one would
-   have been cut there without a word. Read a block at a time into a buffer
-   and handed out a character at a time; a line longer than the string
-   holds is cut at 255, which is what `getline` into py2bin's string does
-   everywhere. */
+/* A file read as a stream, over the file helpers <filesystem> brought in: a
+   block at a time into a buffer, handed out a character at a time. The place
+   in front of the block keeps the last character of the one before, so the
+   character just taken can always be given back. */
 class ifstream {
 public:
-    long long __handle;
-    int failed;
-    long __got;
-    char __buf[512];
-    int __at;
-    int __end;
-    void __start(const char *where) {
-        __handle = __py2bin_file_open(where, 0, 0);
-        failed = __handle < 0;
-        __got = 0; __at = 0; __end = 0;
-    }
-    ifstream() { __handle = -1; failed = 1; __got = 0; __at = 0; __end = 0; }
-    ifstream(const char *where) { __start(where); }
-    ifstream(const char *where, int mode) { __start(where); }
-    ifstream(string where) { __start(where.c_str()); }
-    ifstream(string where, int mode) { __start(where.c_str()); }
-    ifstream(path where) { __start(where.c_str()); }
-    ifstream(path where, int mode) { __start(where.c_str()); }
-    ~ifstream() { close(); }
-    void open(const char *where) { close(); __start(where); }
-    void open(const char *where, int mode) { close(); __start(where); }
-    void open(string where) { close(); __start(where.c_str()); }
-    void open(string where, int mode) { close(); __start(where.c_str()); }
-    int is_open() { return __handle >= 0; }
-    void close() { if (__handle >= 0) { __py2bin_file_close(__handle); __handle = -1; } }
-    int good() { return failed == 0 && __handle >= 0; }
-    int fail() { return failed != 0; }
-    int bad() { return failed != 0; }
-    operator bool() { return failed == 0 && __handle >= 0; }
-    int operator!() { return failed != 0 || __handle < 0; }
-    void clear() { failed = 0; }
-    int __fill() {
-        long n;
-        if (__handle < 0) { return 0; }
-        n = __py2bin_file_read(__handle, __buf, 512);
-        if (n <= 0) { __at = 0; __end = 0; return 0; }
-        __end = (int)n; __at = 0;
-        return 1;
-    }
-    int __get() {
-        int c;
-        if (__at >= __end) { if (!__fill()) { return -1; } }
-        c = (int)(unsigned char)__buf[__at];
-        __at = __at + 1;
-        return c;
-    }
-    void __unget() { if (__at > 0) { __at = __at - 1; } }
-    int __spacing(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-    /* Numbers read by hand, as the string streams read them: py2bin's C
-       library has no atoi or atof. */
-    long __to_long(string &w) {
-        long got;
-        int i;
-        int negative;
-        got = 0; i = 0; negative = 0;
-        if (w.size() > 0 && (w.at(0) == '-' || w.at(0) == '+')) { negative = w.at(0) == '-'; i = 1; }
-        while (i < w.size() && w.at(i) >= '0' && w.at(i) <= '9') { got = got * 10 + (long)(w.at(i) - '0'); i = i + 1; }
-        return negative ? -got : got;
-    }
-    double __to_double(string &w) {
-        double got;
-        double scale;
-        int i;
-        int negative;
-        int exponent;
-        int exponent_negative;
-        got = 0.0; scale = 0.1; i = 0; negative = 0;
-        if (w.size() > 0 && (w.at(0) == '-' || w.at(0) == '+')) { negative = w.at(0) == '-'; i = 1; }
-        while (i < w.size() && w.at(i) >= '0' && w.at(i) <= '9') { got = got * 10.0 + (double)(w.at(i) - '0'); i = i + 1; }
-        if (i < w.size() && w.at(i) == '.') {
-            i = i + 1;
-            while (i < w.size() && w.at(i) >= '0' && w.at(i) <= '9') { got = got + (double)(w.at(i) - '0') * scale; scale = scale * 0.1; i = i + 1; }
-        }
-        if (i < w.size() && (w.at(i) == 'e' || w.at(i) == 'E')) {
-            i = i + 1; exponent = 0; exponent_negative = 0;
-            if (i < w.size() && (w.at(i) == '-' || w.at(i) == '+')) { exponent_negative = w.at(i) == '-'; i = i + 1; }
-            while (i < w.size() && w.at(i) >= '0' && w.at(i) <= '9') { exponent = exponent * 10 + (w.at(i) - '0'); i = i + 1; }
-            while (exponent > 0) { got = exponent_negative ? got / 10.0 : got * 10.0; exponent = exponent - 1; }
-        }
-        return negative ? -got : got;
-    }
-    void __skip() {
-        int c;
-        c = __get();
-        while (c >= 0 && __spacing(c)) { c = __get(); }
-        if (c >= 0) { __unget(); }
-    }
-    int get() { int c; c = __get(); if (c < 0) { failed = 1; return EOF; } return c; }
-    int peek() { int c; c = __get(); if (c < 0) { return EOF; } __unget(); return c; }
-    int eof() { int c; c = __get(); if (c < 0) { return 1; } __unget(); return 0; }
-    ifstream &read(char *into, long count) {
-        long done;
-        long n;
-        done = 0;
-        while (done < count) {
-            if (__at >= __end) { if (!__fill()) { break; } }
-            n = __end - __at;
-            if (n > count - done) { n = count - done; }
-            while (n > 0) { into[done] = __buf[__at]; __at = __at + 1; done = done + 1; n = n - 1; }
-        }
-        __got = done;
-        if (done < count) { failed = 1; }
-        return *this;
-    }
-    long gcount() { return __got; }
-    ifstream &seekg(long offset) {
-        __at = 0; __end = 0;
-        if (__handle >= 0) { __py2bin_file_seek(__handle, offset, 0); }
-        return *this;
-    }
-    ifstream &seekg(long offset, int whence) {
-        long ahead;
-        ahead = __end - __at;
-        __at = 0; __end = 0;
-        if (__handle >= 0) { __py2bin_file_seek(__handle, whence == 1 ? offset - ahead : offset, whence); }
-        return *this;
-    }
-    long tellg() {
-        if (__handle < 0) { return -1L; }
-        return __py2bin_file_seek(__handle, 0, 1) - (long)(__end - __at);
-    }
-    int __line(string &out, char stop) {
-        int c;
-        out.clear();
-        c = __get();
-        if (c < 0) { failed = 1; return 0; }
-        while (c >= 0 && c != (int)stop) {
-            if (c != '\r' || stop != '\n') { out.push_back((char)c); }
-            c = __get();
-        }
-        return 1;
-    }
-    ifstream &operator>>(string &word) {
-        int c;
-        if (failed) { return *this; }
-        __skip();
-        c = __get();
-        if (c < 0) { failed = 1; return *this; }
-        word.clear();
-        while (c >= 0 && !__spacing(c)) { word.push_back((char)c); c = __get(); }
-        if (c >= 0) { __unget(); }
-        return *this;
-    }
-    /* The characters a number is written in, and no others: `>> n` at a
-       word that is not a number reads nothing, fails, and leaves the word
-       for whoever asks next. Read as a word and converted, `x` was the
-       number 0 and the stream said nothing had gone wrong.
-       1: a number is in `word`. 0: nothing to read, and what was asked for
-       is left as it was. -1: something that is not a number, and what was
-       asked for is 0 - which is what C++ has stored since C++11. */
-    int __number(string &word, int floating) {
-        int c;
-        int any;
-        any = 0;
-        if (failed) { return 0; }
-        __skip();
-        c = __get();
-        if (c < 0) { failed = 1; return 0; }
-        if (c == '-' || c == '+') { word.push_back((char)c); c = __get(); }
-        while (c >= '0' && c <= '9') { word.push_back((char)c); any = 1; c = __get(); }
-        if (floating && c == '.') {
-            word.push_back((char)c); c = __get();
-            while (c >= '0' && c <= '9') { word.push_back((char)c); any = 1; c = __get(); }
-        }
-        if (floating && any && (c == 'e' || c == 'E')) {
-            word.push_back((char)c); c = __get();
-            if (c == '-' || c == '+') { word.push_back((char)c); c = __get(); }
-            while (c >= '0' && c <= '9') { word.push_back((char)c); c = __get(); }
-        }
-        if (c >= 0) { __unget(); }
-        if (any == 0) { failed = 1; return -1; }
-        return 1;
-    }
-    ifstream &operator>>(long &value) {
-        string word;
-        int how;
-        how = __number(word, 0);
-        if (how > 0) { value = __to_long(word); } else if (how < 0) { value = 0; }
-        return *this;
-    }
-    ifstream &operator>>(int &value) {
-        string word;
-        int how;
-        how = __number(word, 0);
-        if (how > 0) { value = (int)__to_long(word); } else if (how < 0) { value = 0; }
-        return *this;
-    }
-    ifstream &operator>>(unsigned int &value) {
-        string word;
-        int how;
-        how = __number(word, 0);
-        if (how > 0) { value = (unsigned int)__to_long(word); } else if (how < 0) { value = 0; }
-        return *this;
-    }
-    ifstream &operator>>(double &value) {
-        string word;
-        int how;
-        how = __number(word, 1);
-        if (how > 0) { value = __to_double(word); } else if (how < 0) { value = 0; }
-        return *this;
-    }
-    ifstream &operator>>(char &value) {
-        int c;
-        if (failed) { return *this; }
-        __skip();
-        c = get();
-        if (c != EOF) { value = (char)c; }
-        return *this;
-    }
+""" + _FILE_STATE + r"""
+    int __flags = 4096;
+    int __width = 0;
+    void __start(const char *where, int mode) { __begin(where, 0, mode); }
+""" + _opens("ifstream", "1") + _FILE_READS + _reads("ifstream", "__ahead()", "__next()", "__return_one()") + _STREAM_FLAGS + r"""
+    ifstream &seekg(long long offset) { __eof = 0; __move(offset, 0); return *this; }
+    ifstream &seekg(long long offset, int whence) { __eof = 0; __move(offset, whence); return *this; }
+    long long tellg() { if (__eof) { __fail = 1; } return __place(); }
 };
 int getline(ifstream &in, string &out) { return in.__line(out, '\n'); }
 int getline(ifstream &in, string &out, char stop) { return in.__line(out, stop); }
-/* A file written as a stream: `out << "x" << 42 << "\n"`. Opened afresh,
-   or for appending under `ios::app`; text and binary are the same bytes
-   here. */
+/* A file written as a stream: `out << "x" << 42 << "\n"`. Opened afresh, for
+   appending under `ios::app`, or with what is there kept under `ios::in`;
+   text and binary are the same bytes here. */
 class ofstream {
 public:
-    long long __handle;
-    int failed;
-    void __start(const char *where, int mode) {
-        __handle = __py2bin_file_open(where, 1, (mode & 8) != 0);
-        failed = __handle < 0;
-    }
-    void __put(const char *data, long count) {
-        if (__handle >= 0) { __py2bin_file_write(__handle, data, count); }
-    }
-    long __length(const char *s) { long n; n = 0; while (s[n] != 0) { n = n + 1; } return n; }
-    ofstream() { __handle = -1; failed = 1; }
-    ofstream(const char *where) { __start(where, 0); }
-    ofstream(const char *where, int mode) { __start(where, mode); }
-    ofstream(string where) { __start(where.c_str(), 0); }
-    ofstream(string where, int mode) { __start(where.c_str(), mode); }
-    ofstream(path where) { __start(where.c_str(), 0); }
-    ofstream(path where, int mode) { __start(where.c_str(), mode); }
-    ~ofstream() { close(); }
-    void open(const char *where) { close(); __start(where, 0); }
-    void open(const char *where, int mode) { close(); __start(where, mode); }
-    void open(string where) { close(); __start(where.c_str(), 0); }
-    void open(string where, int mode) { close(); __start(where.c_str(), mode); }
-    int is_open() { return __handle >= 0; }
-    void close() { if (__handle >= 0) { __py2bin_file_close(__handle); __handle = -1; } }
+""" + _FILE_STATE + r"""
+    void __start(const char *where, int mode) { __begin(where, __file_way(mode | 2), mode); }
+""" + _opens("ofstream", "2") + r"""
+    void __put(const char *data, long count) { __put_out(data, count); }
     void flush() { }
-    int good() { return failed == 0 && __handle >= 0; }
-    int fail() { return failed != 0; }
-    operator bool() { return failed == 0 && __handle >= 0; }
-    int operator!() { return failed != 0 || __handle < 0; }
+    int eof() { return 0; }
+    int fail() { return __fail; }
+    int bad() { return __fail; }
+    int good() { return !__fail; }
+    void clear() { __fail = 0; }
+    explicit operator bool() { return __fail == 0; }
+    int operator!() { return __fail != 0; }
     ofstream &write(const char *data, long count) { __put(data, count); return *this; }
     ofstream &put(char c) { __put(&c, 1); return *this; }
+    ofstream &seekp(long long offset) { __move(offset, 0); return *this; }
+    ofstream &seekp(long long offset, int whence) { __move(offset, whence); return *this; }
+    long long tellp() { return __place(); }
 """ + _writes("ofstream") + r"""
 };
 
@@ -46618,7 +56652,7 @@ public:
     }
     void __step() {
         if (__from == 0) { __done = 1; __value = -1; return; }
-        __value = __from->get();
+        __value = __from->__next();
         if (__value < 0) { __done = 1; }
     }
     T operator*() const { return (T)__value; }
@@ -46634,82 +56668,28 @@ public:
 
 /* A file open for both at once. `fstream f(p, ios::binary | ios::in |
    ios::out)` is how a program fills a file in at an offset - which is what
-   receiving a file in chunks is - and neither of the two above can do it:
-   one only reads and the other empties the file to write it. The pair of
-   flags keeps what is there and does not create, which is what C++ says of
-   them, so the underlying open has a third way of being asked. */
+   receiving a file in chunks is. One place in the file, as C++ has it:
+   `seekg` and `seekp` are the same move, and what was read ahead is given
+   back before anything is written. */
 class fstream {
 public:
-    long long __handle;
-    int failed;
-    long __got;
-    void __start(const char *where, int mode) {
-        if ((mode & 16) != 0) {
-            /* trunc: emptied and written, whatever else was asked for. */
-            __handle = __py2bin_file_open(where, 1, 0);
-        } else if ((mode & 1) != 0 && (mode & 2) != 0) {
-            __handle = __py2bin_file_open(where, 2, 0);
-        } else if ((mode & 2) != 0) {
-            __handle = __py2bin_file_open(where, 1, (mode & 8) != 0);
-        } else {
-            __handle = __py2bin_file_open(where, 0, 0);
-        }
-        failed = __handle < 0;
-        __got = 0;
-        if (__handle >= 0 && (mode & 32) != 0) {
-            __py2bin_file_seek(__handle, 0, 2);
-        }
-    }
-    long __length(const char *s) { long n; n = 0; while (s[n] != 0) { n = n + 1; } return n; }
-    fstream() { __handle = -1; failed = 1; __got = 0; }
-    fstream(const char *where) { __start(where, 3); }
-    fstream(const char *where, int mode) { __start(where, mode); }
-    fstream(string where) { __start(where.c_str(), 3); }
-    fstream(string where, int mode) { __start(where.c_str(), mode); }
-    fstream(path where) { __start(where.c_str(), 3); }
-    fstream(path where, int mode) { __start(where.c_str(), mode); }
-    ~fstream() { close(); }
-    void open(const char *where) { close(); __start(where, 3); }
-    void open(const char *where, int mode) { close(); __start(where, mode); }
-    void open(string where) { close(); __start(where.c_str(), 3); }
-    void open(string where, int mode) { close(); __start(where.c_str(), mode); }
-    void open(path where) { close(); __start(where.c_str(), 3); }
-    void open(path where, int mode) { close(); __start(where.c_str(), mode); }
-    int is_open() { return __handle >= 0; }
-    void close() { if (__handle >= 0) { __py2bin_file_close(__handle); __handle = -1; } }
+""" + _FILE_STATE + r"""
+    void __start(const char *where, int mode) { __begin(where, __file_way(mode), mode); }
+""" + _opens("fstream", "3") + _FILE_READS + _reads("fstream", "__ahead()", "__next()", "__return_one()") + r"""
     void flush() { }
-    int good() { return failed == 0 && __handle >= 0; }
-    int fail() { return failed != 0; }
-    int eof() { return __got == 0; }
-    operator bool() { return failed == 0 && __handle >= 0; }
-    int operator!() { return failed != 0 || __handle < 0; }
-    fstream &write(const char *data, long count) {
-        if (__handle >= 0) { __py2bin_file_write(__handle, data, count); }
-        return *this;
-    }
-    fstream &put(char c) { return write(&c, 1); }
-    fstream &read(char *into, long count) {
-        __got = 0;
-        if (__handle >= 0) {
-            __got = __py2bin_file_read(__handle, into, count);
-            if (__got < 0) { __got = 0; failed = 1; }
-        }
-        return *this;
-    }
-    long gcount() { return __got; }
-    /* One position, as the file has: py2bin keeps no separate read and
-       write cursor, so `seekg` and `seekp` are the same move. A program
-       that alternates the two on one stream would notice; one that fills a
-       file in at offsets, which is what this is for, would not. */
-    void seekp(long long offset) { if (__handle >= 0) { __py2bin_file_seek(__handle, (long)offset, 0); } }
-    void seekp(long long offset, int whence) { if (__handle >= 0) { __py2bin_file_seek(__handle, (long)offset, whence); } }
-    void seekg(long long offset) { seekp(offset); }
-    void seekg(long long offset, int whence) { seekp(offset, whence); }
-    long long tellp() { return __handle < 0 ? -1 : (long long)__py2bin_file_seek(__handle, 0, 1); }
-    long long tellg() { return tellp(); }
-    void __put(const char *__s, long __n) { write(__s, __n); }
+    fstream &write(const char *data, long count) { __put_out(data, count); return *this; }
+    fstream &put(char c) { __put_out(&c, 1); return *this; }
+    fstream &seekp(long long offset) { __move(offset, 0); return *this; }
+    fstream &seekp(long long offset, int whence) { __move(offset, whence); return *this; }
+    fstream &seekg(long long offset) { __eof = 0; __move(offset, 0); return *this; }
+    fstream &seekg(long long offset, int whence) { __eof = 0; __move(offset, whence); return *this; }
+    long long tellp() { return __place(); }
+    long long tellg() { if (__eof) { __fail = 1; } return __place(); }
+    void __put(const char *__s, long __n) { __put_out(__s, __n); }
 """ + _writes("fstream") + r"""
 };
+int getline(fstream &in, string &out) { return in.__line(out, '\n'); }
+int getline(fstream &in, string &out, char stop) { return in.__line(out, stop); }
 }
 """
 
@@ -46764,299 +56744,7 @@ public:
     long __count = 0;
     int __flags = 4096;
     int __width = 0;
-    int peek() {
-        int __c = __py2bin_in_peek();
-        if (__c < 0) { __eof = 1; }
-        return __c;
-    }
-    int __space(int __c) {
-        return __c == ' ' || __c == '\t' || __c == '\n' || __c == '\r' || __c == 11 || __c == 12;
-    }
-    /* What every formatted read does first. */
-    int __ready() {
-        int __c;
-        if (__fail || __eof) { __fail = 1; return 0; }
-        if ((__flags & 4096) != 0) {
-            __c = __py2bin_in_peek();
-            while (__c >= 0 && __space(__c)) { __py2bin_in_take(); __c = __py2bin_in_peek(); }
-        }
-        if (__py2bin_in_peek() < 0) { __eof = 1; __fail = 1; return 0; }
-        return 1;
-    }
-    int __digit(int __c, int __base) {
-        if (__c >= '0' && __c <= '9') { return __c - '0' < __base ? __c - '0' : -1; }
-        if (__base == 16 && __c >= 'a' && __c <= 'f') { return __c - 'a' + 10; }
-        if (__base == 16 && __c >= 'A' && __c <= 'F') { return __c - 'A' + 10; }
-        return -1;
-    }
-    /* A sign and the digits of the base the flags say. One when there were
-       digits, minus one when there were more than sixty-four bits hold,
-       zero when there were none. */
-    int __whole(unsigned long long *__magnitude, int *__negative) {
-        int __base = (__flags & 8) != 0 ? 16 : ((__flags & 16) != 0 ? 8 : 10);
-        int __c = __py2bin_in_peek();
-        int __digits = 0;
-        int __over = 0;
-        int __d;
-        unsigned long long __v = 0ULL;
-        *__negative = 0;
-        if (__c == '-' || __c == '+') {
-            *__negative = __c == '-';
-            __py2bin_in_take();
-            __c = __py2bin_in_peek();
-        }
-        if (__base == 16 && __c == '0') {
-            __py2bin_in_take();
-            __digits = 1;
-            __c = __py2bin_in_peek();
-            if (__c == 'x' || __c == 'X') { __py2bin_in_take(); __digits = 0; __c = __py2bin_in_peek(); }
-        }
-        __d = __digit(__c, __base);
-        while (__d >= 0) {
-            if (__v > (18446744073709551615ULL - (unsigned long long)__d) / (unsigned long long)__base) {
-                __over = 1;
-            } else {
-                __v = __v * (unsigned long long)__base + (unsigned long long)__d;
-            }
-            __digits = __digits + 1;
-            __py2bin_in_take();
-            __c = __py2bin_in_peek();
-            __d = __digit(__c, __base);
-        }
-        if (__c < 0) { __eof = 1; }
-        *__magnitude = __v;
-        if (__digits == 0) { return 0; }
-        return __over ? -1 : 1;
-    }
-    /* Into a signed type whose range is `low` to `high`. Past it, the read
-       fails and leaves the end of the range it went past. */
-    istream &__signed_into(long long *__into, long long __low, long long __high) {
-        unsigned long long __m;
-        int __negative;
-        int __got;
-        if (!__ready()) { return *this; }
-        __got = __whole(&__m, &__negative);
-        if (__got == 0) { __fail = 1; *__into = 0; return *this; }
-        if (__negative) {
-            if (__got < 0 || __m > (unsigned long long)(-(__low + 1)) + 1ULL) { __fail = 1; *__into = __low; return *this; }
-            *__into = (long long)(0ULL - __m);
-            return *this;
-        }
-        if (__got < 0 || __m > (unsigned long long)__high) { __fail = 1; *__into = __high; return *this; }
-        *__into = (long long)__m;
-        return *this;
-    }
-    /* Into an unsigned type that holds up to `high`. A minus sign is read
-       the way `strtoull` reads one - the value taken from zero - and C++
-       reads it so as well. */
-    istream &__unsigned_into(unsigned long long *__into, unsigned long long __high) {
-        unsigned long long __m;
-        int __negative;
-        int __got;
-        if (!__ready()) { return *this; }
-        __got = __whole(&__m, &__negative);
-        if (__got == 0) { __fail = 1; *__into = 0ULL; return *this; }
-        if (__negative) { __m = 0ULL - __m; }
-        if (__got < 0 || __m > __high) { __fail = 1; *__into = __high; return *this; }
-        *__into = __m;
-        return *this;
-    }
-    istream &__floating_into(double *__into) {
-        char __t[512];
-        long __n = 0;
-        int __digits = 0;
-        int __c;
-        if (!__ready()) { return *this; }
-        __c = __py2bin_in_peek();
-        if (__c == '-' || __c == '+') { __t[__n] = (char)__c; __n = __n + 1; __py2bin_in_take(); __c = __py2bin_in_peek(); }
-        while (__c >= '0' && __c <= '9' && __n < 500) {
-            __t[__n] = (char)__c; __n = __n + 1; __digits = __digits + 1;
-            __py2bin_in_take(); __c = __py2bin_in_peek();
-        }
-        if (__c == '.' && __n < 500) {
-            __t[__n] = '.'; __n = __n + 1;
-            __py2bin_in_take(); __c = __py2bin_in_peek();
-            while (__c >= '0' && __c <= '9' && __n < 500) {
-                __t[__n] = (char)__c; __n = __n + 1; __digits = __digits + 1;
-                __py2bin_in_take(); __c = __py2bin_in_peek();
-            }
-        }
-        if (__digits > 0 && (__c == 'e' || __c == 'E') && __n < 500) {
-            __t[__n] = 'e'; __n = __n + 1;
-            __py2bin_in_take(); __c = __py2bin_in_peek();
-            if ((__c == '-' || __c == '+') && __n < 500) {
-                __t[__n] = (char)__c; __n = __n + 1;
-                __py2bin_in_take(); __c = __py2bin_in_peek();
-            }
-            while (__c >= '0' && __c <= '9' && __n < 500) {
-                __t[__n] = (char)__c; __n = __n + 1;
-                __py2bin_in_take(); __c = __py2bin_in_peek();
-            }
-        }
-        if (__c < 0) { __eof = 1; }
-        __t[__n] = 0;
-        if (__digits == 0) { __fail = 1; *__into = 0.0; return *this; }
-        *__into = strtod(__t, 0);
-        return *this;
-    }
-    istream &operator>>(short &__v) { long long __t = __v; __signed_into(&__t, -32768LL, 32767LL); __v = (short)__t; return *this; }
-    istream &operator>>(int &__v) { long long __t = __v; __signed_into(&__t, -2147483648LL, 2147483647LL); __v = (int)__t; return *this; }
-    istream &operator>>(long &__v) {
-        long long __t = __v;
-        if (sizeof(long) == 4) { __signed_into(&__t, -2147483648LL, 2147483647LL); }
-        else { __signed_into(&__t, -9223372036854775807LL - 1LL, 9223372036854775807LL); }
-        __v = (long)__t;
-        return *this;
-    }
-    istream &operator>>(long long &__v) { long long __t = __v; __signed_into(&__t, -9223372036854775807LL - 1LL, 9223372036854775807LL); __v = __t; return *this; }
-    istream &operator>>(unsigned short &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 65535ULL); __v = (unsigned short)__t; return *this; }
-    istream &operator>>(unsigned int &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 4294967295ULL); __v = (unsigned int)__t; return *this; }
-    istream &operator>>(unsigned long &__v) {
-        unsigned long long __t = __v;
-        __unsigned_into(&__t, sizeof(long) == 4 ? 4294967295ULL : 18446744073709551615ULL);
-        __v = (unsigned long)__t;
-        return *this;
-    }
-    istream &operator>>(unsigned long long &__v) { unsigned long long __t = __v; __unsigned_into(&__t, 18446744073709551615ULL); __v = __t; return *this; }
-    istream &operator>>(double &__v) { double __t = __v; __floating_into(&__t); __v = __t; return *this; }
-    istream &operator>>(float &__v) { double __t = __v; __floating_into(&__t); __v = (float)__t; return *this; }
-    istream &operator>>(bool &__v) {
-        unsigned long long __m;
-        int __negative;
-        int __got;
-        if (!__ready()) { return *this; }
-        __got = __whole(&__m, &__negative);
-        if (__got == 0) { __fail = 1; __v = 0; return *this; }
-        if (__got < 0 || __negative || __m > 1ULL) { __fail = 1; __v = 1; return *this; }
-        __v = __m == 1ULL;
-        return *this;
-    }
-    istream &operator>>(char &__v) {
-        if (!__ready()) { return *this; }
-        __v = (char)__py2bin_in_take();
-        return *this;
-    }
-    /* A word: everything up to the next space, or `width` characters of it
-       where a width was given for this read - which then goes. */
-    istream &operator>>(string &__v) {
-        long __limit;
-        int __c;
-        if (!__ready()) { return *this; }
-        __v.clear();
-        __limit = __width > 0 ? (long)__width : -1L;
-        __width = 0;
-        __c = __py2bin_in_peek();
-        while (__c >= 0 && !__space(__c) && __limit != 0) {
-            __v.push_back((char)__c);
-            __py2bin_in_take();
-            __c = __py2bin_in_peek();
-            if (__limit > 0) { __limit = __limit - 1; }
-        }
-        if (__c < 0) { __eof = 1; }
-        return *this;
-    }
-    istream &operator>>(__manip __v) { __flags = (__flags & ~__v.__mask) | __v.__on; return *this; }
-    istream &operator>>(__setw __v) { __width = __v.__n; return *this; }
-    istream &operator>>(__ws __v) {
-        int __c = __py2bin_in_peek();
-        while (__c >= 0 && __space(__c)) { __py2bin_in_take(); __c = __py2bin_in_peek(); }
-        if (__c < 0) { __eof = 1; }
-        return *this;
-    }
-    int get() {
-        int __c = __py2bin_in_take();
-        if (__c < 0) { __eof = 1; __fail = 1; __count = 0; return -1; }
-        __count = 1;
-        return __c;
-    }
-    istream &get(char &__c) {
-        int __got = get();
-        if (__got >= 0) { __c = (char)__got; }
-        return *this;
-    }
-    istream &unget() { if (!__py2bin_in_back()) { __fail = 1; } else { __eof = 0; } return *this; }
-    istream &putback(char __c) { return unget(); }
-    istream &ignore() { return ignore(1L, -1); }
-    istream &ignore(long __n) { return ignore(__n, -1); }
-    /* As many as `n`, or up to and past `delim`. The largest `streamsize`
-       is no limit at all, which is how a program asks for the rest of a
-       line. */
-    istream &ignore(long __n, int __delim) {
-        int __c;
-        int __endless = __n >= (sizeof(long) == 4 ? 2147483647L : 9223372036854775807L);
-        __count = 0;
-        while (__endless || __n > 0) {
-            __c = __py2bin_in_take();
-            if (__c < 0) { __eof = 1; break; }
-            __count = __count + 1;
-            if (__c == __delim) { break; }
-            if (!__endless) { __n = __n - 1; }
-        }
-        return *this;
-    }
-    istream &read(char *__s, long __n) {
-        int __c;
-        __count = 0;
-        while (__count < __n) {
-            __c = __py2bin_in_take();
-            if (__c < 0) { __eof = 1; __fail = 1; break; }
-            __s[__count] = (char)__c;
-            __count = __count + 1;
-        }
-        return *this;
-    }
-    long gcount() { return __count; }
-    istream &getline(char *__s, long __n) { return getline(__s, __n, '\n'); }
-    /* Into a buffer of `n`, the line up to `delim` and not it - and a line
-       that does not fit is a failure, with as much of it as fits kept. */
-    istream &getline(char *__s, long __n, char __delim) {
-        int __c;
-        long __at = 0;
-        __count = 0;
-        if (__fail || __eof) { __fail = 1; if (__n > 0) { __s[0] = 0; } return *this; }
-        while (1) {
-            __c = __py2bin_in_peek();
-            if (__c < 0) { __eof = 1; if (__count == 0) { __fail = 1; } break; }
-            if (__c == (int)(unsigned char)__delim) { __py2bin_in_take(); __count = __count + 1; break; }
-            if (__at + 1 >= __n) { __fail = 1; break; }
-            __s[__at] = (char)__c;
-            __at = __at + 1;
-            __count = __count + 1;
-            __py2bin_in_take();
-        }
-        if (__n > 0) { __s[__at] = 0; }
-        return *this;
-    }
-    /* As `getline` reads a line: nothing at all, the string left as it
-       was, where the stream had already failed or ended. */
-    int __line(string &__written, char __stop) {
-        int __c;
-        __count = 0;
-        if (__fail || __eof) { __fail = 1; return 0; }
-        __written.clear();
-        __c = __py2bin_in_take();
-        if (__c < 0) { __eof = 1; __fail = 1; return 0; }
-        while (__c >= 0 && __c != (int)(unsigned char)__stop) {
-            __written.push_back((char)__c);
-            __count = __count + 1;
-            __c = __py2bin_in_take();
-        }
-        if (__c < 0) { __eof = 1; } else { __count = __count + 1; }
-        return 1;
-    }
-    int eof() { return __eof; }
-    int fail() { return __fail; }
-    int bad() { return 0; }
-    int good() { return !__eof && !__fail; }
-    void clear() { __eof = 0; __fail = 0; }
-    operator bool() { return __fail == 0; }
-    int operator!() { return __fail != 0; }
-    int flags() { return __flags; }
-    int flags(int __f) { int __was = __flags; __flags = __f; return __was; }
-    int setf(int __f) { int __was = __flags; __flags = __flags | __f; return __was; }
-    int setf(int __f, int __mask) { int __was = __flags; __flags = (__flags & ~__mask) | (__f & __mask); return __was; }
-    void unsetf(int __mask) { __flags = __flags & ~__mask; }
-    ostream *tie() { return &cout; }
+""" + _reads("istream", "__py2bin_in_peek()", "__py2bin_in_take()", "__py2bin_in_back()") + _STREAM_FLAGS + r"""    ostream *tie() { return &cout; }
     ostream *tie(ostream *__other) { return &cout; }
 };
 istream cin;
@@ -47072,20 +56760,21 @@ int getline(istream &in, string &out, char stop) { return in.__line(out, stop); 
 #: which matters when the heap underneath is an arena that does not reclaim.
 _ALGORITHM_HEADER = r"""
 #include <utility>
+#include <iterator>
 #include <initializer_list>
 namespace std {
 
 template<typename T>
-T max(T a, T b) { return a > b ? a : b; }
+T max(T __kept_a, T __kept_b) { return __kept_a < __kept_b ? __kept_b : __kept_a; }
 
 template<typename T>
-T min(T a, T b) { return a < b ? a : b; }
+T min(T __kept_a, T __kept_b) { return __kept_b < __kept_a ? __kept_b : __kept_a; }
 
 template<typename T, typename C>
-T max(T a, T b, C less_than) { return less_than(a, b) ? b : a; }
+T max(T __kept_a, T __kept_b, C less_than) { return less_than(__kept_a, __kept_b) ? __kept_b : __kept_a; }
 
 template<typename T, typename C>
-T min(T a, T b, C less_than) { return less_than(b, a) ? b : a; }
+T min(T __kept_a, T __kept_b, C less_than) { return less_than(__kept_b, __kept_a) ? __kept_b : __kept_a; }
 
 /* Over a list: the first of the largest, and the first of the smallest -
    libc++'s `max_element` and `min_element`, which is what its overloads
@@ -47113,17 +56802,17 @@ T min(initializer_list<T> __a_list) {
    here: for the types this is written for, a copy and a reference are the
    same number. */
 template<typename T>
-T clamp(T v, T lo, T hi) { return v < lo ? lo : (hi < v ? hi : v); }
+T clamp(T __kept_v, T __kept_lo, T __kept_hi) { return __kept_v < __kept_lo ? __kept_lo : (__kept_hi < __kept_v ? __kept_hi : __kept_v); }
 
 /* The elements two places hold, exchanged - which is how every algorithm
    below moves things, as libc++'s do: a copy of the first, then two
    assignments. */
 template<typename T>
-void iter_swap(T *a, T *b) { T held = *a; *a = *b; *b = held; }
+void iter_swap(T *a, T *b) { T held = std::move(*a); *a = std::move(*b); *b = std::move(held); }
 
 template<typename T>
-T *find(T *first, T *last, T value) {
-    while (first != last) { if (*first == value) { return first; } first = first + 1; }
+T *find(T *first, T *last, T __kept_value) {
+    while (first != last) { if (*first == __kept_value) { return first; } first = first + 1; }
     return last;
 }
 
@@ -47140,9 +56829,9 @@ T *find_if_not(T *first, T *last, P wanted) {
 }
 
 template<typename T>
-long count(T *first, T *last, T value) {
+long count(T *first, T *last, T __kept_value) {
     long seen = 0;
-    while (first != last) { if (*first == value) { seen = seen + 1; } first = first + 1; }
+    while (first != last) { if (*first == __kept_value) { seen = seen + 1; } first = first + 1; }
     return seen;
 }
 
@@ -47202,13 +56891,13 @@ O transform(T *first, T *last, V *other, O into, F combine) {
 }
 
 template<typename T>
-void fill(T *first, T *last, T value) {
-    while (first != last) { *first = value; first = first + 1; }
+void fill(T *first, T *last, T __kept_value) {
+    while (first != last) { *first = __kept_value; first = first + 1; }
 }
 
 template<typename O, typename T>
-O fill_n(O first, long n, T value) {
-    while (n > 0) { *first = value; ++first; n = n - 1; }
+O fill_n(O first, long n, T __kept_value) {
+    while (n > 0) { *first = __kept_value; ++first; n = n - 1; }
     return first;
 }
 
@@ -47218,13 +56907,13 @@ void generate(T *first, T *last, G made) {
 }
 
 template<typename T>
-void replace(T *first, T *last, T was, T now) {
-    while (first != last) { if (*first == was) { *first = now; } first = first + 1; }
+void replace(T *first, T *last, T __kept_was, T __kept_now) {
+    while (first != last) { if (*first == __kept_was) { *first = __kept_now; } first = first + 1; }
 }
 
 template<typename T, typename P>
-void replace_if(T *first, T *last, P wanted, T now) {
-    while (first != last) { if (wanted(*first)) { *first = now; } first = first + 1; }
+void replace_if(T *first, T *last, P wanted, T __kept_now) {
+    while (first != last) { if (wanted(*first)) { *first = __kept_now; } first = first + 1; }
 }
 
 /* Where what is copied goes is any iterator - a pointer, or something that
@@ -47232,6 +56921,27 @@ void replace_if(T *first, T *last, P wanted, T now) {
 template<typename T, typename O>
 O copy(T *first, T *last, O into) {
     while (first != last) { *into = *first; first = first + 1; ++into; }
+    return into;
+}
+
+/* `std::move(first, last, out)`. Under a name of its own, because a file
+   that declares a `move` is one whose `move(x)` is not the cast. */
+template<typename T, typename O>
+O __py2bin_move_range(T *first, T *last, O into) {
+    while (first != last) { *into = std::move(*first); first = first + 1; ++into; }
+    return into;
+}
+
+/* From the far end, so that a range may be written over its own tail. */
+template<typename T, typename O>
+O copy_backward(T *first, T *last, O into) {
+    while (first != last) { last = last - 1; --into; *into = *last; }
+    return into;
+}
+
+template<typename T, typename O>
+O move_backward(T *first, T *last, O into) {
+    while (first != last) { last = last - 1; --into; *into = std::move(*last); }
     return into;
 }
 
@@ -47253,12 +56963,12 @@ O copy_if(T *first, T *last, O into, P wanted) {
 /* libc++'s: the first that goes, then each that stays moved down over it -
    assigned, so a class that says so as it is copied says the same here. */
 template<typename T>
-T *remove(T *first, T *last, T value) {
-    first = find(first, last, value);
+T *remove(T *first, T *last, T __kept_value) {
+    first = find(first, last, __kept_value);
     if (first != last) {
         T *i = first;
         while (++i != last) {
-            if (!(*i == value)) { *first = *i; ++first; }
+            if (!(*i == __kept_value)) { *first = std::move(*i); ++first; }
         }
     }
     return first;
@@ -47270,7 +56980,7 @@ T *remove_if(T *first, T *last, P wanted) {
     if (first != last) {
         T *i = first;
         while (++i != last) {
-            if (!wanted(*i)) { *first = *i; ++first; }
+            if (!wanted(*i)) { *first = std::move(*i); ++first; }
         }
     }
     return first;
@@ -47294,7 +57004,7 @@ T *unique(T *first, T *last) {
     if (first != last) {
         T *i = first;
         for (++i; ++i != last;) {
-            if (!(*first == *i)) { ++first; *first = *i; }
+            if (!(*first == *i)) { ++first; *first = std::move(*i); }
         }
         ++first;
     }
@@ -47315,10 +57025,28 @@ template<typename T>
 T *rotate(T *first, T *middle, T *last) {
     if (first == middle) { return last; }
     if (middle == last) { return first; }
-    reverse(first, middle);
-    reverse(middle, last);
-    reverse(first, last);
-    return first + (last - middle);
+    T *i = middle;
+    while (1) {
+        iter_swap(first, i);
+        ++first;
+        ++i;
+        if (i == last) { break; }
+        if (first == middle) { middle = i; }
+    }
+    T *joined = first;
+    if (first != middle) {
+        i = middle;
+        while (1) {
+            iter_swap(first, i);
+            ++first;
+            ++i;
+            if (i == last) {
+                if (first == middle) { break; }
+                i = middle;
+            } else if (first == middle) { middle = i; }
+        }
+    }
+    return joined;
 }
 
 template<typename T>
@@ -47372,45 +57100,45 @@ int is_sorted(T *first, T *last, C comp) {
 /* Halving, as libc++ halves: which element is looked at next, and so which
    of several equal ones is answered, is the same. */
 template<typename T, typename C>
-T *lower_bound(T *first, T *last, T value, C comp) {
+T *lower_bound(T *first, T *last, T __kept_value, C comp) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if (comp(*m, value)) { first = m + 1; len = len - half - 1; }
+        if (comp(*m, __kept_value)) { first = m + 1; len = len - half - 1; }
         else { len = half; }
     }
     return first;
 }
 
 template<typename T, typename C>
-T *upper_bound(T *first, T *last, T value, C comp) {
+T *upper_bound(T *first, T *last, T __kept_value, C comp) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if (comp(value, *m)) { len = half; }
+        if (comp(__kept_value, *m)) { len = half; }
         else { first = m + 1; len = len - half - 1; }
     }
     return first;
 }
 
 template<typename T, typename C>
-T *__lower(T *first, T *last, T value, C comp) {
+T *__lower(T *first, T *last, T __kept_value, C comp) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if (comp(*m, value)) { first = m + 1; len = len - half - 1; }
+        if (comp(*m, __kept_value)) { first = m + 1; len = len - half - 1; }
         else { len = half; }
     }
     return first;
 }
 
 template<typename T, typename C>
-int binary_search(T *first, T *last, T value, C comp) {
-    first = __lower(first, last, value, comp);
-    return first != last && !comp(value, *first);
+int binary_search(T *first, T *last, T __kept_value, C comp) {
+    first = __lower(first, last, __kept_value, comp);
+    return first != last && !comp(__kept_value, *first);
 }
 
 
@@ -47423,15 +57151,15 @@ void __sift_up(T *first, T *last, C comp, long len) {
         T *ptr = first + len;
         --last;
         if (comp(*ptr, *last)) {
-            T t = *last;
+            T t = std::move(*last);
             do {
-                *last = *ptr;
+                *last = std::move(*ptr);
                 last = ptr;
                 if (len == 0) { break; }
                 len = (len - 1) / 2;
                 ptr = first + len;
             } while (comp(*ptr, t));
-            *last = t;
+            *last = std::move(t);
         }
     }
 }
@@ -47448,9 +57176,9 @@ void __sift_down(T *first, C comp, long len, long start) {
     at = first + child;
     T *put = first + start;
     if (comp(*at, *put)) { return; }
-    T top = *put;
+    T top = std::move(*put);
     do {
-        *put = *at;
+        *put = std::move(*at);
         start = child;
         put = first + start;
         if ((len - 2) / 2 < child) { break; }
@@ -47459,7 +57187,7 @@ void __sift_down(T *first, C comp, long len, long start) {
         if ((child + 1) < len && comp(*at, *(at + 1))) { ++child; }
         at = first + child;
     } while (!comp(*at, top));
-    *put = top;
+    *put = std::move(top);
 }
 
 template<typename T, typename C>
@@ -47474,7 +57202,7 @@ T *__floyd_sift_down(T *first, C comp, long len) {
             ++child_i;
             ++child;
         }
-        *hole = *child_i;
+        *hole = std::move(*child_i);
         hole = child_i;
         if (child > (len - 2) / 2) { return hole; }
     }
@@ -47500,15 +57228,15 @@ void push_heap(T *first, T *last, C comp) {
 template<typename T, typename C>
 void __pop_heap(T *first, T *last, C comp, long len) {
     if (len > 1) {
-        T top = *first;
+        T top = std::move(*first);
         T *hole = __floyd_sift_down(first, comp, len);
         --last;
         if (hole == last) {
-            *hole = top;
+            *hole = std::move(top);
         } else {
-            *hole = *last;
+            *hole = std::move(*last);
             ++hole;
-            *last = top;
+            *last = std::move(top);
             __sift_up(first, hole, comp, hole - first);
         }
     }
@@ -47599,14 +57327,14 @@ void __insertion_sort(T *first, T *last, C comp) {
     for (++i; i != last; ++i) {
         T *j = i - 1;
         if (comp(*i, *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while (j != first && comp(t, *--k));
-            *j = t;
+            *j = std::move(t);
         }
     }
 }
@@ -47618,14 +57346,14 @@ void __insertion_sort_unguarded(T *first, T *last, C comp) {
     for (; i != last; ++i) {
         T *j = i - 1;
         if (comp(*i, *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while (comp(t, *--k));
-            *j = t;
+            *j = std::move(t);
         }
     }
 }
@@ -47649,14 +57377,14 @@ int __insertion_sort_incomplete(T *first, T *last, C comp) {
     T *i = j + 1;
     for (; i != last; ++i) {
         if (comp(*i, *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while (j != first && comp(t, *--k));
-            *j = t;
+            *j = std::move(t);
             ++count;
             if (count == limit) { ++i; return i == last; }
         }
@@ -47672,7 +57400,7 @@ int __insertion_sort_incomplete(T *first, T *last, C comp) {
 template<typename T, typename C>
 T *__partition_with_equals_on_right(T *first, T *last, C comp, int *already) {
     T *begin = first;
-    T pivot = *first;
+    T pivot = std::move(*first);
     do { ++first; } while (comp(*first, pivot));
     if (begin == first - 1) {
         while (first < last) {
@@ -47689,15 +57417,15 @@ T *__partition_with_equals_on_right(T *first, T *last, C comp, int *already) {
         do { --last; } while (!comp(*last, pivot));
     }
     T *pivot_pos = first - 1;
-    if (begin != pivot_pos) { *begin = *pivot_pos; }
-    *pivot_pos = pivot;
+    if (begin != pivot_pos) { *begin = std::move(*pivot_pos); }
+    *pivot_pos = std::move(pivot);
     return pivot_pos;
 }
 
 template<typename T, typename C>
 T *__partition_with_equals_on_left(T *first, T *last, C comp) {
     T *begin = first;
-    T pivot = *first;
+    T pivot = std::move(*first);
     if (comp(pivot, *(last - 1))) {
         do { ++first; } while (!comp(pivot, *first));
     } else {
@@ -47712,8 +57440,8 @@ T *__partition_with_equals_on_left(T *first, T *last, C comp) {
         do { --last; } while (comp(pivot, *last));
     }
     T *pivot_pos = first - 1;
-    if (begin != pivot_pos) { *begin = *pivot_pos; }
-    *pivot_pos = pivot;
+    if (begin != pivot_pos) { *begin = std::move(*pivot_pos); }
+    *pivot_pos = std::move(pivot);
     return first;
 }
 
@@ -47794,12 +57522,12 @@ void sort(T *first, T *last, C comp) {
    halves sorted, then joined by rotating - which needs no storage beyond
    the range and so no object built where there was none. */
 template<typename T, typename C>
-T *__upper(T *first, T *last, T value, C comp) {
+T *__upper(T *first, T *last, T __kept_value, C comp) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if (comp(value, *m)) { len = half; }
+        if (comp(__kept_value, *m)) { len = half; }
         else { first = m + 1; len = len - half - 1; }
     }
     return first;
@@ -47923,45 +57651,45 @@ int is_sorted(T *first, T *last) {
 /* Halving, as libc++ halves: which element is looked at next, and so which
    of several equal ones is answered, is the same. */
 template<typename T>
-T *lower_bound(T *first, T *last, T value) {
+T *lower_bound(T *first, T *last, T __kept_value) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if ((*m < value)) { first = m + 1; len = len - half - 1; }
+        if ((*m < __kept_value)) { first = m + 1; len = len - half - 1; }
         else { len = half; }
     }
     return first;
 }
 
 template<typename T>
-T *upper_bound(T *first, T *last, T value) {
+T *upper_bound(T *first, T *last, T __kept_value) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if ((value < *m)) { len = half; }
+        if ((__kept_value < *m)) { len = half; }
         else { first = m + 1; len = len - half - 1; }
     }
     return first;
 }
 
 template<typename T>
-T *__lower_lt(T *first, T *last, T value) {
+T *__lower_lt(T *first, T *last, T __kept_value) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if ((*m < value)) { first = m + 1; len = len - half - 1; }
+        if ((*m < __kept_value)) { first = m + 1; len = len - half - 1; }
         else { len = half; }
     }
     return first;
 }
 
 template<typename T>
-int binary_search(T *first, T *last, T value) {
-    first = __lower_lt(first, last, value);
-    return first != last && !(value < *first);
+int binary_search(T *first, T *last, T __kept_value) {
+    first = __lower_lt(first, last, __kept_value);
+    return first != last && !(__kept_value < *first);
 }
 
 
@@ -47974,15 +57702,15 @@ void __sift_up_lt(T *first, T *last, long len) {
         T *ptr = first + len;
         --last;
         if ((*ptr < *last)) {
-            T t = *last;
+            T t = std::move(*last);
             do {
-                *last = *ptr;
+                *last = std::move(*ptr);
                 last = ptr;
                 if (len == 0) { break; }
                 len = (len - 1) / 2;
                 ptr = first + len;
             } while ((*ptr < t));
-            *last = t;
+            *last = std::move(t);
         }
     }
 }
@@ -47999,9 +57727,9 @@ void __sift_down_lt(T *first, long len, long start) {
     at = first + child;
     T *put = first + start;
     if ((*at < *put)) { return; }
-    T top = *put;
+    T top = std::move(*put);
     do {
-        *put = *at;
+        *put = std::move(*at);
         start = child;
         put = first + start;
         if ((len - 2) / 2 < child) { break; }
@@ -48010,7 +57738,7 @@ void __sift_down_lt(T *first, long len, long start) {
         if ((child + 1) < len && (*at < *(at + 1))) { ++child; }
         at = first + child;
     } while (!(*at < top));
-    *put = top;
+    *put = std::move(top);
 }
 
 template<typename T>
@@ -48025,7 +57753,7 @@ T *__floyd_sift_down_lt(T *first, long len) {
             ++child_i;
             ++child;
         }
-        *hole = *child_i;
+        *hole = std::move(*child_i);
         hole = child_i;
         if (child > (len - 2) / 2) { return hole; }
     }
@@ -48051,15 +57779,15 @@ void push_heap(T *first, T *last) {
 template<typename T>
 void __pop_heap_lt(T *first, T *last, long len) {
     if (len > 1) {
-        T top = *first;
+        T top = std::move(*first);
         T *hole = __floyd_sift_down_lt(first, len);
         --last;
         if (hole == last) {
-            *hole = top;
+            *hole = std::move(top);
         } else {
-            *hole = *last;
+            *hole = std::move(*last);
             ++hole;
-            *last = top;
+            *last = std::move(top);
             __sift_up_lt(first, hole, hole - first);
         }
     }
@@ -48150,14 +57878,14 @@ void __insertion_sort_lt(T *first, T *last) {
     for (++i; i != last; ++i) {
         T *j = i - 1;
         if ((*i < *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while (j != first && (t < *--k));
-            *j = t;
+            *j = std::move(t);
         }
     }
 }
@@ -48169,14 +57897,14 @@ void __insertion_sort_unguarded_lt(T *first, T *last) {
     for (; i != last; ++i) {
         T *j = i - 1;
         if ((*i < *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while ((t < *--k));
-            *j = t;
+            *j = std::move(t);
         }
     }
 }
@@ -48200,14 +57928,14 @@ int __insertion_sort_incomplete_lt(T *first, T *last) {
     T *i = j + 1;
     for (; i != last; ++i) {
         if ((*i < *j)) {
-            T t = *i;
+            T t = std::move(*i);
             T *k = j;
             j = i;
             do {
-                *j = *k;
+                *j = std::move(*k);
                 j = k;
             } while (j != first && (t < *--k));
-            *j = t;
+            *j = std::move(t);
             ++count;
             if (count == limit) { ++i; return i == last; }
         }
@@ -48223,7 +57951,7 @@ int __insertion_sort_incomplete_lt(T *first, T *last) {
 template<typename T>
 T *__partition_with_equals_on_right_lt(T *first, T *last, int *already) {
     T *begin = first;
-    T pivot = *first;
+    T pivot = std::move(*first);
     do { ++first; } while ((*first < pivot));
     if (begin == first - 1) {
         while (first < last) {
@@ -48240,15 +57968,15 @@ T *__partition_with_equals_on_right_lt(T *first, T *last, int *already) {
         do { --last; } while (!(*last < pivot));
     }
     T *pivot_pos = first - 1;
-    if (begin != pivot_pos) { *begin = *pivot_pos; }
-    *pivot_pos = pivot;
+    if (begin != pivot_pos) { *begin = std::move(*pivot_pos); }
+    *pivot_pos = std::move(pivot);
     return pivot_pos;
 }
 
 template<typename T>
 T *__partition_with_equals_on_left_lt(T *first, T *last) {
     T *begin = first;
-    T pivot = *first;
+    T pivot = std::move(*first);
     if ((pivot < *(last - 1))) {
         do { ++first; } while (!(pivot < *first));
     } else {
@@ -48263,8 +57991,8 @@ T *__partition_with_equals_on_left_lt(T *first, T *last) {
         do { --last; } while ((pivot < *last));
     }
     T *pivot_pos = first - 1;
-    if (begin != pivot_pos) { *begin = *pivot_pos; }
-    *pivot_pos = pivot;
+    if (begin != pivot_pos) { *begin = std::move(*pivot_pos); }
+    *pivot_pos = std::move(pivot);
     return first;
 }
 
@@ -48345,12 +58073,12 @@ void sort(T *first, T *last) {
    halves sorted, then joined by rotating - which needs no storage beyond
    the range and so no object built where there was none. */
 template<typename T>
-T *__upper_lt(T *first, T *last, T value) {
+T *__upper_lt(T *first, T *last, T __kept_value) {
     long len = last - first;
     while (len != 0) {
         long half = len / 2;
         T *m = first + half;
-        if ((value < *m)) { len = half; }
+        if ((__kept_value < *m)) { len = half; }
         else { first = m + 1; len = len - half - 1; }
     }
     return first;
@@ -48456,7 +58184,9 @@ public:
     A first;
     B second;
     pair() { }
-    pair(A __a, B __b) { first = __a; second = __b; }
+    pair(A __args_a, B __args_b) : first(__args_a), second(__args_b) { }
+    template<typename __U, typename __V>
+    pair(__U __args_a, __V __args_b) : first(__args_a), second(__args_b) { }
     /* Lexicographic, as the standard's are: the firsts decide, and the
        seconds where the firsts are equal - each asked only with `<` and
        `==`, which is all a pair asks of what it holds. Without them a
@@ -48480,12 +58210,12 @@ public:
 };
 
 template<typename A, typename B>
-pair<A, B> make_pair(A __a, B __b) { pair<A, B> __made(__a, __b); return __made; }
+pair<A, B> make_pair(A __args_a, B __args_b) { pair<A, B> __made(__args_a, __args_b); return __made; }
 
-/* A copy of the first, then two assignments - which asks of `T` what C++
-   asks of it, a copy, and not that it can be made empty first. */
+/* The first moved out, then two assignments - which asks of `T` what C++
+   asks of it, a move, and not that it can be made empty first. */
 template<typename T>
-void swap(T &__a, T &__b) { T __held = __a; __a = __b; __b = __held; }
+void swap(T &__a, T &__b) { T __held = std::move(__a); __a = std::move(__b); __b = std::move(__held); }
 }
 """
 
@@ -48507,7 +58237,9 @@ public:
     A __0;
     B __1;
     tuple() { }
-    tuple(A a, B b) { __0 = a; __1 = b; }
+    tuple(A __args_a, B __args_b) : __0(__args_a), __1(__args_b) { }
+    template<typename __U, typename __V>
+    tuple(__U __args_a, __V __args_b) : __0(__args_a), __1(__args_b) { }
     bool operator==(const tuple &__o) const { return __0 == __o.__0 && __1 == __o.__1; }
     bool operator!=(const tuple &__o) const { return !(__0 == __o.__0 && __1 == __o.__1); }
     bool operator<(const tuple &__o) const { return __0 < __o.__0 || (!(__o.__0 < __0) && (__1 < __o.__1)); }
@@ -48523,7 +58255,9 @@ public:
     B __1;
     C __2;
     tuple() { }
-    tuple(A a, B b, C c) { __0 = a; __1 = b; __2 = c; }
+    tuple(A __args_a, B __args_b, C __args_c) : __0(__args_a), __1(__args_b), __2(__args_c) { }
+    template<typename __U, typename __V, typename __W>
+    tuple(__U __args_a, __V __args_b, __W __args_c) : __0(__args_a), __1(__args_b), __2(__args_c) { }
     bool operator==(const tuple &__o) const { return __0 == __o.__0 && __1 == __o.__1 && __2 == __o.__2; }
     bool operator!=(const tuple &__o) const { return !(__0 == __o.__0 && __1 == __o.__1 && __2 == __o.__2); }
     bool operator<(const tuple &__o) const { return __0 < __o.__0 || (!(__o.__0 < __0) && (__1 < __o.__1 || (!(__o.__1 < __1) && (__2 < __o.__2)))); }
@@ -48540,7 +58274,9 @@ public:
     C __2;
     D __3;
     tuple() { }
-    tuple(A a, B b, C c, D d) { __0 = a; __1 = b; __2 = c; __3 = d; }
+    tuple(A __args_a, B __args_b, C __args_c, D __args_d) : __0(__args_a), __1(__args_b), __2(__args_c), __3(__args_d) { }
+    template<typename __U, typename __V, typename __W, typename __X>
+    tuple(__U __args_a, __V __args_b, __W __args_c, __X __args_d) : __0(__args_a), __1(__args_b), __2(__args_c), __3(__args_d) { }
     bool operator==(const tuple &__o) const { return __0 == __o.__0 && __1 == __o.__1 && __2 == __o.__2 && __3 == __o.__3; }
     bool operator!=(const tuple &__o) const { return !(__0 == __o.__0 && __1 == __o.__1 && __2 == __o.__2 && __3 == __o.__3); }
     bool operator<(const tuple &__o) const { return __0 < __o.__0 || (!(__o.__0 < __0) && (__1 < __o.__1 || (!(__o.__1 < __1) && (__2 < __o.__2 || (!(__o.__2 < __2) && (__3 < __o.__3)))))); }
@@ -48550,10 +58286,10 @@ public:
 };
 
 template<typename A, typename B>
-tuple<A, B> make_tuple(A a, B b) { tuple<A, B> made(a, b); return made; }
+tuple<A, B> make_tuple(A __args_a, B __args_b) { tuple<A, B> made(__args_a, __args_b); return made; }
 
 template<typename A, typename B, typename C>
-tuple<A, B, C> make_tuple(A a, B b, C c) { tuple<A, B, C> made(a, b, c); return made; }
+tuple<A, B, C> make_tuple(A __args_a, B __args_b, C __args_c) { tuple<A, B, C> made(__args_a, __args_b, __args_c); return made; }
 }
 """
 
@@ -48611,7 +58347,7 @@ static long long __py2bin_now() {
 """,
     "posix": r"""
 struct __py2bin_span { long __sec; long __nsec; };
-extern int clock_gettime(int which, struct __py2bin_span *into);
+extern int clock_gettime(int which, void *into);
 static long long __py2bin_now() {
     struct __py2bin_span held;
     clock_gettime(%(monotonic)d, &held);
@@ -48738,11 +58474,9 @@ struct high_resolution_clock {
 }
 """
 
-#: <variant>, as a tag and one member per alternative. Not a union: py2bin
-#: has no placement new, so every alternative exists and the tag is what says
-#: which one means anything. The difference shows only for an alternative
-#: whose constructor has an effect, and is said here rather than left to be
-#: found.
+#: <variant>, as a tag and room for each alternative, one of them built. Not
+#: a union: what each member is has to be there for the passes that read it,
+#: and room is all the others take.
 _VARIANT_HEADER = r"""
 #include <utility>
 namespace std {
@@ -48750,14 +58484,51 @@ template<typename A, typename B>
 class variant {
 public:
     int __tag;
-    A __0;
-    B __1;
-    variant() { __tag = 0; }
-    variant(A v) { __0 = v; __tag = 0; }
-    variant(B v) { __1 = v; __tag = 1; }
-    /* Given a value of one of its kinds, it holds that kind from then on. */
-    variant &operator=(A __v_given) { __0 = __v_given; __tag = 0; return *this; }
-    variant &operator=(B __v_given) { __1 = __v_given; __tag = 1; return *this; }
+    A __unbuilt_0;
+    B __unbuilt_1;
+    variant() { __tag = -1; new ((void *)&__unbuilt_0) A(); __tag = 0; }
+    variant(A __args_v) { __tag = -1; __py2bin_copy_into(&__unbuilt_0, &__args_v); __tag = 0; }
+    variant(B __args_v) { __tag = -1; __py2bin_copy_into(&__unbuilt_1, &__args_v); __tag = 1; }
+    variant(const variant &__o_other) {
+        __tag = -1;
+        if (__o_other.__tag == 0) { __py2bin_copy_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_copy_into(&__unbuilt_1, &__o_other.__unbuilt_1); }
+        __tag = __o_other.__tag;
+    }
+    void __py2bin_move_from(variant &__o_other) {
+        __tag = -1;
+        if (__o_other.__tag == 0) { __py2bin_move_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_move_into(&__unbuilt_1, &__o_other.__unbuilt_1); }
+        __tag = __o_other.__tag;
+    }
+    variant &__py2bin_move_over(variant &__o_other) {
+        if (__tag != __o_other.__tag) { __ends(); __py2bin_move_from(__o_other); return *this; }
+        if (__tag == 0) { __py2bin_assign_by_move(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__tag == 1) { __py2bin_assign_by_move(&__unbuilt_1, &__o_other.__unbuilt_1); }
+        return *this;
+    }
+    ~variant() { __ends(); }
+    /* What it holds is taken apart, and it holds nothing. */
+    void __ends() { int __was = __tag; __tag = -1; if (__was == 0) { __unbuilt_0.~A(); } if (__was == 1) { __unbuilt_1.~B(); } }
+    /* Given a value of the kind it holds, that is assigned to; of another,
+       it holds that kind from then on. */
+    variant &operator=(A __args_v) {
+        if (__tag == 0) { __unbuilt_0 = __args_v; return *this; }
+        __ends(); __py2bin_copy_into(&__unbuilt_0, &__args_v); __tag = 0;
+        return *this;
+    }
+    variant &operator=(B __args_v) {
+        if (__tag == 1) { __unbuilt_1 = __args_v; return *this; }
+        __ends(); __py2bin_copy_into(&__unbuilt_1, &__args_v); __tag = 1;
+        return *this;
+    }
+    variant &operator=(const variant &__o_other) {
+        if (__tag == __o_other.__tag) {
+            if (__tag == 0) { __unbuilt_0 = __o_other.__unbuilt_0; } if (__tag == 1) { __unbuilt_1 = __o_other.__unbuilt_1; }
+            return *this;
+        }
+        __ends();
+        if (__o_other.__tag == 0) { __py2bin_copy_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_copy_into(&__unbuilt_1, &__o_other.__unbuilt_1); }
+        __tag = __o_other.__tag;
+        return *this;
+    }
     int index() const { return __tag; }
 };
 
@@ -48765,16 +58536,58 @@ template<typename A, typename B, typename C>
 class variant {
 public:
     int __tag;
-    A __0;
-    B __1;
-    C __2;
-    variant() { __tag = 0; }
-    variant(A v) { __0 = v; __tag = 0; }
-    variant(B v) { __1 = v; __tag = 1; }
-    variant(C v) { __2 = v; __tag = 2; }
-    variant &operator=(A __v_given) { __0 = __v_given; __tag = 0; return *this; }
-    variant &operator=(B __v_given) { __1 = __v_given; __tag = 1; return *this; }
-    variant &operator=(C __v_given) { __2 = __v_given; __tag = 2; return *this; }
+    A __unbuilt_0;
+    B __unbuilt_1;
+    C __unbuilt_2;
+    variant() { __tag = -1; new ((void *)&__unbuilt_0) A(); __tag = 0; }
+    variant(A __args_v) { __tag = -1; __py2bin_copy_into(&__unbuilt_0, &__args_v); __tag = 0; }
+    variant(B __args_v) { __tag = -1; __py2bin_copy_into(&__unbuilt_1, &__args_v); __tag = 1; }
+    variant(C __args_v) { __tag = -1; __py2bin_copy_into(&__unbuilt_2, &__args_v); __tag = 2; }
+    variant(const variant &__o_other) {
+        __tag = -1;
+        if (__o_other.__tag == 0) { __py2bin_copy_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_copy_into(&__unbuilt_1, &__o_other.__unbuilt_1); } if (__o_other.__tag == 2) { __py2bin_copy_into(&__unbuilt_2, &__o_other.__unbuilt_2); }
+        __tag = __o_other.__tag;
+    }
+    void __py2bin_move_from(variant &__o_other) {
+        __tag = -1;
+        if (__o_other.__tag == 0) { __py2bin_move_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_move_into(&__unbuilt_1, &__o_other.__unbuilt_1); } if (__o_other.__tag == 2) { __py2bin_move_into(&__unbuilt_2, &__o_other.__unbuilt_2); }
+        __tag = __o_other.__tag;
+    }
+    variant &__py2bin_move_over(variant &__o_other) {
+        if (__tag != __o_other.__tag) { __ends(); __py2bin_move_from(__o_other); return *this; }
+        if (__tag == 0) { __py2bin_assign_by_move(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__tag == 1) { __py2bin_assign_by_move(&__unbuilt_1, &__o_other.__unbuilt_1); } if (__tag == 2) { __py2bin_assign_by_move(&__unbuilt_2, &__o_other.__unbuilt_2); }
+        return *this;
+    }
+    ~variant() { __ends(); }
+    /* What it holds is taken apart, and it holds nothing. */
+    void __ends() { int __was = __tag; __tag = -1; if (__was == 0) { __unbuilt_0.~A(); } if (__was == 1) { __unbuilt_1.~B(); } if (__was == 2) { __unbuilt_2.~C(); } }
+    /* Given a value of the kind it holds, that is assigned to; of another,
+       it holds that kind from then on. */
+    variant &operator=(A __args_v) {
+        if (__tag == 0) { __unbuilt_0 = __args_v; return *this; }
+        __ends(); __py2bin_copy_into(&__unbuilt_0, &__args_v); __tag = 0;
+        return *this;
+    }
+    variant &operator=(B __args_v) {
+        if (__tag == 1) { __unbuilt_1 = __args_v; return *this; }
+        __ends(); __py2bin_copy_into(&__unbuilt_1, &__args_v); __tag = 1;
+        return *this;
+    }
+    variant &operator=(C __args_v) {
+        if (__tag == 2) { __unbuilt_2 = __args_v; return *this; }
+        __ends(); __py2bin_copy_into(&__unbuilt_2, &__args_v); __tag = 2;
+        return *this;
+    }
+    variant &operator=(const variant &__o_other) {
+        if (__tag == __o_other.__tag) {
+            if (__tag == 0) { __unbuilt_0 = __o_other.__unbuilt_0; } if (__tag == 1) { __unbuilt_1 = __o_other.__unbuilt_1; } if (__tag == 2) { __unbuilt_2 = __o_other.__unbuilt_2; }
+            return *this;
+        }
+        __ends();
+        if (__o_other.__tag == 0) { __py2bin_copy_into(&__unbuilt_0, &__o_other.__unbuilt_0); } if (__o_other.__tag == 1) { __py2bin_copy_into(&__unbuilt_1, &__o_other.__unbuilt_1); } if (__o_other.__tag == 2) { __py2bin_copy_into(&__unbuilt_2, &__o_other.__unbuilt_2); }
+        __tag = __o_other.__tag;
+        return *this;
+    }
     int index() const { return __tag; }
 };
 }
@@ -48978,27 +58791,40 @@ const int memory_order_release = 3;
 const int memory_order_acq_rel = 4;
 const int memory_order_seq_cst = 5;
 
+/* The word is eight bytes on every target, which is what both instructions
+   read and write: a `long` is four on Windows, and a store to one there went
+   over whatever stood beside it. */
 template<typename T>
 class atomic {
 public:
-    long __word;
+    long long __word;
     atomic() { __word = 0; }
-    atomic(T value) { __word = (long)value; }
-    T load() const { return (T)__py2bin_atomic_add((long *)&__word, 0); }
+    atomic(T value) { __word = (long long)value; }
+    T load() const { return (T)__py2bin_atomic_add((long long *)&__word, 0); }
     T load(memory_order o) const { return load(); }
-    void store(T value) { __py2bin_atomic_swap((long *)&__word, (long)value); }
+    void store(T value) { __py2bin_atomic_swap((long long *)&__word, (long long)value); }
     void store(T value, memory_order o) { store(value); }
     T exchange(T value) {
-        return (T)__py2bin_atomic_swap((long *)&__word, (long)value);
+        return (T)__py2bin_atomic_swap((long long *)&__word, (long long)value);
     }
     T exchange(T value, memory_order o) { return exchange(value); }
     T fetch_add(T value) {
-        return (T)__py2bin_atomic_add((long *)&__word, (long)value);
+        return (T)__py2bin_atomic_add((long long *)&__word, (long long)value);
     }
     T fetch_add(T value, memory_order o) { return fetch_add(value); }
     T fetch_sub(T value) {
-        return (T)__py2bin_atomic_add((long *)&__word, -(long)value);
+        return (T)__py2bin_atomic_add((long long *)&__word, -(long long)value);
     }
+    T fetch_sub(T value, memory_order o) { return fetch_sub(value); }
+    /* What each of these answers is what this one step made of the word, and
+       not what is read back after it: another thread may be in between. */
+    T operator++() { return (T)(__py2bin_atomic_add((long long *)&__word, 1) + 1); }
+    T operator--() { return (T)(__py2bin_atomic_add((long long *)&__word, -1) - 1); }
+    T operator++(int) { return (T)__py2bin_atomic_add((long long *)&__word, 1); }
+    T operator--(int) { return (T)__py2bin_atomic_add((long long *)&__word, -1); }
+    T operator+=(T value) { return (T)(__py2bin_atomic_add((long long *)&__word, (long long)value) + (long long)value); }
+    T operator-=(T value) { return (T)(__py2bin_atomic_add((long long *)&__word, -(long long)value) - (long long)value); }
+    int is_lock_free() const { return 1; }
     T operator=(T value) { store(value); return value; }
     operator T() const { return load(); }
 };
@@ -49008,7 +58834,7 @@ public:
    exchange is how it keeps that promise. */
 class atomic_flag {
 public:
-    long __word;
+    long long __word;
     atomic_flag() { __word = 0; }
     int test_and_set() { return (int)__py2bin_atomic_swap(&__word, 1); }
     int test_and_set(memory_order o) { return test_and_set(); }
@@ -49027,7 +58853,7 @@ _MUTEX_HEADER = r"""
 namespace std {
 class mutex {
 public:
-    long __held;
+    long long __held;
     mutex() { __held = 0; }
     void lock() { while (__py2bin_atomic_swap(&__held, 1) != 0) { } }
     int try_lock() { return __py2bin_atomic_swap(&__held, 1) == 0; }
@@ -49652,6 +59478,8 @@ ostream &operator<<(ostream &__bs_os, const bitset<N> &__bs_b) {
 #: libc++'s merge, comparison for comparison.
 _LIST_HEADER = r"""
 #include <utility>
+#include <initializer_list>
+#include <iterator>
 namespace std {
 /* A node is its two links, and the element lives in the same block right
    after them - sixteen bytes in, which suits any type's alignment. Written
@@ -49724,11 +59552,54 @@ public:
         count = 0;
     }
     list() { __start(); }
+    /* From a range, so many built from nothing, and so many of one value. */
+    template<typename __py2bin_iterator>
+    list(__py2bin_iterator __l_first, __py2bin_iterator __l_last) {
+        __start();
+        /* What an element's own copy may leave by throwing, and what is done
+           before the exception goes on; dropped where nothing can throw. */
+        if (__py2bin_attempt) {
+            while (__l_first != __l_last) { T __l_one = *__l_first; push_back(__l_one); ++__l_first; }
+        } else { clear(); free(__end); }
+    }
+    list(unsigned long __l_many) {
+        __start();
+        if (__py2bin_attempt) {
+            while (count < __l_many) {
+                __list_node<T> *__l_made = (__list_node<T> *)malloc(sizeof(__list_node<T>) + sizeof(T));
+                __py2bin_default_into(__element(__l_made));
+                __l_made->__next = __end;
+                __l_made->__prev = __end->__prev;
+                __end->__prev->__next = __l_made;
+                __end->__prev = __l_made;
+                count = count + 1;
+            }
+        } else { clear(); free(__end); }
+    }
+    list(unsigned long __l_many, const T &__l_value) {
+        __start();
+        if (__py2bin_attempt) { while (count < __l_many) { __made_before(__end, __l_value); } } else { clear(); free(__end); }
+    }
     list(const list &__l_other) {
         __list_node<T> *__l_at;
         __start();
         __l_at = __l_other.__end->__next;
-        while (__l_at != __l_other.__end) { push_back(*(T *)(__l_at + 1)); __l_at = __l_at->__next; }
+        if (__py2bin_attempt) {
+            while (__l_at != __l_other.__end) { push_back(*(T *)(__l_at + 1)); __l_at = __l_at->__next; }
+        } else { clear(); free(__end); }
+    }
+    /* Moved, the ring changes hands whole, and an empty one is left. */
+    void __py2bin_move_from(list &__l_other) {
+        __end = __l_other.__end;
+        count = __l_other.count;
+        __l_other.__start();
+    }
+    list &__py2bin_move_over(list &__l_other) {
+        if (this == &__l_other) { return *this; }
+        clear();
+        free(__end);
+        __py2bin_move_from(__l_other);
+        return *this;
     }
     /* libc++'s: each element already here assigned to, front to back; then
        the rest built at the end, or the ones left over taken apart. */
@@ -49762,7 +59633,7 @@ public:
     /* A node built from a copy of `__l_value` and put in front of `__l_at`. */
     __list_node<T> *__made_before(__list_node<T> *__l_at, const T &__l_value) {
         __list_node<T> *__l_made = (__list_node<T> *)malloc(sizeof(__list_node<T>) + sizeof(T));
-        __py2bin_copy_into(__element(__l_made), &__l_value);
+        if (__py2bin_attempt) { __py2bin_copy_into(__element(__l_made), &__l_value); } else { free(__l_made); }
         __l_made->__next = __l_at;
         __l_made->__prev = __l_at->__prev;
         __l_at->__prev->__next = __l_made;
@@ -49786,6 +59657,15 @@ public:
     }
     void push_back(const T &__l_value) { __made_before(__end, __l_value); }
     void push_front(const T &__l_value) { __made_before(__end->__next, __l_value); }
+    /* The same out of an object that may be taken from. */
+    __list_node<T> *__taken_before(__list_node<T> *__l_at, T &__l_value) {
+        __list_node<T> *__l_made = (__list_node<T> *)malloc(sizeof(__list_node<T>) + sizeof(T));
+        if (__py2bin_attempt) { __py2bin_move_into(__element(__l_made), &__l_value); } else { free(__l_made); }
+        __linked_before(__l_at, __l_made);
+        return __l_made;
+    }
+    void __taking_push_back(T &__l_value) { __taken_before(__end, __l_value); }
+    void __taking_push_front(T &__l_value) { __taken_before(__end->__next, __l_value); }
     /* A node with nothing built in it yet, and the same node put in front
        of `__l_at` once something has been. */
     __list_node<T> *__empty_node() {
@@ -49802,14 +59682,14 @@ public:
     template<typename... __A>
     T &emplace_back(__A... __args) {
         __list_node<T> *__l_made = __empty_node();
-        new ((void *)__element(__l_made)) T(__args...);
+        if (__py2bin_attempt) { new ((void *)__element(__l_made)) T(__args...); } else { free(__l_made); }
         __linked_before(__end, __l_made);
         return *__element(__l_made);
     }
     template<typename... __A>
     T &emplace_front(__A... __args) {
         __list_node<T> *__l_made = __empty_node();
-        new ((void *)__element(__l_made)) T(__args...);
+        if (__py2bin_attempt) { new ((void *)__element(__l_made)) T(__args...); } else { free(__l_made); }
         __linked_before(__end->__next, __l_made);
         return *__element(__l_made);
     }
@@ -49818,6 +59698,9 @@ public:
     void clear() { __drop_from(__end->__next); }
     iterator insert(iterator __l_where, const T &__l_value) {
         return iterator(__made_before(__l_where.__at, __l_value));
+    }
+    iterator __taking_insert(iterator __l_where, T &__l_value) {
+        return iterator(__taken_before(__l_where.__at, __l_value));
     }
     iterator erase(iterator __l_where) {
         __list_node<T> *__l_next = __l_where.__at->__next;
@@ -50167,6 +60050,8 @@ public:
 #: destroyed says the same things here as there.
 _DEQUE_HEADER = r"""
 #include <utility>
+#include <initializer_list>
+#include <iterator>
 /* Where the library throws. Defined at the end of <stdexcept>: as a throw of
    the standard class where the program has a handler that could catch it,
    and otherwise as what an exception nothing catches does - which the
@@ -50221,18 +60106,67 @@ public:
         __have(__d_at);
         return __d_at;
     }
+    /* Everything it holds taken apart, and its storage given back. */
+    void __let_go() {
+        unsigned long __d_i;
+        clear();
+        __d_i = 0;
+        while (__d_i < __map_room) { if (__map[__d_i] != 0) { free(__map[__d_i]); } __d_i = __d_i + 1; }
+        free(__map);
+    }
     deque() { __map = 0; __map_room = 0; __start = 0; count = 0; }
+    /* From a range, so many built from nothing, and so many of one value. */
+    template<typename __py2bin_iterator>
+    deque(__py2bin_iterator __d_first, __py2bin_iterator __d_last) {
+        __map = 0; __map_room = 0; __start = 0; count = 0;
+        /* What an element's own copy may leave by throwing, and what is done
+           before the exception goes on; dropped where nothing can throw. */
+        if (__py2bin_attempt) {
+            while (__d_first != __d_last) { T __d_one = *__d_first; push_back(__d_one); ++__d_first; }
+        } else { __let_go(); }
+    }
+    deque(unsigned long __d_many) {
+        __map = 0; __map_room = 0; __start = 0; count = 0;
+        if (__py2bin_attempt) { resize(__d_many); } else { __let_go(); }
+    }
+    deque(unsigned long __d_many, const T &__d_value) {
+        __map = 0; __map_room = 0; __start = 0; count = 0;
+        if (__py2bin_attempt) { while (count < __d_many) { push_back(__d_value); } } else { __let_go(); }
+    }
     deque(const deque &__d_other) {
         unsigned long __d_i;
         unsigned long __d_from;
         unsigned long __d_block = __d_other.__block();
         __map = 0; __map_room = 0; __start = 0; count = 0;
         __d_i = 0;
-        while (__d_i < __d_other.count) {
-            __d_from = __d_other.__start + __d_i;
-            push_back(__d_other.__map[__d_from / __d_block][__d_from % __d_block]);
-            __d_i = __d_i + 1;
-        }
+        if (__py2bin_attempt) {
+            while (__d_i < __d_other.count) {
+                __d_from = __d_other.__start + __d_i;
+                push_back(__d_other.__map[__d_from / __d_block][__d_from % __d_block]);
+                __d_i = __d_i + 1;
+            }
+        } else { __let_go(); }
+    }
+    /* Moved, the map and every block it names change hands. */
+    void __py2bin_move_from(deque &__d_other) {
+        __map = __d_other.__map;
+        __map_room = __d_other.__map_room;
+        __start = __d_other.__start;
+        count = __d_other.count;
+        __d_other.__map = 0;
+        __d_other.__map_room = 0;
+        __d_other.__start = 0;
+        __d_other.count = 0;
+    }
+    deque &__py2bin_move_over(deque &__d_other) {
+        unsigned long __d_i;
+        if (this == &__d_other) { return *this; }
+        clear();
+        __d_i = 0;
+        while (__d_i < __map_room) { if (__map[__d_i] != 0) { free(__map[__d_i]); } __d_i = __d_i + 1; }
+        free(__map);
+        __py2bin_move_from(__d_other);
+        return *this;
     }
     /* What libc++'s does: the elements already here assigned to, front to
        back; then the rest built, or the ones past the end taken apart. */
@@ -50257,13 +60191,7 @@ public:
         __erase_to(__d_other.count);
         return *this;
     }
-    ~deque() {
-        unsigned long __d_i;
-        clear();
-        __d_i = 0;
-        while (__d_i < __map_room) { if (__map[__d_i] != 0) { free(__map[__d_i]); } __d_i = __d_i + 1; }
-        free(__map);
-    }
+    ~deque() { __let_go(); }
     unsigned long size() const { return count; }
     int empty() const { return count == 0; }
     /* Everything from `__d_keep` on taken apart, front to back. */
@@ -50293,6 +60221,24 @@ public:
         __d_at = __start - 1;
         __have(__d_at);
         __py2bin_copy_into(&__map[__d_at / __d_block][__d_at % __d_block], &__d_value);
+        __start = __d_at;
+        count = count + 1;
+    }
+    /* And out of an object that may be taken from. */
+    void __taking_push_back(T &__d_value) {
+        unsigned long __d_at = __back_room();
+        unsigned long __d_block = __block();
+        __py2bin_move_into(&__map[__d_at / __d_block][__d_at % __d_block], &__d_value);
+        count = count + 1;
+    }
+    void __taking_push_front(T &__d_value) {
+        unsigned long __d_at;
+        unsigned long __d_block = __block();
+        if (__map_room == 0) { __widen(1, 1); }
+        if (__start == 0) { __widen(__map_room, 0); }
+        __d_at = __start - 1;
+        __have(__d_at);
+        __py2bin_move_into(&__map[__d_at / __d_block][__d_at % __d_block], &__d_value);
         __start = __d_at;
         count = count + 1;
     }
@@ -51045,6 +60991,7 @@ public:
     unsigned long size() const { return __count; }
     const T *begin() const { return __first; }
     const T *end() const { return __first + __count; }
+    const T &operator[](unsigned long __l_at) const { return __first[__l_at]; }
 };
 }
 """
@@ -51064,6 +61011,7 @@ public:
     unsigned long size() { return c.size(); }
     T &top() { return c.back(); }
     void push(const T &__s_value) { c.push_back(__s_value); }
+    void __taking_push(T &__s_value) { c.push_back(std::move(__s_value)); }
     /* Built where it goes, in the container under it, as libc++'s is. */
     template<typename... __A>
     void emplace(__A... __args) { c.emplace_back(__args...); }
@@ -51092,6 +61040,7 @@ public:
     T &front() { return c.front(); }
     T &back() { return c.back(); }
     void push(const T &__q_value) { c.push_back(__q_value); }
+    void __taking_push(T &__q_value) { c.push_back(std::move(__q_value)); }
     template<typename... __A>
     void emplace(__A... __args) { c.emplace_back(__args...); }
     void pop() { c.pop_front(); }
@@ -51116,6 +61065,10 @@ public:
         c.push_back(__q_value);
         push_heap(c.begin(), c.end(), comp);
     }
+    void __taking_push(T &__q_value) {
+        c.push_back(std::move(__q_value));
+        push_heap(c.begin(), c.end(), comp);
+    }
     template<typename... __A>
     void emplace(__A... __args) {
         c.emplace_back(__args...);
@@ -51130,10 +61083,8 @@ public:
 """
 
 #: <optional>, which is a value and whether there is one. Written as the two
-#: things it is rather than as a union: py2bin has no placement new, so the
-#: held object exists either way and `has_value()` is what says whether it
-#: means anything. The difference shows only for a type whose constructor has
-#: an effect, and is stated here rather than left to be found.
+#: things it is: room for the value, which is an object only while there is
+#: one, and whether there is.
 _OPTIONAL_HEADER = r"""
 #include <utility>
 #include <exception>
@@ -51155,52 +61106,95 @@ static nullopt_t nullopt;
 template<typename T>
 class optional {
 public:
-    T __held;
-    int __present;
-    optional() { __present = 0; }
-    optional(nullopt_t __o_none) { __present = 0; }
-    optional(T value) { __held = value; __present = 1; }
-    optional &operator=(nullopt_t __o_none) { __present = 0; return *this; }
-    /* Assigned a value, it holds that value; assigned another optional, it
-       holds what that one holds, or nothing. */
-    optional &operator=(const T &__o_value) { __held = __o_value; __present = 1; return *this; }
-    optional &operator=(const optional &__o_other) {
-        if (__o_other.__present) { __held = __o_other.__held; }
+    typedef T value_type;
+    T __unbuilt_held;
+    bool __present;
+    optional() { __present = false; }
+    optional(nullopt_t __o_none) { __present = false; }
+    optional(T __args_value) { __py2bin_copy_into(&__unbuilt_held, &__args_value); __present = true; }
+    optional(const optional &__o_other) {
+        __present = false;
+        if (__o_other.__present) { __py2bin_copy_into(&__unbuilt_held, &__o_other.__unbuilt_held); }
         __present = __o_other.__present;
+    }
+    /* Moved, what it held is moved: the other one holds what is left. */
+    void __py2bin_move_from(optional &__o_other) {
+        /* Present once it is built, and not before: what is not there is
+           not taken apart where building it leaves by an exception. */
+        __present = false;
+        if (__o_other.__present) { __py2bin_move_into(&__unbuilt_held, &__o_other.__unbuilt_held); }
+        __present = __o_other.__present;
+    }
+    optional &__py2bin_move_over(optional &__o_other) {
+        if (__present && __o_other.__present) {
+            __py2bin_assign_by_move(&__unbuilt_held, &__o_other.__unbuilt_held);
+        } else if (__o_other.__present) {
+            __py2bin_move_from(__o_other);
+        } else {
+            reset();
+        }
         return *this;
     }
-    int has_value() const { return __present; }
-    T value() const {
-        if (!__present) { __py2bin_throw_bad_optional_access(); }
-        return __held;
+    ~optional() { if (__present) { __unbuilt_held.~T(); } }
+    optional &operator=(nullopt_t __o_none) { reset(); return *this; }
+    /* Assigned a value, it holds that value; assigned another optional, it
+       holds what that one holds, or nothing. */
+    optional &operator=(T __args_value) {
+        if (__present) { __unbuilt_held = __args_value; }
+        else { __py2bin_copy_into(&__unbuilt_held, &__args_value); __present = true; }
+        return *this;
     }
-    T value_or(T other) const { if (__present) { return __held; } return other; }
+    optional &operator=(const optional &__o_other) {
+        if (__present && __o_other.__present) {
+            __unbuilt_held = __o_other.__unbuilt_held;
+        } else if (__o_other.__present) {
+            __py2bin_copy_into(&__unbuilt_held, &__o_other.__unbuilt_held);
+            __present = true;
+        } else {
+            reset();
+        }
+        return *this;
+    }
+    bool has_value() const { return __present; }
+    T &value() {
+        if (!__present) { __py2bin_throw_bad_optional_access(); }
+        return __unbuilt_held;
+    }
+    T value_or(T __args_other) const { if (__present) { return __unbuilt_held; } return __args_other; }
+    /* Built where it is kept, by T's own constructor. */
+    template<typename... __A>
+    T &emplace(__A... __args) {
+        reset();
+        new ((void *)&__unbuilt_held) T(__args...);
+        __present = true;
+        return __unbuilt_held;
+    }
     /* What it holds, by reference - which is what C++ answers, so `*o = v`
        writes it and `cout << *o` reads it where it stands. */
-    T &operator*() { return __held; }
-    T *operator->() { return &__held; }
-    void reset() { __present = 0; }
+    T &operator*() { return __unbuilt_held; }
+    T *operator->() { return &__unbuilt_held; }
+    void reset() { if (__present) { __present = false; __unbuilt_held.~T(); } }
     /* Against `nullopt`, and against another: two empty ones are equal, an
        empty one is less than any that holds something, and two that hold
        something compare as what they hold. */
     bool operator==(nullopt_t __o_none) const { return !__present; }
-    bool operator!=(nullopt_t __o_none) const { return __present != 0; }
+    bool operator!=(nullopt_t __o_none) const { return __present; }
     bool operator==(const optional &__o_other) const {
         if (__present != __o_other.__present) { return false; }
         if (!__present) { return true; }
-        return __held == __o_other.__held;
+        return __unbuilt_held == __o_other.__unbuilt_held;
     }
     bool operator!=(const optional &__o_other) const { return !(*this == __o_other); }
     bool operator<(const optional &__o_other) const {
         if (!__o_other.__present) { return false; }
         if (!__present) { return true; }
-        return __held < __o_other.__held;
+        return __unbuilt_held < __o_other.__unbuilt_held;
     }
-    operator bool() const { return __present; }
+    explicit operator bool() const { return __present; }
 };
 
 template<typename T>
-optional<T> make_optional(T value) { optional<T> made(value); return made; }
+optional<T> make_optional(T __args_value) { optional<T> made(__args_value); return made; }
 }
 """
 
@@ -51241,6 +61235,28 @@ template<typename T> T *next(T *where) { return where + 1; }
 template<typename T> T *next(T *where, long by) { return where + by; }
 template<typename T> T *prev(T *where) { return where - 1; }
 template<typename T> T *prev(T *where, long by) { return where - by; }
+
+/* And over an iterator that is a class - a list's, a map's - which is
+   walked one step at a time. */
+template<typename __It> long distance(__It first, __It last) {
+    long __n = 0;
+    while (first != last) { ++first; __n = __n + 1; }
+    return __n;
+}
+template<typename __It> void advance(__It &where, long by) {
+    while (by > 0) { ++where; by = by - 1; }
+    while (by < 0) { --where; by = by + 1; }
+}
+template<typename __It> __It next(__It where) { ++where; return where; }
+template<typename __It> __It next(__It where, long by) {
+    while (by > 0) { ++where; by = by - 1; }
+    return where;
+}
+template<typename __It> __It prev(__It where) { --where; return where; }
+template<typename __It> __It prev(__It where, long by) {
+    while (by > 0) { --where; by = by - 1; }
+    return where;
+}
 
 /* `back_inserter(v)` written to is a `push_back` on v. It carries the
    container by address; the assignment through it is what `copy` and the
@@ -51480,18 +61496,9 @@ public:
     path(const char *s) { text.assign(s); }
     /* A path is UTF-16 on Windows, so this is how one arrives there: from
        the kernel, from a wide literal, or from a wstring the program built.
-       The conversion is asked of <py2bin_fs.h>, which is C and knows which
-       platform this is. */
-    path(const wchar_t *s) {
-        char __narrow[520];
-        __py2bin_fs_narrow(s, __narrow, 520);
-        text.assign(__narrow);
-    }
-    path(const std::wstring &s) {
-        char __narrow[520];
-        __py2bin_fs_narrow(s.c_str(), __narrow, 520);
-        text.assign(__narrow);
-    }
+       It is kept as UTF-8. */
+    path(const wchar_t *s) { __add_wide(s); }
+    path(const std::wstring &s) { __add_wide(s.c_str()); }
     /* From a narrow string: `path(settings.directory)` where the directory is
        a std::string, which is how a program that reads its settings into
        strings makes paths of them. */
@@ -51510,10 +61517,30 @@ public:
     int operator>=(path o) { return text >= o.text; }
     std::string string() { return text; }
     std::wstring wstring() {
-        wchar_t __wide[520];
         std::wstring out;
-        __py2bin_fs_widen(text.c_str(), __wide, 520);
-        out.assign(__wide);
+        const char *from;
+        unsigned int c;
+        int more;
+        from = text.c_str();
+        while (*from != 0) {
+            c = (unsigned int)(unsigned char)*from;
+            more = 0;
+            if (c >= 0xF0) { c = c & 0x07; more = 3; }
+            else if (c >= 0xE0) { c = c & 0x0F; more = 2; }
+            else if (c >= 0xC0) { c = c & 0x1F; more = 1; }
+            from = from + 1;
+            while (more > 0 && *from != 0) {
+                c = (c << 6) | ((unsigned int)(unsigned char)*from & 0x3F);
+                from = from + 1;
+                more = more - 1;
+            }
+            if (c >= 0x10000 && sizeof(wchar_t) == 2) {
+                c = c - 0x10000;
+                out.push_back((wchar_t)(0xD800 + (c >> 10)));
+                c = 0xDC00 + (c & 0x3FF);
+            }
+            out.push_back((wchar_t)c);
+        }
         return out;
     }
     int empty() { return text.empty(); }
@@ -51522,6 +61549,34 @@ public:
        a shape the translator does not rewrite. */
     void __add(char c) { text.push_back(c); }
     void __add_text(const char *s) { text.append(s); }
+    /* Wide characters as UTF-8, however many there are. Where a `wchar_t`
+       has two bytes, what lies past the first 65536 characters is written in
+       two of them, and nowhere else does either half stand for a character
+       - so the pair is looked for without asking which platform this is. */
+    void __add_wide(const wchar_t *s) {
+        unsigned int c;
+        unsigned int low;
+        while (*s != 0) {
+            c = (unsigned int)*s;
+            s = s + 1;
+            low = (unsigned int)*s;
+            if (c >= 0xD800 && c < 0xDC00 && low >= 0xDC00 && low < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                s = s + 1;
+            }
+            if (c < 0x80) { __add((char)c); continue; }
+            if (c < 0x800) { __add((char)(0xC0 | (c >> 6))); }
+            else {
+                if (c < 0x10000) { __add((char)(0xE0 | (c >> 12))); }
+                else {
+                    __add((char)(0xF0 | (c >> 18)));
+                    __add((char)(0x80 | ((c >> 12) & 0x3F)));
+                }
+                __add((char)(0x80 | ((c >> 6) & 0x3F)));
+            }
+            __add((char)(0x80 | (c & 0x3F)));
+        }
+    }
     int __size() { return text.size(); }
     char __at(int i) { return text.at(i); }
 
@@ -51545,18 +61600,8 @@ public:
         i = 0;
         while (i < piece.size()) { __add(piece.at(i)); i = i + 1; }
     }
-    void operator/=(const wchar_t *piece) {
-        char __narrow[520];
-        __py2bin_fs_narrow(piece, __narrow, 520);
-        __separate();
-        __add_text(__narrow);
-    }
-    void operator/=(const std::wstring &piece) {
-        __separate();
-        int i;
-        i = 0;
-        while (i < piece.size()) { __add((char)piece.at(i)); i = i + 1; }
-    }
+    void operator/=(const wchar_t *piece) { __separate(); __add_wide(piece); }
+    void operator/=(const std::wstring &piece) { __separate(); __add_wide(piece.c_str()); }
     void operator/=(path piece) {
         __separate();
         int i;
@@ -51580,8 +61625,6 @@ public:
     /* The same, given a wide piece: `root / L"web"` is how a program that
        writes its literals wide builds a path. */
     path operator/(const wchar_t *piece) {
-        char __narrow[520];
-        __py2bin_fs_narrow(piece, __narrow, 520);
         path joined;
         int i;
         i = 0;
@@ -51591,7 +61634,7 @@ public:
                 joined.__add_text("/");
             }
         }
-        joined.__add_text(__narrow);
+        joined.__add_wide(piece);
         return joined;
     }
 
@@ -51613,8 +61656,7 @@ public:
     /* A wide string, which is what a program on Windows has after asking
        the platform for a name: `directory / (title + L".log")` is an
        ordinary line, and with only the narrow form and the wide *literal*
-       one it matched neither. The characters are narrowed as `string`
-       already narrows them. */
+       one it matched neither. */
     path operator/(const std::wstring &piece) {
         path joined;
         int i;
@@ -51625,8 +61667,7 @@ public:
                 joined.__add_text("/");
             }
         }
-        i = 0;
-        while (i < piece.size()) { joined.__add((char)piece.at(i)); i = i + 1; }
+        joined.__add_wide(piece.c_str());
         return joined;
     }
     path operator/(path piece) {
@@ -51716,7 +61757,7 @@ int is_regular_file(path p) {
     return !__py2bin_fs_is_directory(p.c_str());
 }
 unsigned long file_size(path p) {
-    long held;
+    long long held;
     held = __py2bin_fs_size(p.c_str());
     if (held < 0) { return 0; }
     return (unsigned long)held;
@@ -51768,9 +61809,9 @@ int remove(path p, std::error_code &error) {
 /* Where the platform says scratch files go. */
 path temp_directory_path() {
     path out;
-    char buffer[260];
+    char buffer[3080];
     buffer[0] = 0;
-    __py2bin_fs_tempdir(buffer, 260);
+    __py2bin_fs_tempdir(buffer, 3080);
     out.text.assign(buffer);
     return out;
 }
@@ -51789,8 +61830,8 @@ int rename(path from, path to) {
 }
 path current_path() {
     path out;
-    char buffer[260];
-    __py2bin_fs_cwd(buffer, 260);
+    char buffer[3080];
+    __py2bin_fs_cwd(buffer, 3080);
     out.text.assign(buffer);
     return out;
 }
@@ -51918,46 +61959,95 @@ public:
     @NAME@() { __start(); }
     @NAME@(const C &__t_comp) { __start(); __comp = __t_comp; }
     /* A copy is a tree of its own: each element built anew from the
-       other's, in order. Sharing the other's storage, a value given to the
+       other's. Sharing the other's storage, a value given to the
        copy - or to one passed by value - changed the original. */
     @NAME@(const @NAME@ &__t_other) {
-        __tree_links *__t_at;
-        int __t_fresh;
         __start();
         __comp = __t_other.__comp;
-        __t_at = __t_other.__end->__left == 0 ? __t_other.__end : __tree_min(__t_other.__end->__left);
-        while (__t_at != __t_other.__end) {
-            __insert_value(*(@ELEM@ *)(__t_at + 1), &__t_fresh);
-            __t_at = __tree_next(__t_at);
-        }
+        /* What an element's own copy may leave by throwing, and what is done
+           before the exception goes on; dropped where nothing can throw. */
+        if (__py2bin_attempt) { __end->__left = __copied(__t_other.__end->__left); } else { free(__end); }
+        if (__end->__left != 0) { __end->__left->__parent = __end; }
+        __count = __t_other.__count;
     }
     template<typename __It>
     @NAME@(__It __t_first, __It __t_last) {
         int __t_fresh;
         __start();
-        while (__t_first != __t_last) { __insert_value(*__t_first, &__t_fresh); ++__t_first; }
+        if (__py2bin_attempt) {
+            while (__t_first != __t_last) { __insert_value(*__t_first, &__t_fresh); ++__t_first; }
+        } else { clear(); free(__end); }
     }
     ~@NAME@() { clear(); free(__end); }
-    @NAME@ &operator=(const @NAME@ &__t_other) {
-        __tree_links *__t_at;
-        int __t_fresh;
+    /* Moved, the nodes stay where they are and the tree changes hands: an
+       iterator into it is good still. What is left is an empty one. */
+    void __py2bin_move_from(@NAME@ &__t_other) {
+        C __t_kept = __t_other.__comp;
+        __end = __t_other.__end;
+        __count = __t_other.__count;
+        __py2bin_copy_into(&__comp, &__t_kept);
+        __t_other.__start();
+    }
+    @NAME@ &__py2bin_move_over(@NAME@ &__t_other) {
         if (this == &__t_other) { return *this; }
         clear();
+        free(__end);
+        __end = __t_other.__end;
+        __count = __t_other.__count;
         __comp = __t_other.__comp;
-        __t_at = __t_other.__end->__left == 0 ? __t_other.__end : __tree_min(__t_other.__end->__left);
-        while (__t_at != __t_other.__end) {
-            __insert_value(*(@ELEM@ *)(__t_at + 1), &__t_fresh);
-            __t_at = __tree_next(__t_at);
-        }
+        __t_other.__start();
         return *this;
+    }
+    @NAME@ &operator=(const @NAME@ &__t_other) {
+        if (this == &__t_other) { return *this; }
+        __comp = __t_other.__comp;
+        if (__count != 0) { __end->__left = __assigned(__end->__left, __t_other.__end->__left); }
+        else { __end->__left = __copied(__t_other.__end->__left); }
+        if (__end->__left != 0) { __end->__left->__parent = __end; }
+        __count = __t_other.__count;
+        return *this;
+    }
+    /* A tree of the same shape, each element a copy: the node first, then
+       what is under it on the left and on the right. */
+    __tree_links *__copied(__tree_links *__t_from) {
+        if (__t_from == 0) { return 0; }
+        __tree_links *__t_n = (__tree_links *)malloc(sizeof(__tree_links) + sizeof(@ELEM@));
+        if (__py2bin_attempt) { __py2bin_copy_into((@ELEM@ *)(__t_n + 1), (@ELEM@ *)(__t_from + 1)); } else { free(__t_n); }
+        __t_n->__black = __t_from->__black;
+        __t_n->__left = 0;
+        __t_n->__right = 0;
+        if (__py2bin_attempt) {
+            __t_n->__left = __copied(__t_from->__left);
+            __t_n->__right = __copied(__t_from->__right);
+        } else {
+            __destroy(__t_n);
+        }
+        if (__t_n->__left != 0) { __t_n->__left->__parent = __t_n; }
+        if (__t_n->__right != 0) { __t_n->__right->__parent = __t_n; }
+        return __t_n;
+    }
+    /* And the same laid over the nodes already here: an element there is
+       one is assigned to, and what is left over is taken apart. */
+    __tree_links *__assigned(__tree_links *__t_n, __tree_links *__t_from) {
+        if (__t_from == 0) { __destroy(__t_n); return 0; }
+        *(@ELEM@ *)(__t_n + 1) = *(@ELEM@ *)(__t_from + 1);
+        __t_n->__black = __t_from->__black;
+        if (__t_n->__left != 0) { __t_n->__left = __assigned(__t_n->__left, __t_from->__left); }
+        else { __t_n->__left = __copied(__t_from->__left); }
+        if (__t_n->__left != 0) { __t_n->__left->__parent = __t_n; }
+        if (__t_n->__right != 0) { __t_n->__right = __assigned(__t_n->__right, __t_from->__right); }
+        else { __t_n->__right = __copied(__t_from->__right); }
+        if (__t_n->__right != 0) { __t_n->__right->__parent = __t_n; }
+        return __t_n;
     }
     /* Each element taken apart where it lives, then its node given back. */
     void __destroy(__tree_links *__t_n) {
         if (__t_n == 0) { return; }
         __destroy(__t_n->__left);
-        __destroy(__t_n->__right);
+        __tree_links *__t_right = __t_n->__right;
         @DESTROY@
         free(__t_n);
+        __destroy(__t_right);
     }
     void clear() { __destroy(__end->__left); __end->__left = 0; __count = 0; }
     unsigned long size() const { return __count; }
@@ -52048,6 +62138,11 @@ public:
        libc++ does - or to the node already holding the key where they are
        not. */
     __tree_links *__insert_value(const @ELEM@ &__t_value, int *__t_fresh) {
+        return __put(__t_value, __t_fresh, 0);
+    }
+    /* Built in its node as `__t_how` says: 0 by a copy, 1 out of a value
+       that may be taken from, 2 already - the value is the node's own. */
+    __tree_links *__put(const @ELEM@ &__t_value, int *__t_fresh, int __t_how) {
         __tree_links *__t_parent = __end;
         __tree_links *__t_at = __end->__left;
         __tree_links *__t_n;
@@ -52060,8 +62155,17 @@ public:
                 __t_at = __t_at->__right;
             }
         }
-        __t_n = (__tree_links *)malloc(sizeof(__tree_links) + sizeof(@ELEM@));
-        __py2bin_copy_into((@ELEM@ *)(__t_n + 1), &__t_value);
+        if (__t_how == 2) {
+            __t_n = (__tree_links *)&__t_value - 1;
+        } else {
+            __t_n = (__tree_links *)malloc(sizeof(__tree_links) + sizeof(@ELEM@));
+            if (__py2bin_attempt) {
+                if (__t_how == 1) { __py2bin_move_into((@ELEM@ *)(__t_n + 1), &__t_value); }
+                else { __py2bin_copy_into((@ELEM@ *)(__t_n + 1), &__t_value); }
+            } else {
+                free(__t_n);
+            }
+        }
         __linked(__t_n, __t_parent, __t_left);
         *__t_fresh = 1;
         return __t_n;
@@ -52072,6 +62176,29 @@ public:
         int __t_fresh = 0;
         iterator __t_it(__insert_value(__t_value, &__t_fresh));
         pair<iterator, bool> __t_made(__t_it, __t_fresh != 0);
+        return __t_made;
+    }
+    pair<iterator, bool> __put_in(@ELEM@ &__t_value) {
+        int __t_fresh = 0;
+        iterator __t_it(__put(__t_value, &__t_fresh, 1));
+        pair<iterator, bool> __t_made(__t_it, __t_fresh != 0);
+        return __t_made;
+    }
+    /* A node with room for an element and none built in it yet; and the same
+       put in the tree once one is, or given back where the tree has its key. */
+    @ELEM@ *__room() {
+        __tree_links *__t_n = (__tree_links *)malloc(sizeof(__tree_links) + sizeof(@ELEM@));
+        return (@ELEM@ *)(__t_n + 1);
+    }
+    pair<iterator, bool> __settled(@ELEM@ *__t_made_here) {
+        int __t_fresh = 0;
+        iterator __t_it(__put(*__t_made_here, &__t_fresh, 2));
+        pair<iterator, bool> __t_made(__t_it, __t_fresh != 0);
+        if (!__t_fresh) {
+            __tree_links *__t_n = (__tree_links *)__t_made_here - 1;
+            @DESTROY_ONE@
+            free(__t_n);
+        }
         return __t_made;
     }
 @INSERTS@
@@ -52155,12 +62282,40 @@ def _tree_container(name: str, mapped: bool, multi: bool) -> str:
     took = ".first" if multi else ""
     inserts = (
         f"    {answer} insert(const {element} &__t_value) {{ return __inserted(__t_value){took}; }}\n"
+        f"    {answer} __taking_insert({element} &__t_value) {{ return __put_in(__t_value){took}; }}\n"
         "    template<typename... __A>\n"
-        f"    {answer} emplace(__A... __args) {{ {element} __t_value = {element}(__args...); return __inserted(__t_value){took}; }}\n"
+        f"    {answer} emplace(__A... __args) {{\n"
+        f"        if constexpr (__py2bin_is_one_of({element}, __A...)) {{ return insert(__args...); }}\n"
+        + (
+            # Given a key as it is, libc++ looks for it first, and makes
+            # nothing where the map has it.
+            "        if constexpr (__py2bin_begins_with(K, __A...)) {\n"
+            "            __tree_links *__t_at = __standing(__args...);\n"
+            "            if (__t_at != 0) {\n"
+            "                __tree_iterator<pair<K, V> > __t_found(__t_at);\n"
+            "                pair<__tree_iterator<pair<K, V> >, bool> __t_kept(__t_found, false);\n"
+            "                return __t_kept;\n"
+            "            }\n"
+            "        }\n"
+            if mapped and not multi else ""
+        )
+        + f"        {element} *__t_spot = __room();\n"
+        f"        if (__py2bin_attempt) {{ new ((void *)__t_spot) {element}(__args...); }} "
+        "else { free((__tree_links *)__t_spot - 1); }\n"
+        f"        return __settled(__t_spot){took};\n"
+        "    }\n"
     )
     map_only = ""
     if mapped and not multi:
         inserts += (
+            # Where a key stands, or nothing: given what goes with it too, and
+            # not looking at that.
+            "    template<typename __B>\n"
+            "    __tree_links *__standing(const K &__t_key, const __B &__t_beside) {\n"
+            "        __tree_links *__t_at = __lower(__t_key);\n"
+            "        if (__t_at != __end && !__comp(__t_key, __key_of(__t_at))) { return __t_at; }\n"
+            "        return 0;\n"
+            "    }\n"
             "    template<typename... __A>\n"
             "    pair<__tree_iterator<pair<K, V> >, bool> try_emplace(const K &__t_key, __A... __args) {\n"
             "        __tree_links *__t_at = __lower(__t_key);\n"
@@ -52169,8 +62324,11 @@ def _tree_container(name: str, mapped: bool, multi: bool) -> str:
             "            pair<__tree_iterator<pair<K, V> >, bool> __t_kept(__t_found, false);\n"
             "            return __t_kept;\n"
             "        }\n"
-            "        pair<K, V> __t_value = pair<K, V>(__t_key, V(__args...));\n"
-            "        return __inserted(__t_value);\n"
+            "        pair<K, V> *__t_spot = __room();\n"
+            "        __py2bin_copy_into(&__t_spot->first, &__t_key);\n"
+            "        if (__py2bin_attempt) { new ((void *)&__t_spot->second) V(__args...); }\n"
+            "        else { K *__t_named = &__t_spot->first; __t_named->~K(); free((__tree_links *)__t_spot - 1); }\n"
+            "        return __settled(__t_spot);\n"
             "    }\n"
             "    pair<__tree_iterator<pair<K, V> >, bool> insert_or_assign(const K &__t_key, const V &__t_mapped) {\n"
             "        __tree_links *__t_at = __lower(__t_key);\n"
@@ -52180,8 +62338,25 @@ def _tree_container(name: str, mapped: bool, multi: bool) -> str:
             "            pair<__tree_iterator<pair<K, V> >, bool> __t_kept(__t_found, false);\n"
             "            return __t_kept;\n"
             "        }\n"
-            "        pair<K, V> __t_value = pair<K, V>(__t_key, __t_mapped);\n"
-            "        return __inserted(__t_value);\n"
+            "        pair<K, V> *__t_spot = __room();\n"
+            "        __py2bin_copy_into(&__t_spot->first, &__t_key);\n"
+            "        if (__py2bin_attempt) { __py2bin_copy_into(&__t_spot->second, &__t_mapped); }\n"
+            "        else { K *__t_named = &__t_spot->first; __t_named->~K(); free((__tree_links *)__t_spot - 1); }\n"
+            "        return __settled(__t_spot);\n"
+            "    }\n"
+            "    pair<__tree_iterator<pair<K, V> >, bool> __taking_insert_or_assign(const K &__t_key, V &__t_mapped) {\n"
+            "        __tree_links *__t_at = __lower(__t_key);\n"
+            "        if (__t_at != __end && !__comp(__t_key, __key_of(__t_at))) {\n"
+            "            __py2bin_assign_by_move(&((pair<K, V> *)(__t_at + 1))->second, &__t_mapped);\n"
+            "            __tree_iterator<pair<K, V> > __t_found(__t_at);\n"
+            "            pair<__tree_iterator<pair<K, V> >, bool> __t_kept(__t_found, false);\n"
+            "            return __t_kept;\n"
+            "        }\n"
+            "        pair<K, V> *__t_spot = __room();\n"
+            "        __py2bin_copy_into(&__t_spot->first, &__t_key);\n"
+            "        if (__py2bin_attempt) { __py2bin_move_into(&__t_spot->second, &__t_mapped); }\n"
+            "        else { K *__t_named = &__t_spot->first; __t_named->~K(); free((__tree_links *)__t_spot - 1); }\n"
+            "        return __settled(__t_spot);\n"
             "    }\n"
         )
         map_only = (
@@ -52203,7 +62378,8 @@ def _tree_container(name: str, mapped: bool, multi: bool) -> str:
             "        __t_n = (__tree_links *)malloc(sizeof(__tree_links) + sizeof(pair<K, V>));\n"
             "        __t_held = (pair<K, V> *)(__t_n + 1);\n"
             "        __py2bin_copy_into(&__t_held->first, &__t_key);\n"
-            "        __py2bin_default_into(&__t_held->second);\n"
+            "        if (__py2bin_attempt) { __py2bin_default_into(&__t_held->second); }\n"
+            "        else { K *__t_named = &__t_held->first; __t_named->~K(); free(__t_n); }\n"
             "        __linked(__t_n, __t_parent, __t_left);\n"
             "        return __t_held->second;\n"
             "    }\n"
@@ -52246,6 +62422,8 @@ def _tree_container(name: str, mapped: bool, multi: bool) -> str:
 #: What `<map>` and `<set>` are built on: the nodes, the balancing, and the
 #: iterators, written once. Included by both and by nothing a program writes.
 _TREE_CORE_HEADER = r"""#include <utility>
+#include <initializer_list>
+#include <iterator>
 #include <functional>
 /* Where the library throws. Defined at the end of <stdexcept>: as a throw of
    the standard class where the program has a handler that could catch it,
@@ -52586,7 +62764,7 @@ public:
     T &operator*() { return *raw; }
     int operator!() { return raw == 0; }
     /* What `if (held)` asks, and what a cast of one to bool asks. */
-    operator bool() { return raw != 0; }
+    explicit operator bool() { return raw != 0; }
     int operator==(T *p) { return raw == p; }
     int operator!=(T *p) { return raw != p; }
     int operator==(const unique_ptr &o) { return raw == o.raw; }
@@ -52621,7 +62799,7 @@ public:
     T &operator*() { return *raw; }
     int operator!() { return raw == 0; }
     /* What `if (held)` asks, and what a cast of one to bool asks. */
-    operator bool() { return raw != 0; }
+    explicit operator bool() { return raw != 0; }
     int operator==(T *p) { return raw == p; }
     int operator!=(T *p) { return raw != p; }
     T *release() { T *held; held = raw; raw = 0; return held; }
@@ -52673,9 +62851,7 @@ inline void __py2bin_shared_unwatch(__py2bin_shared_block *__sp_block) {
    does, which is when C++ runs its destructor - a program whose destructors
    say something says it at the same point here. The counts live beside the
    object, not in it, in a block every holder of the object holds. Not
-   atomic: holders shared between threads count racily here. And there is no
-   move - `std::move` is a cast in this subset - so a holder moved from still
-   counts until it goes, which `use_count()` shows and nothing else does. */
+   atomic: holders shared between threads count racily here. */
 template<typename T>
 class shared_ptr {
 public:
@@ -52695,11 +62871,30 @@ public:
     /* From a holder of a class derived from this one's: the same object and
        the same count, seen as the base. */
     template<typename U>
-    shared_ptr(const shared_ptr<U> &o) {
+    shared_ptr(shared_ptr<U> __args_o) {
         if constexpr (__py2bin_held_at_the_front(T, U)) { }
-        raw = (T *)o.raw;
-        __uses = o.__uses;
-        if (__uses != 0) { __uses->__strong = __uses->__strong + 1; }
+        /* A share of its own, or the one handed over where it was moved;
+           either way this holder keeps it. */
+        shared_ptr<U> __sp_share(__args_o);
+        raw = (T *)__sp_share.raw;
+        __uses = __sp_share.__uses;
+        __sp_share.raw = 0;
+        __sp_share.__uses = 0;
+    }
+    /* From a sole owner, which gives up what it owns. */
+    template<typename V>
+    shared_ptr(unique_ptr<V> &o) {
+        if constexpr (__py2bin_held_at_the_front(T, V)) { }
+        raw = 0;
+        __uses = 0;
+        if (o.raw != 0) {
+            shared_ptr<V> __sp_share(o.raw);
+            o.raw = 0;
+            raw = (T *)__sp_share.raw;
+            __uses = __sp_share.__uses;
+            __sp_share.raw = 0;
+            __sp_share.__uses = 0;
+        }
     }
     /* From a watcher: an owner of what it watches, and `bad_weak_ptr` if
        that has gone. */
@@ -52712,6 +62907,20 @@ public:
         raw = (T *)o.raw;
         __uses = o.__uses;
         __uses->__strong = __uses->__strong + 1;
+    }
+    /* Moved, the share changes hands and the count stays as it is. */
+    void __py2bin_move_from(shared_ptr &o) {
+        raw = o.raw; __uses = o.__uses;
+        o.raw = 0; o.__uses = 0;
+    }
+    shared_ptr &__py2bin_move_over(shared_ptr &o) {
+        T *__sp_raw = o.raw;
+        __py2bin_shared_block *__sp_uses = o.__uses;
+        o.raw = 0; o.__uses = 0;
+        __release();
+        raw = __sp_raw;
+        __uses = __sp_uses;
+        return *this;
     }
     shared_ptr &operator=(const shared_ptr &o) {
         T *__sp_raw;
@@ -52755,7 +62964,7 @@ public:
        every one of these and this had only the `!` of. Left out, a condition
        on a holder was refused - and a cast of one to bool was refused too,
        which is the same question written the other way. */
-    operator bool() { return raw != 0; }
+    explicit operator bool() { return raw != 0; }
     int operator==(T *p) { return raw == p; }
     int operator!=(T *p) { return raw != p; }
     /* And against another holder, which is how a program asks whether the
@@ -52796,6 +63005,20 @@ public:
         raw = (T *)o.raw;
         __uses = o.__uses;
         if (__uses != 0) { __uses->__weak = __uses->__weak + 1; }
+    }
+    /* Moved, the share changes hands and the count stays as it is. */
+    void __py2bin_move_from(weak_ptr &o) {
+        raw = o.raw; __uses = o.__uses;
+        o.raw = 0; o.__uses = 0;
+    }
+    weak_ptr &__py2bin_move_over(weak_ptr &o) {
+        T *__wp_raw = o.raw;
+        __py2bin_shared_block *__wp_uses = o.__uses;
+        o.raw = 0; o.__uses = 0;
+        __release();
+        raw = __wp_raw;
+        __uses = __wp_uses;
+        return *this;
     }
     weak_ptr &operator=(const weak_ptr &o) {
         T *__wp_raw;
@@ -52879,219 +63102,10 @@ public:
    a new object in one step, which is how a program that never writes `new`
    asks for one. The arguments go to T's own constructor. */
 template<typename T, typename... A>
-shared_ptr<T> make_shared(A... args) { shared_ptr<T> made(new T(args...)); return made; }
+shared_ptr<T> make_shared(A... __args) { shared_ptr<T> made(new T(__args...)); return made; }
 template<typename T, typename... A>
-unique_ptr<T> make_unique(A... args) { unique_ptr<T> made(new T(args...)); return made; }
+unique_ptr<T> make_unique(A... __args) { unique_ptr<T> made(new T(__args...)); return made; }
 }
-"""
-
-#: One class that reads *and* writes a string, written once and emitted
-#: under both names. C++ has three - `istringstream`, `ostringstream` and
-#: `stringstream` - and the third is the one that does both; a typedef onto
-#: another class is not something this translator resolves, so the text is
-#: what is repeated rather than the name.
-_READ_WRITE_STREAM = r"""class @NAME@ {
-public:
-    string held;
-    unsigned long __cursor;
-    int failed;
-    @NAME@() { __cursor = 0; failed = 0; }
-    @NAME@(const char *s) { held.assign(s); __cursor = 0; failed = 0; }
-    @NAME@(string s) { held = s; __cursor = 0; failed = 0; }
-    string str() { return held; }
-    void str(string s) { held = s; __cursor = 0; failed = 0; }
-    /* The writing side, on the same buffer. `stringstream` is a name for
-       this class rather than for the output one: it was a name for that,
-       so a program that wrote to a `stringstream` and then read it back was
-       asking an object that had no `>>` at all. */
-    @NAME@ &operator<<(const char *s) { held.append(s); return *this; }
-    @NAME@ &operator<<(string s) { held.append(s); return *this; }
-    @NAME@ &operator<<(char c) { held.push_back(c); return *this; }
-    @NAME@ &operator<<(int v) {
-        held.append(to_string((long long)v));
-        return *this;
-    }
-    @NAME@ &operator<<(long v) {
-        held.append(to_string((long long)v));
-        return *this;
-    }
-    @NAME@ &operator<<(long long v) {
-        held.append(to_string((long long)v));
-        return *this;
-    }
-    /* A width a file offset or a size is held in. Written through `int`,
-       every one of them printed the bottom half of itself and the program
-       carried on: a file longer than two gigabytes reported a negative
-       offset, and nothing said so. */
-    @NAME@ &operator<<(unsigned long v) {
-        held.append(to_string((unsigned long long)v));
-        return *this;
-    }
-    @NAME@ &operator<<(unsigned long long v) {
-        held.append(to_string((unsigned long long)v));
-        return *this;
-    }
-    @NAME@ &operator<<(double v) {
-        char __b[64];
-        snprintf(__b, 64, "%.6g", v);
-        held.append(__b);
-        return *this;
-    }
-    int __spacing(char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    }
-    void __skip() {
-        while (__cursor < (unsigned long)held.size() && __spacing(held[(int)__cursor])) {
-            __cursor = __cursor + 1;
-        }
-    }
-    int eof() { __skip(); return __cursor >= (unsigned long)held.size(); }
-    int fail() { return failed; }
-    /* A read that could not be made leaves what it could not read where it
-       was, and `clear()` lets the next read try it as something else. A
-       string has no device under it to go bad. */
-    void clear() { failed = 0; }
-    int bad() { return 0; }
-    /* `while (in >> n)` asks the stream whether the read worked. */
-    operator bool() { return failed == 0; }
-    int __sign() {
-        char c;
-        int negative;
-        negative = 0;
-        if (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c == '-') { negative = 1; __cursor = __cursor + 1; }
-            else if (c == '+') { __cursor = __cursor + 1; }
-        }
-        return negative;
-    }
-    long __digits(int *any) {
-        long got;
-        char c;
-        got = 0;
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c < '0' || c > '9') { break; }
-            got = got * 10 + (long)(c - '0');
-            __cursor = __cursor + 1;
-            *any = 1;
-        }
-        return got;
-    }
-    @NAME@ &operator>>(long &v) {
-        long got;
-        int any;
-        int negative;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        got = __digits(&any);
-        if (any == 0) { failed = 1; v = 0; } else { v = negative ? -got : got; }
-        return *this;
-    }
-    @NAME@ &operator>>(int &v) {
-        long got;
-        int any;
-        int negative;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        got = __digits(&any);
-        if (any == 0) { failed = 1; v = 0; } else { v = (int)(negative ? -got : got); }
-        return *this;
-    }
-    @NAME@ &operator>>(double &v) {
-        double got;
-        double scale;
-        double power;
-        long whole;
-        long exponent;
-        int any;
-        int negative;
-        int negative_exponent;
-        char c;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        whole = __digits(&any);
-        got = (double)whole;
-        if (__cursor < (unsigned long)held.size() && held[(int)__cursor] == '.') {
-            __cursor = __cursor + 1;
-            scale = 0.1;
-            while (__cursor < (unsigned long)held.size()) {
-                c = held[(int)__cursor];
-                if (c < '0' || c > '9') { break; }
-                got = got + scale * (double)(c - '0');
-                scale = scale * 0.1;
-                __cursor = __cursor + 1;
-                any = 1;
-            }
-        }
-        if (any && __cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c == 'e' || c == 'E') {
-                __cursor = __cursor + 1;
-                negative_exponent = __sign();
-                exponent = __digits(&any);
-                power = 1.0;
-                while (exponent > 0) { power = power * 10.0; exponent = exponent - 1; }
-                if (negative_exponent) { got = got / power; } else { got = got * power; }
-            }
-        }
-        if (any == 0) { failed = 1; v = 0; } else { v = negative ? -got : got; }
-        return *this;
-    }
-    @NAME@ &operator>>(char &v) {
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        v = held[(int)__cursor];
-        __cursor = __cursor + 1;
-        return *this;
-    }
-    /* One word, which is what `>>` on a string means. */
-    @NAME@ &operator>>(string &v) {
-        char c;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        v.clear();
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (__spacing(c)) { break; }
-            v.push_back(c);
-            __cursor = __cursor + 1;
-        }
-        if (v.size() == 0) { failed = 1; }
-        return *this;
-    }
-    /* Up to the next newline, which `>>` never crosses. */
-    int __line(string &out, char stop) {
-        char c;
-        if (failed) { return 0; }
-        out.clear();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return 0; }
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            __cursor = __cursor + 1;
-            if (c == stop) { return 1; }
-            out.push_back(c);
-        }
-        return 1;
-    }
-};
-
-int getline(@NAME@ &in, string &out) { return in.__line(out, '\n'); }
-int getline(@NAME@ &in, string &out, char stop) {
-    return in.__line(out, stop);
-}
-
 """
 
 
@@ -53099,173 +63113,54 @@ int getline(@NAME@ &in, string &out, char stop) {
 #: names. C++ has three of these and the third does both; a typedef onto
 #: another class is not something this translator resolves, so what is
 #: repeated is the text and not the name.
-_READ_WRITE_STREAM = r"""/* Reading values back out of a string. The other half of `<sstream>`, and
-   without it a program could build a string with `<<` and had no way to take
-   one apart - which is what `@NAME@` is for. Written out by hand
-   rather than over `scanf`: py2bin's printf reads its format at compile
-   time, and what is wanted here is a position that moves. */
+_READ_WRITE_STREAM = (
+    r"""/* Reading values back out of a string, and writing them into it. The two
+   have a place each: what is written goes over what is there until its end
+   is reached, and after it from then on. */
 class @NAME@ {
 public:
     string held;
-    unsigned long __cursor;
-    int failed;
-    @NAME@() { __cursor = 0; failed = 0; }
-    @NAME@(const char *s) { held.assign(s); __cursor = 0; failed = 0; }
-    @NAME@(string s) { held = s; __cursor = 0; failed = 0; }
+    unsigned long __cursor = 0;
+    unsigned long __writes_at = 0;
+    int __eof = 0;
+    int __fail = 0;
+    long __count = 0;
+    @NAME@() { }
+    @NAME@(const char *s) { held.assign(s); }
+    @NAME@(string s) { held = s; }
+    @NAME@(string s, int mode) { held = s; if ((mode & 40) != 0) { __writes_at = held.__size; } }
     string str() { return held; }
-    void str(string s) { held = s; __cursor = 0; failed = 0; }
-    int __spacing(char c) {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+    /* The text, and nothing else: a stream that had failed still has. */
+    void str(string s) { held = s; __cursor = 0; __writes_at = 0; }
+    int __ahead() { return __cursor < held.__size ? (int)(unsigned char)held.__data[__cursor] : -1; }
+    int __next() { int c; c = __ahead(); if (c >= 0) { __cursor = __cursor + 1; } return c; }
+    int __return_one() { if (__cursor == 0) { return 0; } __cursor = __cursor - 1; return 1; }
+    void __put(const char *__s, long __n) {
+        if (__writes_at >= held.__size) { held.append(__s, (unsigned long)__n); }
+        else { held.__replace(__writes_at, (unsigned long)__n, __s, (unsigned long)__n); }
+        __writes_at = __writes_at + (unsigned long)__n;
     }
-    void __skip() {
-        while (__cursor < (unsigned long)held.size() && __spacing(held[(int)__cursor])) {
-            __cursor = __cursor + 1;
-        }
-    }
-    int eof() { __skip(); return __cursor >= (unsigned long)held.size(); }
-    int fail() { return failed; }
-    /* A read that could not be made leaves what it could not read where it
-       was, and `clear()` lets the next read try it as something else. A
-       string has no device under it to go bad. */
-    void clear() { failed = 0; }
-    int bad() { return 0; }
-    /* And the writing side, on the same buffer: `stringstream` is the one
-       that does both, and it is this class under another name. */
-    /* `while (in >> n)` asks the stream whether the read worked. */
-    operator bool() { return failed == 0; }
-    int __sign() {
-        char c;
-        int negative;
-        negative = 0;
-        if (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c == '-') { negative = 1; __cursor = __cursor + 1; }
-            else if (c == '+') { __cursor = __cursor + 1; }
-        }
-        return negative;
-    }
-    long __digits(int *any) {
-        long got;
-        char c;
-        got = 0;
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c < '0' || c > '9') { break; }
-            got = got * 10 + (long)(c - '0');
-            __cursor = __cursor + 1;
-            *any = 1;
-        }
-        return got;
-    }
-    @NAME@ &operator>>(long &v) {
-        long got;
-        int any;
-        int negative;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        got = __digits(&any);
-        if (any == 0) { failed = 1; v = 0; } else { v = negative ? -got : got; }
+    @NAME@ &write(const char *__s, long __n) { __put(__s, __n); return *this; }
+    @NAME@ &put(char __c) { __put(&__c, 1); return *this; }
+    @NAME@ &seekg(long long offset) { return seekg(offset, 0); }
+    @NAME@ &seekg(long long offset, int whence) {
+        __eof = 0;
+        if (__fail) { return *this; }
+        if (whence == 1) { offset = offset + (long long)__cursor; }
+        else if (whence == 2) { offset = offset + (long long)held.__size; }
+        if (offset < 0 || offset > (long long)held.__size) { __fail = 1; return *this; }
+        __cursor = (unsigned long)offset;
         return *this;
     }
-    @NAME@ &operator>>(int &v) {
-        long got;
-        int any;
-        int negative;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        got = __digits(&any);
-        if (any == 0) { failed = 1; v = 0; } else { v = (int)(negative ? -got : got); }
-        return *this;
+    long long tellg() {
+        if (__eof) { __fail = 1; }
+        return __fail ? -1LL : (long long)__cursor;
     }
-    @NAME@ &operator>>(double &v) {
-        double got;
-        double scale;
-        double power;
-        long whole;
-        long exponent;
-        int any;
-        int negative;
-        int negative_exponent;
-        char c;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        any = 0;
-        negative = __sign();
-        whole = __digits(&any);
-        got = (double)whole;
-        if (__cursor < (unsigned long)held.size() && held[(int)__cursor] == '.') {
-            __cursor = __cursor + 1;
-            scale = 0.1;
-            while (__cursor < (unsigned long)held.size()) {
-                c = held[(int)__cursor];
-                if (c < '0' || c > '9') { break; }
-                got = got + scale * (double)(c - '0');
-                scale = scale * 0.1;
-                __cursor = __cursor + 1;
-                any = 1;
-            }
-        }
-        if (any && __cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (c == 'e' || c == 'E') {
-                __cursor = __cursor + 1;
-                negative_exponent = __sign();
-                exponent = __digits(&any);
-                power = 1.0;
-                while (exponent > 0) { power = power * 10.0; exponent = exponent - 1; }
-                if (negative_exponent) { got = got / power; } else { got = got * power; }
-            }
-        }
-        if (any == 0) { failed = 1; v = 0; } else { v = negative ? -got : got; }
-        return *this;
-    }
-    @NAME@ &operator>>(char &v) {
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        v = held[(int)__cursor];
-        __cursor = __cursor + 1;
-        return *this;
-    }
-    /* One word, which is what `>>` on a string means. */
-    @NAME@ &operator>>(string &v) {
-        char c;
-        if (failed) { return *this; }
-        __skip();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return *this; }
-        v.clear();
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            if (__spacing(c)) { break; }
-            v.push_back(c);
-            __cursor = __cursor + 1;
-        }
-        if (v.size() == 0) { failed = 1; }
-        return *this;
-    }
-    /* Up to the next newline, which `>>` never crosses. */
-    int __line(string &out, char stop) {
-        char c;
-        if (failed) { return 0; }
-        out.clear();
-        if (__cursor >= (unsigned long)held.size()) { failed = 1; return 0; }
-        while (__cursor < (unsigned long)held.size()) {
-            c = held[(int)__cursor];
-            __cursor = __cursor + 1;
-            if (c == stop) { return 1; }
-            out.push_back(c);
-        }
-        return 1;
-    }
-    void __put(const char *__s, long __n) { held.append(__s, (unsigned long)__n); }
-""" + _STREAM_WRITES + r"""
+    long long tellp() { return __fail ? -1LL : (long long)__writes_at; }
+"""
+    + _reads("@NAME@", "__ahead()", "__next()", "__return_one()")
+    + _STREAM_WRITES
+    + r"""
 };
 
 int getline(@NAME@ &in, string &out) { return in.__line(out, '\n'); }
@@ -53274,6 +63169,7 @@ int getline(@NAME@ &in, string &out, char stop) {
 }
 
 """
+)
 
 
 _SSTREAM_HEADER = (
@@ -53291,10 +63187,28 @@ namespace std {
 class ostringstream {
 public:
     string held;
+    unsigned long __writes_at = 0;
     ostringstream() { }
-    void __put(const char *__s, long __n) { held.append(__s, (unsigned long)__n); }
+    ostringstream(string s) { held = s; }
+    ostringstream(string s, int mode) { held = s; if ((mode & 40) != 0) { __writes_at = held.__size; } }
+    void __put(const char *__s, long __n) {
+        if (__writes_at >= held.__size) { held.append(__s, (unsigned long)__n); }
+        else { held.__replace(__writes_at, (unsigned long)__n, __s, (unsigned long)__n); }
+        __writes_at = __writes_at + (unsigned long)__n;
+    }
     string str() { return held; }
-    void clear() { held.clear(); }
+    void str(string s) { held = s; __writes_at = 0; }
+    ostringstream &write(const char *__s, long __n) { __put(__s, __n); return *this; }
+    ostringstream &put(char __c) { __put(&__c, 1); return *this; }
+    long long tellp() { return (long long)__writes_at; }
+    /* The state of the stream and not its text: a write into a string does
+       not fail, so there is nothing to clear. */
+    void clear() { }
+    int good() { return 1; }
+    int fail() { return 0; }
+    int bad() { return 0; }
+    explicit operator bool() { return 1; }
+    int operator!() { return 0; }
 """ + _writes("ostringstream") + r"""
 };
 
@@ -53322,7 +63236,7 @@ public:
     int value() const { return __value; }
     void clear() { __value = 0; }
     void assign(int given) { __value = given; }
-    operator bool() const { return __value != 0; }
+    explicit operator bool() const { return __value != 0; }
     int operator!() const { return __value == 0; }
     int operator==(const error_code &other) const { return __value == other.__value; }
     int operator!=(const error_code &other) const { return __value != other.__value; }
@@ -53337,6 +63251,7 @@ typedef error_code error_condition;
 
 _ARRAY_HEADER = r"""
 #include <utility>
+#include <iterator>
 /* Where the library throws. Defined at the end of <stdexcept>: as a throw of
    the standard class where the program has a handler that could catch it,
    and otherwise as what an exception nothing catches does - which the
@@ -54188,6 +64103,28 @@ def inline_local_includes(
         # runs before the preprocessor and cannot choose a branch itself.
         if callable(supplied):
             supplied = supplied(target)
+        if (target or "").startswith("windows") and named != "thread":
+            # A size is eight bytes there and a `long` four: a string's
+            # `npos` was the one and `size_t` the other, so a search that
+            # found nothing found something. What is about `unsigned long`
+            # itself - the overloads that print one - stays as it is.
+            supplied = "\n".join(
+                line
+                if _ABOUT_A_LONG.search(line)
+                else re.sub(r"\bunsigned long\b(?! long)", "size_t", line)
+                for line in supplied.split("\n")
+            )
+            supplied = _A_STREAM_COUNT.sub("long long ", supplied).replace(
+                _THE_LARGEST_STREAM_COUNT, "9223372036854775807LL"
+            )
+            if named in _COUNTS_IN_LONGS:
+                supplied = _A_SIGNED_LONG.sub("long long", supplied)
+            # Only there does the end of a line in a text file differ from
+            # the one a program writes.
+            supplied = supplied.replace(
+                "__py2bin_file_write(__handle, data, count)",
+                "__py2bin_file_write_lines(__handle, data, count, __text)",
+            )
         if named in seen_headers:
             return ""
         seen_headers.add(named)
@@ -54535,7 +64472,10 @@ def translate_unity(
     declared = builtin_declarations(pasted)
     if declared:
         pasted = pasted + "\n" + declared.replace("; ", ";\n") + "\n"
-    global _UNIT_TARGET
+    global _UNIT_TARGET, _FIXED_WIDTH
+    if _UNIT_TARGET != (target or "darwin-arm64"):
+        # What `size_t` stands for was read for the target before this one.
+        _FIXED_WIDTH = None
     _UNIT_TARGET = target or "darwin-arm64"
     # The preamble goes in front of the *answer*, not in front of what is
     # translated: it is written for the C stage, and passing it through this

@@ -1191,7 +1191,7 @@ def _encode_x86(
     if platform == "linux":
         system = _Syscalls86(
             write_number=1,
-            exit_number=60,
+            exit_number=231,  # exit_group: its threads end with a program
             mmap_number=9,
             mmap_flags=0x22,  # MAP_PRIVATE | MAP_ANONYMOUS
             open_number=2,
@@ -1450,9 +1450,11 @@ def encode_windows(
                 code.extend(_DROP)
                 code.extend(b"\x4c\x8b\x04\x24")  # mov r8, [rsp] (count)
                 code.extend(_DROP)
+                code.extend(b"\x48\x83\xec\x30")  # sub rsp, 48
                 code.extend(b"\x4c\x8d\x4c\x24\x28")  # lea r9, [rsp+0x28]
                 code.extend(b"\x48\xc7\x44\x24\x20\x00\x00\x00\x00")
                 indirect_call("WriteFile")
+                code.extend(b"\x48\x83\xc4\x30")  # add rsp, 48
                 continue
             if isinstance(operation, AtomicSwap):
                 _expression(code, operation.value, slot_base, refs)

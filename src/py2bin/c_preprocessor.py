@@ -91,7 +91,13 @@ __all__ = ["preprocess"]
 #: What `#pragma pack` is handed to the parser as. A name no program can
 #: write, so nothing else can be mistaken for one. Stated in `c_frontend`,
 #: which is what reads it, and checked against that here.
-from .c_frontend import _BUILDS_MARKER, _OWNING_MARKER, _PACK_MARKER
+from .c_frontend import (
+    _BUILDS_MARKER,
+    _MOVES_MARKER,
+    _OWNING_MARKER,
+    _PACK_MARKER,
+    _TAKING_MARKER,
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1238,6 +1244,23 @@ class Preprocessor:
                 dataclasses.replace(name_token, kind="punctuator", spelling=";")
             )
             return
+        if (len(spelled), *spelled[:2]) in (
+            (7, "py2bin", "moves"), (5, "py2bin", "taking")
+        ):
+            # What moves an object of a class, and which member of a container
+            # takes what another copies: see `_MOVES_MARKER`.
+            output.append(
+                dataclasses.replace(
+                    name_token,
+                    kind="identifier",
+                    spelling=_MOVES_MARKER if spelled[1] == "moves" else _TAKING_MARKER,
+                )
+            )
+            output.extend(rest[2:])
+            output.append(
+                dataclasses.replace(name_token, kind="punctuator", spelling=";")
+            )
+            return
         if len(spelled) == 4 and spelled[:2] == ["py2bin", "builds"]:
             # Which constructor builds a struct from nothing, from the C++
             # translator: see `_BUILDS_MARKER`.
@@ -1979,39 +2002,67 @@ static const union __py2bin_float_bits __py2bin_quiet_nan = { 0x7fc00000U };
 
 double __py2bin_scalbn(double v, long long k)
 {
-    /* 2^k built straight from the exponent field: no library, no loop. */
+    /* 2^k built straight from the exponent field: no library, no loop. A k
+     * the field does not hold goes in steps - and on the way down each step
+     * stays 53 places short of the smallest normal number, so that what is
+     * rounded into a subnormal is rounded once. */
     union __PY2BIN_BITS u;
-    if (k > 1023) { k = 1023; }
-    if (k < -1022) { k = -1022; }
+    if (k > 1023) {
+        v = v * 8.98846567431158e307;
+        k = k - 1023;
+        if (k > 1023) {
+            v = v * 8.98846567431158e307;
+            k = k - 1023;
+            if (k > 1023) { k = 1023; }
+        }
+    } else if (k < -1022) {
+        v = v * 2.004168360008973e-292;
+        k = k + 969;
+        if (k < -1022) {
+            v = v * 2.004168360008973e-292;
+            k = k + 969;
+            if (k < -1022) { k = -1022; }
+        }
+    }
     u.i = (k + 1023) << 52;
     return v * u.d;
 }
 
-double exp(double x)
+/* e ** (x + more), where `more` is what x is short of by its rounding. */
+static double __py2bin_exp_of(double x, double more)
 {
+    double n, kd, hi, lo, r, c, p;
+    long long k;
     if (x != x) { return x; }
     if (x > 709.782712893384) { return 1.0e308 * 10.0; }
     if (x < -745.1332191019411) { return 0.0; }
-    double n = x * 1.4426950408889634;              /* x / ln 2 */
-    long long k = (long long)(n < 0.0 ? n - 0.5 : n + 0.5);
-    double kd = (double)k;
-    /* ln 2 split so k * ln2 is exact to more than 53 bits. */
-    double r = x - kd * 0.693147180369123816490 - kd * 1.90821492927058770002e-10;
-    double p = 1.0 + r * (1.0 + r * (0.5 + r * (0.1666666666666666574
+    n = x * 1.4426950408889634;              /* x / ln 2 */
+    k = (long long)(n < 0.0 ? n - 0.5 : n + 0.5);
+    kd = (double)k;
+    /* ln 2 split so k * ln2 is exact to more than 53 bits, and what the
+     * difference drops is kept: the sum below is of the small parts first. */
+    hi = x - kd * 0.693147180369123816490;
+    lo = kd * 1.90821492927058770002e-10 - more;
+    r = hi - lo;
+    c = (hi - r) - lo;
+    p = r * r * (0.5 + r * (0.1666666666666666574
         + r * (0.04166666666666666435 + r * (0.008333333333333333218
         + r * (0.001388888888888888785 + r * (0.0001984126984126984125
         + r * (0.00002480158730158730495 + r * (0.000002755731922398589
         + r * (2.75573192239858883e-07 + r * (2.50521083854417202e-08
         + r * (2.08767569878681002e-09 + r * (1.60590438368216133e-10
-        + r * 1.14707455977297245e-11)))))))))))));
-    return __py2bin_scalbn(p, k);
+        + r * 1.14707455977297245e-11))))))))))));
+    return __py2bin_scalbn(1.0 + (r + (p + (c + r * c))), k);
 }
+
+double exp(double x) { return __py2bin_exp_of(x, 0.0); }
 
 double log(double x)
 {
     if (x != x) { return x; }
     if (x < 0.0) { return 0.0 / 0.0; }
     if (x == 0.0) { return -1.0 / 0.0; }
+    if (x - x != 0.0) { return x; }
     union __PY2BIN_BITS u;
     u.d = x;
     long long k = ((u.i >> 52) & 2047) - 1023;
@@ -2025,11 +2076,16 @@ double log(double x)
     /* log m = 2 atanh t with t = (m-1)/(m+1); |t| <= 0.1716 */
     double t = (m - 1.0) / (m + 1.0);
     double s = t * t;
-    double p = 1.0 + s * (0.3333333333333333 + s * (0.2 + s * (0.14285714285714285
+    double p = 2.0 * s * (0.3333333333333333 + s * (0.2 + s * (0.14285714285714285
         + s * (0.1111111111111111 + s * (0.09090909090909091 + s * (0.07692307692307693
         + s * (0.06666666666666667 + s * (0.058823529411764705 + s * (0.05263157894736842
         + s * 0.047619047619047616)))))))));
-    return (double)k * 0.6931471805599453094 + 2.0 * t * p;
+    /* 2 t (1 + ...) written over m - 1, which is exact where t is rounded. */
+    double f = m - 1.0;
+    double half = 0.5 * f * f;
+    double kd = (double)k;
+    return kd * 6.93147180369123816490e-01
+        - ((half - (t * (half + p) + kd * 1.90821492927058770002e-10)) - f);
 }
 
 double __py2bin_sinpoly(double r)
@@ -2046,24 +2102,113 @@ double __py2bin_cospoly(double r)
         1.0 + s * (-0.5 + s * (0.041666666666666664 + s * (-0.001388888888888889 + s * (2.48015873015873e-05 + s * (-2.755731922398589e-07 + s * (2.08767569878681e-09 + s * (-1.1470745597729725e-11 + s * (4.779477332387385e-14 + s * (-1.5619206968586225e-16))))))))));
 }
 
+/* 2/pi as a fraction, 32 bits to a word: what an angle of any size takes. */
+static const unsigned int __py2bin_two_over_pi[40] = {
+    2734261102U, 1313084713U, 4230436817U, 4113882560U, 3680671129U,
+    1011060801U, 4266746795U, 3736847713U, 3072618042U, 1112396512U,
+    105459434U, 164729372U, 4263373596U, 2972297022U, 3900847605U,
+    784024708U, 3919343654U, 3026157121U, 965858873U, 2203269620U,
+    2625920907U, 3187222587U, 536385535U, 3724908559U, 4012839307U,
+    1510632735U, 1832287951U, 667617719U, 1330003814U, 2657085997U,
+    1965537991U, 3957715323U, 1023883767U, 2320667370U, 1811636145U,
+    529358088U, 1443049542U, 4235946923U, 4040145952U, 2599695901U
+};
+/* The rest of a large angle past the nearest quarter turn, and which quarter
+   it is. The angle is a whole number of 53 bits times a power of two, so the
+   turns that are whole can be left out of the product before it is made, and
+   what is kept is exact. */
+static double __py2bin_quarter(double x, long long *q)
+{
+    union __PY2BIN_BITS u;
+    unsigned long long w[6];
+    unsigned long long p[9];
+    unsigned long long low, high, carry, one;
+    long long e, from, s, i, up;
+    double f, unit;
+    u.d = x < 0.0 ? -x : x;
+    e = ((u.i >> 52) & 2047) - 1075;
+    low = (unsigned long long)((u.i & 4503599627370495LL) | 4503599627370496LL);
+    high = low >> 32;
+    low = low & 4294967295ULL;
+    from = e > 2 ? e - 2 : 0;
+    s = 192 + from - e;
+    for (i = 0; i < 6; i++) {
+        long long at = from / 32 + i;
+        long long by = from % 32;
+        one = ((unsigned long long)__py2bin_two_over_pi[at] << 32) | __py2bin_two_over_pi[at + 1];
+        w[5 - i] = (one >> (32 - by)) & 4294967295ULL;
+    }
+    for (i = 0; i < 9; i++) { p[i] = 0; }
+    carry = 0;
+    for (i = 0; i < 6; i++) {
+        one = w[i] * low + p[i] + carry;
+        p[i] = one & 4294967295ULL;
+        carry = one >> 32;
+    }
+    p[6] = carry;
+    carry = 0;
+    for (i = 0; i < 6; i++) {
+        one = w[i] * high + p[i + 1] + carry;
+        p[i + 1] = one & 4294967295ULL;
+        carry = one >> 32;
+    }
+    p[7] = carry;
+    /* Moved up until the point stands above p[6]: what is under it is the
+       part of a quarter, and the two bits over it say which. */
+    up = 224 - s;
+    for (i = 8; i >= 0; i--) {
+        long long at = i - up / 32;
+        one = at >= 0 ? p[at] << (up % 32) : 0;
+        if (at >= 1 && up % 32) { one = one | (p[at - 1] >> (32 - up % 32)); }
+        p[i] = one & 4294967295ULL;
+    }
+    *q = (long long)(p[7] & 3);
+    high = p[6] >> 31;
+    if (high) {
+        carry = 1;
+        for (i = 0; i < 7; i++) {
+            one = (p[i] ^ 4294967295ULL) + carry;
+            p[i] = one & 4294967295ULL;
+            carry = one >> 32;
+        }
+        *q = *q + 1;
+    }
+    f = 0.0;
+    unit = 1.0;
+    for (i = 6; i >= 0; i--) {
+        unit = unit / 4294967296.0;
+        f = f + (double)(long long)p[i] * unit;
+    }
+    f = f * 1.5707963267948966;
+    if (high) { f = -f; }
+    if (x < 0.0) { *q = -*q; f = -f; }
+    return f;
+}
+
 double __py2bin_trig(double x, long long want_cos)
 {
+    long long q;
+    double r;
     if (x != x) { return x; }
-    if (x < -1.0e9 || x > 1.0e9) { return 0.0 / 0.0; }
+    if (x - x != 0.0) { return 0.0 / 0.0; }
+    if (x < -1048576.0 || x > 1048576.0) {
+        r = __py2bin_quarter(x, &q);
+        q = (q + (want_cos ? 1 : 0)) & 3;
+        if (q == 0) { return __py2bin_sinpoly(r); }
+        if (q == 1) { return __py2bin_cospoly(r); }
+        if (q == 2) { return -__py2bin_sinpoly(r); }
+        return -__py2bin_cospoly(r);
+    }
     double n = x * 0.6366197723675814;              /* x / (pi/2) */
     long long k = (long long)(n < 0.0 ? n - 0.5 : n + 0.5);
     double kd = (double)k;
-    /* pi/2 in three pieces, so the reduced argument stays accurate. */
-    /* pi/2 split so that kd * (each part) is exact: the leading part has 33
-     * significant bits and the rest are zero, which is what stops the
-     * subtraction from cancelling away the low bits of r for large x. */
-    /* pi/2 as a leading part with 33 significant bits (so kd * it is exact)
-     * plus its tail. Subtracting a third piece here would double-count the
-     * tail: the further stages of the classic reduction refine the REMAINDER,
-     * they are not additional terms. */
-    double r = x - kd * 1.57079632673412561417e+00;
-    r = r - kd * 6.07710050650619224932e-11;
-    long long q = (k + (want_cos ? 1 : 0)) & 3;
+    /* pi/2 in three pieces. The first two have 33 significant bits each, so
+       the quarters below a million times either is exact, and an angle next
+       to a quarter turn loses nothing to the subtraction. */
+    r = x - kd * 1.57079632673412561417e+00;
+    r = r - kd * 6.07710050630396597660e-11;
+    r = r - kd * 2.02226624879595063154e-21;
+    q = (k + (want_cos ? 1 : 0)) & 3;
     if (q < 0) { q = q + 4; }
     if (q == 0) { return __py2bin_sinpoly(r); }
     if (q == 1) { return __py2bin_cospoly(r); }
@@ -2075,31 +2220,147 @@ double sin(double x) { return __py2bin_trig(x, 0); }
 double cos(double x) { return __py2bin_trig(x, 1); }
 double tan(double x) { return sin(x) / cos(x); }
 
+/* A product and what its rounding dropped, for numbers no larger than two.
+ * Each is cut in halves whose products are exact. */
+static double __py2bin_times(double a, double b, double *low)
+{
+    double p = a * b;
+    double t = 134217729.0 * a;
+    double ah = t - (t - a);
+    double al = a - ah;
+    double bh, bl;
+    t = 134217729.0 * b;
+    bh = t - (t - b);
+    bl = b - bh;
+    *low = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    return p;
+}
+
+/* x ** n for a whole n up to 1024: by squaring, each step kept to twice the
+ * bits and with its power of two apart, so neither the rounding of ten
+ * squarings nor a square past the range is in the answer. */
+static double __py2bin_whole_power(double x, long long n, long long under)
+{
+    union __PY2BIN_BITS u;
+    double bh, bl, ah, al, h, l, t;
+    long long be, ae;
+    int negative = x < 0.0 && (n & 1);
+    u.d = x < 0.0 ? -x : x;
+    be = 0;
+    if (u.i < 4503599627370496LL) { u.d = u.d * 18014398509481984.0; be = -54; }
+    be = be + ((u.i >> 52) & 2047) - 1023;
+    u.i = (u.i & 4503599627370495LL) | (1023LL << 52);
+    bh = u.d; bl = 0.0;
+    ah = 1.0; al = 0.0; ae = 0;
+    while (n > 0) {
+        if (n & 1) {
+            h = __py2bin_times(ah, bh, &l);
+            l = l + (ah * bl + al * bh);
+            ah = h + l; al = l - (ah - h);
+            ae = ae + be;
+            if (ah >= 2.0) { ah = ah * 0.5; al = al * 0.5; ae = ae + 1; }
+        }
+        n = n >> 1;
+        if (n > 0) {
+            h = __py2bin_times(bh, bh, &l);
+            l = l + 2.0 * bh * bl;
+            bh = h + l; bl = l - (bh - h);
+            be = be + be;
+            if (bh >= 2.0) { bh = bh * 0.5; bl = bl * 0.5; be = be + 1; }
+        }
+    }
+    if (under) {
+        t = 1.0 / ah;
+        h = __py2bin_times(t, ah, &l);
+        ah = t + t * (((1.0 - h) - l) - t * al);
+        ae = -ae;
+    }
+    ah = __py2bin_scalbn(ah, ae);
+    return negative ? -ah : ah;
+}
+
+/* e ** (y log x) for x above zero and finite. The logarithm is kept to twice
+ * the bits, because what it is short of the exponential multiplies by y. */
+static double __py2bin_real_power(double x, double y)
+{
+    union __PY2BIN_BITS u;
+    double m, a, b, t, tl, s, sl, h, l, p, q, kd, r;
+    long long k = 0;
+    u.d = x;
+    if (u.i < 4503599627370496LL) { u.d = u.d * 18014398509481984.0; k = -54; }
+    k = k + ((u.i >> 52) & 2047) - 1023;
+    u.i = (u.i & 4503599627370495LL) | (1023LL << 52);
+    m = u.d;
+    if (m > 1.4142135623730951) { m = m * 0.5; k = k + 1; }
+    kd = (double)k;
+    /* t = (m-1)/(m+1), and log m = 2 (t + t^3/3 + t^5/5 + ...) */
+    a = m - 1.0;
+    b = m + 1.0;
+    r = m - (b - 1.0);
+    t = a / b;
+    h = __py2bin_times(t, b, &l);
+    tl = (((a - h) - l) - t * r) / b;
+    s = __py2bin_times(t, t, &sl);
+    sl = sl + 2.0 * t * tl;
+    p = s * (0.2 + s * (0.14285714285714285 + s * (0.1111111111111111
+        + s * (0.09090909090909091 + s * (0.07692307692307693 + s * (0.06666666666666667
+        + s * (0.058823529411764705 + s * (0.05263157894736842 + s * 0.047619047619047616))))))));
+    /* 1/3 + p, times t^2, times t: what follows the first term. */
+    q = 0.3333333333333333 + p;
+    r = (0.3333333333333333 - q) + p + 1.850371707708594e-17;
+    h = __py2bin_times(s, q, &l);
+    l = l + s * r + sl * q;
+    a = __py2bin_times(t, h, &b);
+    b = b + t * l + tl * h;
+    /* The sum of it all, the largest first: k ln 2 in two pieces, t, the rest. */
+    m = kd * 6.93147180369123816490e-01;
+    h = m + 2.0 * t;
+    l = (kd == 0.0 ? 2.0 * t - h : (m - h) + 2.0 * t);
+    s = h + 2.0 * a;
+    l = l + ((h - s) + 2.0 * a) + 2.0 * tl + 2.0 * b + kd * 1.90821492927058770002e-10;
+    h = s + l;
+    l = l - (h - s);
+    /* Times y. Past this either way there is no double left to answer. */
+    p = y * h;
+    if (p > 750.0) { return 1.0e308 * 10.0; }
+    if (p < -800.0) { return 0.0; }
+    if (y > 1.0e150 || y < -1.0e150) { return exp(y * h); }
+    p = __py2bin_times(h, y, &q);
+    q = q + y * l;
+    r = p + q;
+    return __py2bin_exp_of(r, q - (r - p));
+}
+
 double pow(double x, double y)
 {
-    if (y == 0.0) { return 1.0; }
-    /* An integral exponent is exact by repeated squaring; going through
-     * exp(y log x) would lose the last bit or two. */
-    double ay = y < 0.0 ? -y : y;
-    if (ay <= 1024.0 && ay == (double)(long long)ay && x == x) {
-        long long e = (long long)ay;
-        double base = x;
-        double acc = 1.0;
-        while (e > 0) {
-            if (e & 1) { acc = acc * base; }
-            base = base * base;
-            e = e >> 1;
-        }
-        return y < 0.0 ? 1.0 / acc : acc;
+    double ay, t;
+    int odd;
+    if (y == 0.0 || x == 1.0) { return 1.0; }
+    if (x != x || y != y) { return x + y; }
+    ay = y < 0.0 ? -y : y;
+    /* Every double past 2**53 is a whole number, and an even one. */
+    odd = ay < 9007199254740992.0 && ay == (double)(long long)ay && ((long long)ay & 1);
+    if (y - y != 0.0) {                         /* an infinite exponent */
+        t = x < 0.0 ? -x : x;
+        if (t == 1.0) { return 1.0; }
+        return (t > 1.0) == (y > 0.0) ? ay : 0.0;
     }
-    if (x != x || y != y) { return 0.0 / 0.0; }
-    if (x == 0.0) { return y < 0.0 ? 1.0 / 0.0 : 0.0; }
-    if (x > 0.0) { return exp(y * log(x)); }
+    if (x == 0.0 || x - x != 0.0) {
+        /* Zero for an infinity taken down or a zero taken up, else infinite -
+         * with the sign of x where the exponent is odd, and a zero's sign is
+         * only seen by dividing by it. */
+        t = (x == 0.0) == (y > 0.0) ? 0.0 : ay / 0.0;
+        return odd && (x < 0.0 || 1.0 / x < 0.0) ? -t : t;
+    }
+    if (ay <= 1024.0 && ay == (double)(long long)ay) {
+        return __py2bin_whole_power(x, (long long)ay, y < 0.0);
+    }
+    if (y == 0.5 && x > 0.0) { return sqrt(x); }
+    if (x > 0.0) { return __py2bin_real_power(x, y); }
     /* A negative base is defined only for an integral exponent. */
-    double t = y < 0.0 ? -y : y;
-    if (t != (double)(long long)t) { return 0.0 / 0.0; }
-    double magnitude = exp(y * log(-x));
-    return ((long long)t & 1) ? -magnitude : magnitude;
+    if (ay < 9007199254740992.0 && ay != (double)(long long)ay) { return 0.0 / 0.0; }
+    t = __py2bin_real_power(-x, y);
+    return odd ? -t : t;
 }
 """
 
@@ -2643,7 +2904,7 @@ typedef struct _OVERLAPPED {
    not declare, and the compiler says so rather than pretending. */
 extern void Sleep(DWORD);
 extern DWORD GetTickCount(void);
-extern DWORD GetTickCount64(void);
+extern ULONGLONG GetTickCount64(void);
 extern DWORD GetLastError(void);
 extern void SetLastError(DWORD);
 extern DWORD GetCurrentProcessId(void);
@@ -2653,8 +2914,11 @@ extern BOOL CloseHandle(HANDLE);
 extern BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD, LPVOID);
 extern BOOL ReadFile(HANDLE, LPVOID, DWORD, LPDWORD, LPVOID);
 extern HANDLE CreateFileA(LPCSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
+extern HANDLE CreateFileW(LPCWSTR, DWORD, DWORD, LPVOID, DWORD, DWORD, HANDLE);
 extern BOOL DeleteFileA(LPCSTR);
+extern BOOL DeleteFileW(LPCWSTR);
 extern DWORD GetFileSize(HANDLE, LPDWORD);
+extern BOOL GetFileSizeEx(HANDLE, LPVOID);
 extern BOOL SetConsoleOutputCP(UINT);
 extern BOOL SetConsoleCP(UINT);
 extern BOOL SetConsoleTextAttribute(HANDLE, WORD);
@@ -2729,12 +2993,24 @@ extern void SysFreeString(BSTR);
 extern UINT SysStringLen(BSTR);
 extern BOOL MessageBeep(UINT);
 extern BOOL CreateDirectoryA(LPCSTR, LPVOID);
+extern BOOL CreateDirectoryW(LPCWSTR, LPVOID);
 extern BOOL RemoveDirectoryA(LPCSTR);
+extern BOOL RemoveDirectoryW(LPCWSTR);
 extern BOOL MoveFileA(LPCSTR, LPCSTR);
+#ifndef MOVEFILE_REPLACE_EXISTING
+#define MOVEFILE_REPLACE_EXISTING 0x00000001
+#define MOVEFILE_COPY_ALLOWED 0x00000002
+#endif
+extern BOOL MoveFileExA(LPCSTR, LPCSTR, DWORD);
+extern BOOL MoveFileExW(LPCWSTR, LPCWSTR, DWORD);
 extern DWORD GetFileAttributesA(LPCSTR);
+extern DWORD GetFileAttributesW(LPCWSTR);
 extern DWORD SetFilePointer(HANDLE, LONG, LPVOID, DWORD);
+extern BOOL SetFilePointerEx(HANDLE, long long, LPVOID, DWORD);
 extern DWORD GetCurrentDirectoryA(DWORD, LPSTR);
+extern DWORD GetCurrentDirectoryW(DWORD, LPWSTR);
 extern DWORD GetTempPathA(DWORD, LPSTR);
+extern DWORD GetTempPathW(DWORD, LPWSTR);
 
 #define INVALID_FILE_ATTRIBUTES ((DWORD)-1)
 #define FILE_ATTRIBUTE_DIRECTORY 0x00000010
@@ -3138,8 +3414,15 @@ static long __py2bin_in_block(char *__into, long __n) {
     unsigned long __got = 0;
     long __i = 0;
     long __o = 0;
-    if (!ReadFile(GetStdHandle((unsigned long)-10), __into, (unsigned long)__n, &__got, 0)) {
+    unsigned long __more = 0;
+    /* One less than there is room for: a CR that ends the block needs the
+       byte after it, to see whether the two are the end of a line. */
+    if (!ReadFile(GetStdHandle((unsigned long)-10), __into, (unsigned long)(__n - 1), &__got, 0)) {
         return 0;
+    }
+    if (__got > 0 && __into[__got - 1] == 13
+        && ReadFile(GetStdHandle((unsigned long)-10), __into + __got, 1, &__more, 0)) {
+        __got = __got + __more;
     }
     /* Read as text, which is what `cin` reads on Windows: a line that ends
        in \\r\\n there ends in \\n here, as it does everywhere else. */
@@ -3200,38 +3483,88 @@ _PY2BIN_FS_H = """
 #ifdef _WIN32
 #include <windows.h>
 
+/* The name as the kernel keeps it. A narrow name is UTF-8, which is what a
+   literal, a `path` and a wide string that was narrowed all are - and the
+   functions ending in `A` read it in the code page of the machine instead,
+   so a name outside ASCII became another name on the disk. One that is not
+   UTF-8 came from such a function, a word of the command line for instance,
+   and is read in that code page. What does not fit is no name at all: cut
+   short, it would be the name of something else. */
+static int __py2bin_fs_name(const char *__p, wchar_t *__into) {
+    __into[0] = 0;
+    if (MultiByteToWideChar(65001, 8, __p, -1, __into, 1024) > 0) { return 1; }
+    if (MultiByteToWideChar(0, 0, __p, -1, __into, 1024) > 0) { return 1; }
+    __into[0] = 0;
+    return 0;
+}
+
+static DWORD __py2bin_fs_about(const char *__p) {
+    wchar_t __name[1024];
+    if (!__py2bin_fs_name(__p, __name)) { return INVALID_FILE_ATTRIBUTES; }
+    return GetFileAttributesW(__name);
+}
+
+static void *__py2bin_fs_handle(const char *__p, DWORD __access, DWORD __how) {
+    wchar_t __name[1024];
+    if (!__py2bin_fs_name(__p, __name)) { return INVALID_HANDLE_VALUE; }
+    return CreateFileW(__name, __access, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                       __how, FILE_ATTRIBUTE_NORMAL, 0);
+}
+
 int __py2bin_fs_exists(const char *__p) {
-    return GetFileAttributesA(__p) != INVALID_FILE_ATTRIBUTES;
+    return __py2bin_fs_about(__p) != INVALID_FILE_ATTRIBUTES;
 }
 
 int __py2bin_fs_is_directory(const char *__p) {
-    unsigned int __held = GetFileAttributesA(__p);
+    DWORD __held = __py2bin_fs_about(__p);
     if (__held == INVALID_FILE_ATTRIBUTES) { return 0; }
     return (__held & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-long __py2bin_fs_size(const char *__p) {
+/* A size and a place in a file are `long long` throughout: a `long` has four
+   bytes here, and a file of more than two gigabytes does not fit one. */
+long long __py2bin_fs_size(const char *__p) {
     void *__handle;
-    unsigned int __held;
-    __handle = CreateFileA(__p, GENERIC_READ, FILE_SHARE_READ, 0,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+    long long __held;
+    __held = 0;
+    __handle = __py2bin_fs_handle(__p, GENERIC_READ, OPEN_EXISTING);
     if (__handle == INVALID_HANDLE_VALUE) { return -1; }
-    __held = GetFileSize(__handle, 0);
+    if (!GetFileSizeEx(__handle, &__held)) { __held = -1; }
     CloseHandle(__handle);
-    return (long)__held;
+    return __held;
 }
 
-int __py2bin_fs_mkdir(const char *__p) { return CreateDirectoryA(__p, 0) != 0; }
-int __py2bin_fs_rmdir(const char *__p) { return RemoveDirectoryA(__p) != 0; }
-int __py2bin_fs_unlink(const char *__p) { return DeleteFileA(__p) != 0; }
-int __py2bin_fs_rename(const char *__a, const char *__b) {
-    return MoveFileA(__a, __b) != 0;
+int __py2bin_fs_mkdir(const char *__p) {
+    wchar_t __name[1024];
+    return __py2bin_fs_name(__p, __name) && CreateDirectoryW(__name, 0) != 0;
 }
+int __py2bin_fs_rmdir(const char *__p) {
+    wchar_t __name[1024];
+    return __py2bin_fs_name(__p, __name) && RemoveDirectoryW(__name) != 0;
+}
+int __py2bin_fs_unlink(const char *__p) {
+    wchar_t __name[1024];
+    return __py2bin_fs_name(__p, __name) && DeleteFileW(__name) != 0;
+}
+int __py2bin_fs_rename(const char *__a, const char *__b) {
+    wchar_t __from[1024];
+    wchar_t __to[1024];
+    if (!__py2bin_fs_name(__a, __from) || !__py2bin_fs_name(__b, __to)) { return 0; }
+    return MoveFileExW(__from, __to,
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+}
+int __py2bin_fs_narrow(const wchar_t *__wide, char *__into, int __room);
 int __py2bin_fs_cwd(char *__into, int __room) {
-    return (int)GetCurrentDirectoryA((unsigned int)__room, __into);
+    wchar_t __name[1024];
+    __name[0] = 0;
+    if (GetCurrentDirectoryW(1024, __name) >= 1024) { __name[0] = 0; }
+    return __py2bin_fs_narrow(__name, __into, __room);
 }
 int __py2bin_fs_tempdir(char *__into, int __room) {
-    return (int)GetTempPathA((unsigned int)__room, __into);
+    wchar_t __name[1024];
+    __name[0] = 0;
+    if (GetTempPathW(1024, __name) >= 1024) { __name[0] = 0; }
+    return __py2bin_fs_narrow(__name, __into, __room);
 }
 
 /* A path on Windows is UTF-16 and py2bin's `path` holds UTF-8, so a path
@@ -3269,37 +3602,88 @@ int __py2bin_fs_widen(const char *__narrow, wchar_t *__into, int __room) {
 #endif
 long long __py2bin_file_open(const char *__p, int __writing, int __append) {
     void *__h;
-    if (__writing == 2) {
+    if (__writing >= 2) {
         /* Read and write, keeping what is there: `fstream f(p, in | out)`,
            which is how a program fills a file in at an offset. The file has
-           to exist, which is what C++ says of that pair of flags. */
-        __h = CreateFileA(__p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, 0,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+           to exist, which is what C++ says of that pair of flags. With
+           `trunc` as well (3) it is emptied, with `app` (4) kept, and
+           neither has to find it there. */
+        __h = __py2bin_fs_handle(__p, GENERIC_READ | GENERIC_WRITE,
+                                 __writing == 2 ? OPEN_EXISTING : (__writing == 3 ? CREATE_ALWAYS : OPEN_ALWAYS));
+        if (__h != INVALID_HANDLE_VALUE && __writing == 4) { SetFilePointerEx(__h, 0, 0, FILE_END); }
     } else if (__writing) {
-        __h = CreateFileA(__p, GENERIC_WRITE, FILE_SHARE_READ, 0,
-                          __append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
-        if (__h != INVALID_HANDLE_VALUE && __append) { SetFilePointer(__h, 0, 0, FILE_END); }
+        __h = __py2bin_fs_handle(__p, GENERIC_WRITE, __append ? OPEN_ALWAYS : CREATE_ALWAYS);
+        if (__h != INVALID_HANDLE_VALUE && __append) { SetFilePointerEx(__h, 0, 0, FILE_END); }
     } else {
-        __h = CreateFileA(__p, GENERIC_READ, FILE_SHARE_READ, 0,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+        __h = __py2bin_fs_handle(__p, GENERIC_READ, OPEN_EXISTING);
     }
     if (__h == INVALID_HANDLE_VALUE) { return -1; }
     return (long long)__h;
 }
-long __py2bin_file_read(long long __h, void *__into, long __n) {
-    unsigned int __got;
-    __got = 0;
-    if (!ReadFile((void *)__h, __into, (unsigned int)__n, &__got, 0)) { return -1; }
-    return (long)__got;
+/* Whether what is read has `\\r\\n` for the end of a line: here, unless the
+   file was opened as binary. */
+int __py2bin_file_is_text(int __binary) { return __binary == 0; }
+/* One call moves at most what a DWORD counts, so more than that is moved a
+   gigabyte at a time. */
+long long __py2bin_file_read(long long __h, void *__into, long long __n) {
+    DWORD __got;
+    long long __done;
+    long long __ask;
+    __done = 0;
+    while (__done < __n) {
+        __ask = __n - __done;
+        if (__ask > 1073741824) { __ask = 1073741824; }
+        __got = 0;
+        if (!ReadFile((void *)__h, (char *)__into + __done, (DWORD)__ask, &__got, 0)) {
+            return __done > 0 ? __done : -1;
+        }
+        __done = __done + (long long)__got;
+        if ((long long)__got < __ask) { break; }
+    }
+    return __done;
 }
-long __py2bin_file_write(long long __h, const void *__from, long __n) {
-    unsigned int __put;
-    __put = 0;
-    if (!WriteFile((void *)__h, __from, (unsigned int)__n, &__put, 0)) { return -1; }
-    return (long)__put;
+long long __py2bin_file_write(long long __h, const void *__from, long long __n) {
+    DWORD __put;
+    long long __done;
+    long long __ask;
+    __done = 0;
+    while (__done < __n) {
+        __ask = __n - __done;
+        if (__ask > 1073741824) { __ask = 1073741824; }
+        __put = 0;
+        if (!WriteFile((void *)__h, (const char *)__from + __done, (DWORD)__ask, &__put, 0)) {
+            return __done > 0 ? __done : -1;
+        }
+        __done = __done + (long long)__put;
+        if ((long long)__put < __ask) { break; }
+    }
+    return __done;
 }
-long __py2bin_file_seek(long long __h, long __off, int __whence) {
-    return (long)SetFilePointer((void *)__h, __off, 0, (unsigned int)__whence);
+/* The same for a file that may be text, where each `\\n` goes out as
+   `\\r\\n`. Answers how many of the characters given were written. */
+long long __py2bin_file_write_lines(long long __h, const char *__from, long long __n, int __text) {
+    char __held[512];
+    long long __i;
+    int __k;
+    if (!__text) { return __py2bin_file_write(__h, __from, __n); }
+    __k = 0;
+    for (__i = 0; __i < __n; __i = __i + 1) {
+        if (__k > 509) {
+            if (__py2bin_file_write(__h, __held, __k) != __k) { return -1; }
+            __k = 0;
+        }
+        if (__from[__i] == 10) { __held[__k] = 13; __k = __k + 1; }
+        __held[__k] = __from[__i];
+        __k = __k + 1;
+    }
+    if (__k > 0 && __py2bin_file_write(__h, __held, __k) != __k) { return -1; }
+    return __n;
+}
+long long __py2bin_file_seek(long long __h, long long __off, int __whence) {
+    long long __now;
+    __now = 0;
+    if (!SetFilePointerEx((void *)__h, __off, &__now, (DWORD)__whence)) { return -1; }
+    return __now;
 }
 void __py2bin_file_close(long long __h) { CloseHandle((void *)__h); }
 #else
@@ -3325,9 +3709,9 @@ int __py2bin_fs_is_directory(const char *__p) {
     return __back < 0;
 }
 
-long __py2bin_fs_size(const char *__p) {
+long long __py2bin_fs_size(const char *__p) {
     long __fd;
-    long __size;
+    long long __size;
     __fd = __py2bin_open(__p, 0, 0);
     if (__fd < 0) { return -1; }
     __size = __py2bin_lseek(__fd, 0, 2);
@@ -3442,8 +3826,17 @@ long long __py2bin_file_open(const char *__p, int __writing, int __append) {
     /* O_RDWR is 2 on both, and neither creates nor truncates: `fstream f(p,
        in | out)` fills a file in at an offset and the file has to exist,
        which is what C++ says of that pair of flags. */
-    if (__writing == 2) {
+    if (__writing >= 2) {
+        /* With `trunc` as well (3) it is emptied, with `app` (4) written at
+           its end, and neither has to find it there. */
         __flags = 2;
+#ifdef __py2bin_darwin__
+        if (__writing == 3) { __flags = 2 | 0x200 | 0x400; }
+        if (__writing == 4) { __flags = 2 | 0x200 | 8; }
+#else
+        if (__writing == 3) { __flags = 2 | 0x40 | 0x200; }
+        if (__writing == 4) { __flags = 2 | 0x40 | 0x400; }
+#endif
     } else {
 #ifdef __py2bin_darwin__
     __flags = __writing ? (1 | 0x200 | (__append ? 8 : 0x400)) : 0;
@@ -3453,16 +3846,20 @@ long long __py2bin_file_open(const char *__p, int __writing, int __append) {
     }
     __fd = __py2bin_open(__p, __flags, 420);
     if (__fd < 0) { return -1; }
+    /* A file opened to be added to is at its end from the start, which is
+       what asking for the place says before anything is written. */
+    if (__writing == 4 || (__writing == 1 && __append)) { __py2bin_lseek(__fd, 0, 2); }
     return (long long)__fd;
 }
-long __py2bin_file_read(long long __h, void *__into, long __n) {
-    return (long)__py2bin_read((int)__h, __into, __n);
+int __py2bin_file_is_text(int __binary) { return 0; }
+long long __py2bin_file_read(long long __h, void *__into, long long __n) {
+    return (long long)__py2bin_read((int)__h, __into, __n);
 }
-long __py2bin_file_write(long long __h, const void *__from, long __n) {
-    return (long)__py2bin_write((int)__h, __from, __n);
+long long __py2bin_file_write(long long __h, const void *__from, long long __n) {
+    return (long long)__py2bin_write((int)__h, __from, __n);
 }
-long __py2bin_file_seek(long long __h, long __off, int __whence) {
-    return (long)__py2bin_lseek((int)__h, __off, __whence);
+long long __py2bin_file_seek(long long __h, long long __off, int __whence) {
+    return (long long)__py2bin_lseek((int)__h, __off, __whence);
 }
 void __py2bin_file_close(long long __h) { __py2bin_close((int)__h); }
 #endif
@@ -3541,14 +3938,14 @@ _STRING_H = """
 #define NULL ((void *)0)
 #endif
 
-unsigned long strlen(const char *__s) {
-    unsigned long __n = 0;
+size_t strlen(const char *__s) {
+    size_t __n = 0;
     while (__s[__n] != 0) { __n = __n + 1; }
     return __n;
 }
 
 int strcmp(const char *__a, const char *__b) {
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__a[__i] != 0 && __a[__i] == __b[__i]) { __i = __i + 1; }
     /* C fixes the sign and leaves the magnitude open; the difference is what
        every implementation returns, so a program that prints it prints the
@@ -3557,8 +3954,8 @@ int strcmp(const char *__a, const char *__b) {
     return (int)(unsigned char)__a[__i] - (int)(unsigned char)__b[__i];
 }
 
-int strncmp(const char *__a, const char *__b, unsigned long __n) {
-    unsigned long __i = 0;
+int strncmp(const char *__a, const char *__b, size_t __n) {
+    size_t __i = 0;
     while (__i < __n) {
         if (__a[__i] != __b[__i]) {
             return (int)(unsigned char)__a[__i] - (int)(unsigned char)__b[__i];
@@ -3570,14 +3967,14 @@ int strncmp(const char *__a, const char *__b, unsigned long __n) {
 }
 
 char *strcpy(char *__to, const char *__from) {
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__from[__i] != 0) { __to[__i] = __from[__i]; __i = __i + 1; }
     __to[__i] = 0;
     return __to;
 }
 
-char *strncpy(char *__to, const char *__from, unsigned long __n) {
-    unsigned long __i = 0;
+char *strncpy(char *__to, const char *__from, size_t __n) {
+    size_t __i = 0;
     while (__i < __n && __from[__i] != 0) { __to[__i] = __from[__i]; __i = __i + 1; }
     /* C pads the rest with zeros and does not terminate a full copy. */
     while (__i < __n) { __to[__i] = 0; __i = __i + 1; }
@@ -3585,16 +3982,16 @@ char *strncpy(char *__to, const char *__from, unsigned long __n) {
 }
 
 char *strcat(char *__to, const char *__from) {
-    unsigned long __at = strlen(__to);
-    unsigned long __i = 0;
+    size_t __at = strlen(__to);
+    size_t __i = 0;
     while (__from[__i] != 0) { __to[__at + __i] = __from[__i]; __i = __i + 1; }
     __to[__at + __i] = 0;
     return __to;
 }
 
-char *strncat(char *__to, const char *__from, unsigned long __n) {
-    unsigned long __at = strlen(__to);
-    unsigned long __i = 0;
+char *strncat(char *__to, const char *__from, size_t __n) {
+    size_t __at = strlen(__to);
+    size_t __i = 0;
     while (__i < __n && __from[__i] != 0) {
         __to[__at + __i] = __from[__i];
         __i = __i + 1;
@@ -3604,7 +4001,7 @@ char *strncat(char *__to, const char *__from, unsigned long __n) {
 }
 
 char *strchr(const char *__s, int __c) {
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (1) {
         if (__s[__i] == (char)__c) { return (char *)(__s + __i); }
         if (__s[__i] == 0) { return NULL; }
@@ -3614,7 +4011,7 @@ char *strchr(const char *__s, int __c) {
 
 char *strrchr(const char *__s, int __c) {
     char *__found = NULL;
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (1) {
         if (__s[__i] == (char)__c) { __found = (char *)(__s + __i); }
         if (__s[__i] == 0) { return __found; }
@@ -3623,8 +4020,8 @@ char *strrchr(const char *__s, int __c) {
 }
 
 char *strstr(const char *__hay, const char *__needle) {
-    unsigned long __i = 0;
-    unsigned long __j;
+    size_t __i = 0;
+    size_t __j;
     if (__needle[0] == 0) { return (char *)__hay; }
     while (__hay[__i] != 0) {
         __j = 0;
@@ -3637,18 +4034,65 @@ char *strstr(const char *__hay, const char *__needle) {
     return NULL;
 }
 
-void *memcpy(void *__to, const void *__from, unsigned long __n) {
+size_t strspn(const char *__s, const char *__set) {
+    size_t __n = 0;
+    while (__s[__n] != 0 && strchr(__set, __s[__n]) != 0) { __n = __n + 1; }
+    return __n;
+}
+
+size_t strcspn(const char *__s, const char *__set) {
+    size_t __n = 0;
+    while (__s[__n] != 0 && strchr(__set, __s[__n]) == 0) { __n = __n + 1; }
+    return __n;
+}
+
+char *strpbrk(const char *__s, const char *__set) {
+    size_t __n = strcspn(__s, __set);
+    return __s[__n] == 0 ? (char *)0 : (char *)__s + __n;
+}
+
+/* The next piece between the characters of the set, ended where it lies. */
+static char *__py2bin_strtok_at = 0;
+char *strtok(char *__s, const char *__set) {
+    char *__piece = __s != 0 ? __s : __py2bin_strtok_at;
+    size_t __n;
+    if (__piece == 0) { return (char *)0; }
+    __piece = __piece + strspn(__piece, __set);
+    if (*__piece == 0) { __py2bin_strtok_at = (char *)0; return (char *)0; }
+    __n = strcspn(__piece, __set);
+    if (__piece[__n] == 0) { __py2bin_strtok_at = (char *)0; }
+    else { __piece[__n] = 0; __py2bin_strtok_at = __piece + __n + 1; }
+    return __piece;
+}
+
+size_t strnlen(const char *__s, size_t __most) {
+    size_t __n = 0;
+    while (__n < __most && __s[__n] != 0) { __n = __n + 1; }
+    return __n;
+}
+
+void *memchr(const void *__s, int __c, size_t __n) {
+    const unsigned char *__at = (const unsigned char *)__s;
+    size_t __i = 0;
+    while (__i < __n) {
+        if (__at[__i] == (unsigned char)__c) { return (void *)(__at + __i); }
+        __i = __i + 1;
+    }
+    return (void *)0;
+}
+
+void *memcpy(void *__to, const void *__from, size_t __n) {
     unsigned char *__d = (unsigned char *)__to;
     const unsigned char *__s = (const unsigned char *)__from;
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__i < __n) { __d[__i] = __s[__i]; __i = __i + 1; }
     return __to;
 }
 
-void *memmove(void *__to, const void *__from, unsigned long __n) {
+void *memmove(void *__to, const void *__from, size_t __n) {
     unsigned char *__d = (unsigned char *)__to;
     const unsigned char *__s = (const unsigned char *)__from;
-    unsigned long __i;
+    size_t __i;
     /* Backwards when they overlap the wrong way, which is the whole of what
        memmove promises over memcpy. */
     if (__d > __s) {
@@ -3661,17 +4105,17 @@ void *memmove(void *__to, const void *__from, unsigned long __n) {
     return __to;
 }
 
-void *memset(void *__to, int __value, unsigned long __n) {
+void *memset(void *__to, int __value, size_t __n) {
     unsigned char *__d = (unsigned char *)__to;
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__i < __n) { __d[__i] = (unsigned char)__value; __i = __i + 1; }
     return __to;
 }
 
-int memcmp(const void *__a, const void *__b, unsigned long __n) {
+int memcmp(const void *__a, const void *__b, size_t __n) {
     const unsigned char *__x = (const unsigned char *)__a;
     const unsigned char *__y = (const unsigned char *)__b;
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__i < __n) {
         if (__x[__i] != __y[__i]) { return (int)__x[__i] - (int)__y[__i]; }
         __i = __i + 1;
@@ -3696,14 +4140,14 @@ _WCHAR_H = """
 #endif
 #endif
 
-unsigned long wcslen(const wchar_t *__s) {
-    unsigned long __n = 0;
+size_t wcslen(const wchar_t *__s) {
+    size_t __n = 0;
     while (__s[__n] != 0) { __n = __n + 1; }
     return __n;
 }
 
 int wcscmp(const wchar_t *__a, const wchar_t *__b) {
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__a[__i] != 0 && __a[__i] == __b[__i]) { __i = __i + 1; }
     /* C fixes the sign and leaves the magnitude open. The difference is what
        every implementation returns, so a program that prints the result
@@ -3712,7 +4156,7 @@ int wcscmp(const wchar_t *__a, const wchar_t *__b) {
 }
 
 wchar_t *wcscpy(wchar_t *__to, const wchar_t *__from) {
-    unsigned long __i = 0;
+    size_t __i = 0;
     while (__from[__i] != 0) { __to[__i] = __from[__i]; __i = __i + 1; }
     __to[__i] = 0;
     return __to;
@@ -3758,7 +4202,9 @@ static size_t __py2bin_heap_base = 0;
    they go: a program that builds strings in a loop ran the arena dry. */
 #define __PY2BIN_HEAP_CLASSES 64
 static size_t __py2bin_heap_free[64];
-static long __py2bin_heap_held = 0;
+/* Eight bytes on every target, because that is what the swap below writes:
+   a `long` is four on Windows, and the static beside it was the other four. */
+static long long __py2bin_heap_held = 0;
 #define __PY2BIN_BLOCK_LIVE ((size_t)0x70793262696e4cULL)
 #define __PY2BIN_BLOCK_FREE ((size_t)0x70793262696e46ULL)
 
@@ -3794,7 +4240,7 @@ static size_t __py2bin_heap_class_of(size_t __n) {
    taken in order. */
 static void __py2bin_heap_take(void) {
     while (__py2bin_atomic_swap(&__py2bin_heap_held, 1) != 0) {
-        while (*(volatile long *)&__py2bin_heap_held != 0) { }
+        while (*(volatile long long *)&__py2bin_heap_held != 0) { }
     }
 }
 
@@ -3823,16 +4269,16 @@ void *malloc(size_t __n) {
        it did so with a releasing store, after the base and the bump were
        written. */
     if (*(volatile size_t *)&__py2bin_heap_end == (size_t)0
-        && (size_t)__py2bin_atomic_add((long *)&__py2bin_heap_end, 0) == 0) {
-        if (__py2bin_atomic_add((long *)&__py2bin_heap_claimed, 1) == 0) {
+        && (size_t)__py2bin_atomic_add((long long *)&__py2bin_heap_end, 0) == 0) {
+        if (__py2bin_atomic_add((long long *)&__py2bin_heap_claimed, 1) == 0) {
             __py2bin_heap_bump = (size_t)__py2bin_arena();
             __py2bin_heap_base = __py2bin_heap_bump;
             __py2bin_atomic_add(
-                (long *)&__py2bin_heap_end,
-                (long)(__py2bin_heap_bump + __PY2BIN_ARENA_BYTES));
+                (long long *)&__py2bin_heap_end,
+                (long long)(__py2bin_heap_bump + __PY2BIN_ARENA_BYTES));
         } else {
             while ((size_t)__py2bin_atomic_add(
-                       (long *)&__py2bin_heap_end, 0) == 0) { }
+                       (long long *)&__py2bin_heap_end, 0) == 0) { }
         }
     }
     /* Round up to 16, which is the alignment any C object may ask for, so
@@ -3872,7 +4318,7 @@ void *malloc(size_t __n) {
            Overshooting the end costs the arena nothing that was not already
            gone: the only way past the check is that there was no room. */
         __p = (size_t)__py2bin_atomic_add(
-            (long *)&__py2bin_heap_bump, (long)(__size + (size_t)16));
+            (long long *)&__py2bin_heap_bump, (long long)(__size + (size_t)16));
         if (__p + __size + (size_t)16 > __py2bin_heap_end
             || __p + __size + (size_t)16 < __p) return NULL;
     }
@@ -4007,6 +4453,7 @@ void __py2bin_run_at_exit(void) {
 
 int abs(int __value) { return __value < 0 ? -__value : __value; }
 long labs(long __value) { return __value < 0 ? -__value : __value; }
+long long llabs(long long __value) { return __value < 0 ? -__value : __value; }
 
 /* Reading a number out of text. Written here as C rather than imported,
    for the same reason the allocator above is: py2bin links nothing it did
@@ -4028,7 +4475,75 @@ long labs(long __value) { return __value < 0 ? -__value : __value; }
 #include <py2bin_strtod.h>
 double strtod(const char *__text, char **__end) { return __py2bin_strtod(__text, __end); }
 
-double atof(const char *__text) { return strtod(__text, (char **)0); }
+double atof(const char *__text) { return __py2bin_strtod(__text, (char **)0); }
+float strtof(const char *__text, char **__end) { return (float)__py2bin_strtod(__text, __end); }
+long double strtold(const char *__text, char **__end) { return (long double)__py2bin_strtod(__text, __end); }
+
+/* A whole number in any base up to 36, no larger than `__most` - or, with a
+   minus sign, `__least` - where one that is larger is the end it went past.
+   `__least` is zero for the unsigned ones, which take a sign as the number
+   counted down from zero. */
+static unsigned long long __py2bin_whole(const char *__text, char **__end, int __base,
+                                         unsigned long long __most, unsigned long long __least) {
+    const char *__at = __text;
+    unsigned long long __v = 0;
+    unsigned long long __limit;
+    int __minus = 0;
+    int __any = 0;
+    int __over = 0;
+    int __d;
+    while (*__at == 32 || (*__at >= 9 && *__at <= 13)) { __at++; }
+    if (*__at == '+' || *__at == '-') { __minus = *__at == '-'; __at++; }
+    if ((__base == 0 || __base == 16) && __at[0] == '0' && (__at[1] == 'x' || __at[1] == 'X')
+        && ((__at[2] >= '0' && __at[2] <= '9') || (__at[2] >= 'a' && __at[2] <= 'f') || (__at[2] >= 'A' && __at[2] <= 'F'))) {
+        __at = __at + 2;
+        __base = 16;
+    }
+    if (__base == 0) { __base = *__at == '0' ? 8 : 10; }
+    __limit = __minus && __least != 0 ? __least : __most;
+    for (;;) {
+        if (*__at >= '0' && *__at <= '9') { __d = *__at - '0'; }
+        else if (*__at >= 'a' && *__at <= 'z') { __d = *__at - 'a' + 10; }
+        else if (*__at >= 'A' && *__at <= 'Z') { __d = *__at - 'A' + 10; }
+        else { break; }
+        if (__d >= __base) { break; }
+        __any = 1;
+        if (__over || __v > (__limit - (unsigned long long)__d) / (unsigned long long)__base) { __over = 1; }
+        else { __v = __v * (unsigned long long)__base + (unsigned long long)__d; }
+        __at++;
+    }
+    if (__end != 0) { *__end = (char *)(__any ? __at : __text); }
+    if (__over) { return __minus && __least != 0 ? 0 - __limit : __limit; }
+    return __minus ? 0 - __v : __v;
+}
+#define __PY2BIN_LONG_TOP ((unsigned long long)(~0UL >> 1))
+long strtol(const char *__text, char **__end, int __base) {
+    return (long)(long long)__py2bin_whole(__text, __end, __base, __PY2BIN_LONG_TOP, __PY2BIN_LONG_TOP + 1);
+}
+unsigned long strtoul(const char *__text, char **__end, int __base) {
+    return (unsigned long)__py2bin_whole(__text, __end, __base, (unsigned long long)~0UL, 0);
+}
+long long strtoll(const char *__text, char **__end, int __base) {
+    return (long long)__py2bin_whole(__text, __end, __base, 9223372036854775807ULL, 9223372036854775808ULL);
+}
+unsigned long long strtoull(const char *__text, char **__end, int __base) {
+    return __py2bin_whole(__text, __end, __base, 18446744073709551615ULL, 0);
+}
+int atoi(const char *__text) { return (int)strtol(__text, (char **)0, 10); }
+long atol(const char *__text) { return strtol(__text, (char **)0, 10); }
+long long atoll(const char *__text) { return strtoll(__text, (char **)0, 10); }
+
+/* Numbers that look like chance and are the same ones every run, until the
+   program picks another place to start. */
+#define RAND_MAX 2147483647
+static unsigned int __py2bin_rand_at = 1;
+void srand(unsigned int __seed) { __py2bin_rand_at = __seed; }
+int rand(void) {
+    unsigned long long __x = (unsigned long long)(__py2bin_rand_at % 0x7ffffffeU) + 1;
+    __x = __x * 16807 % 2147483647;
+    __py2bin_rand_at = (unsigned int)(__x - 1);
+    return (int)__py2bin_rand_at;
+}
 
 /* Sorting and searching through a comparison the program hands over. A
    heap sort: in place, no room of its own, and never worse than n log n
@@ -4085,16 +4600,131 @@ void *bsearch(const void *__key, const void *__start, size_t __count, size_t __s
 _PY2BIN_STRTOD_H = """
 #ifndef __py2bin_strtod_h
 #define __py2bin_strtod_h
+/* Nearest double to the text, which is what the same number written in the
+   program is. The digits are kept as digits and multiplied and divided by
+   powers of two until the number is a 53-bit whole one, so nothing is lost
+   on the way; what is dropped past the last place kept is remembered as
+   there having been something. */
+struct __py2bin_digits { int __n; int __point; int __more; unsigned char __d[800]; };
+static void __py2bin_digits_trim(struct __py2bin_digits *__a) {
+    while (__a->__n > 0 && __a->__d[__a->__n - 1] == 0) { __a->__n = __a->__n - 1; }
+    if (__a->__n == 0) { __a->__point = 0; }
+}
+static void __py2bin_digits_up(struct __py2bin_digits *__a, int __k) {
+    unsigned long long __c = 0;
+    unsigned char __ahead[24];
+    int __i;
+    int __m = 0;
+    for (__i = __a->__n - 1; __i >= 0; __i--) {
+        __c = __c + ((unsigned long long)__a->__d[__i] << __k);
+        __a->__d[__i] = (unsigned char)(__c % 10);
+        __c = __c / 10;
+    }
+    while (__c > 0) { __ahead[__m] = (unsigned char)(__c % 10); __c = __c / 10; __m++; }
+    for (__i = __a->__n - 1; __i >= 0; __i--) {
+        if (__i + __m < 800) { __a->__d[__i + __m] = __a->__d[__i]; }
+        else if (__a->__d[__i] != 0) { __a->__more = 1; }
+    }
+    for (__i = 0; __i < __m; __i++) { __a->__d[__i] = __ahead[__m - 1 - __i]; }
+    __a->__n = __a->__n + __m;
+    if (__a->__n > 800) { __a->__n = 800; }
+    __a->__point = __a->__point + __m;
+    __py2bin_digits_trim(__a);
+}
+static void __py2bin_digits_down(struct __py2bin_digits *__a, int __k) {
+    unsigned long long __c = 0;
+    unsigned long long __mask = ((unsigned long long)1 << __k) - 1;
+    int __r = 0;
+    int __w = 0;
+    while ((__c >> __k) == 0) {
+        if (__r >= __a->__n) {
+            if (__c == 0) { __a->__n = 0; return; }
+            while ((__c >> __k) == 0) { __c = __c * 10; __r++; }
+            break;
+        }
+        __c = __c * 10 + (unsigned long long)__a->__d[__r];
+        __r++;
+    }
+    __a->__point = __a->__point - (__r - 1);
+    while (__r < __a->__n) {
+        int __one = (int)(__c >> __k);
+        __c = (__c & __mask) * 10 + (unsigned long long)__a->__d[__r];
+        __a->__d[__w] = (unsigned char)__one;
+        __w++;
+        __r++;
+    }
+    while (__c > 0) {
+        int __one = (int)(__c >> __k);
+        __c = (__c & __mask) * 10;
+        if (__w < 800) { __a->__d[__w] = (unsigned char)__one; __w++; }
+        else if (__one > 0) { __a->__more = 1; }
+    }
+    __a->__n = __w;
+    __py2bin_digits_trim(__a);
+}
+static double __py2bin_digits_near(struct __py2bin_digits *__a) {
+    unsigned long long __bits = 0;
+    double __answer;
+    int __e = 0;
+    int __k;
+    int __i;
+    if (__a->__n == 0 || __a->__point < -330) { return 0.0; }
+    if (__a->__point > 310) { __e = 2000; }
+    while (__e < 2000 && __a->__point > 0) {
+        __k = __a->__point >= 9 ? 27 : __a->__point * 3;
+        __py2bin_digits_down(__a, __k);
+        __e = __e + __k;
+    }
+    while (__e < 2000 && (__a->__point < 0 || (__a->__point == 0 && __a->__d[0] < 5))) {
+        __k = -__a->__point >= 9 ? 27 : (__a->__point == 0 ? 1 : -__a->__point * 3);
+        __py2bin_digits_up(__a, __k);
+        __e = __e - __k;
+    }
+    __e = __e - 1;
+    while (__e < -1022) {
+        __k = -1022 - __e > 27 ? 27 : -1022 - __e;
+        __py2bin_digits_down(__a, __k);
+        __e = __e + __k;
+    }
+    if (__e <= 1023) {
+        __py2bin_digits_up(__a, 27);
+        __py2bin_digits_up(__a, 26);
+        for (__i = 0; __i < __a->__point; __i++) {
+            __bits = __bits * 10 + (__i < __a->__n ? (unsigned long long)__a->__d[__i] : 0);
+        }
+        /* To the nearest, and to the even one of two as near. */
+        if (__a->__point >= 0 && __a->__point < __a->__n) {
+            if (__a->__d[__a->__point] == 5 && __a->__point + 1 == __a->__n && !__a->__more) {
+                __bits = __bits + (__bits & 1);
+            } else if (__a->__d[__a->__point] >= 5) {
+                __bits = __bits + 1;
+            }
+        }
+        if (__bits == (unsigned long long)1 << 53) { __bits = __bits >> 1; __e = __e + 1; }
+    }
+    if (__e > 1023) { __bits = (unsigned long long)2047 << 52; }
+    else if ((__bits >> 52) != 0) {
+        __bits = (__bits & (((unsigned long long)1 << 52) - 1)) | ((unsigned long long)(__e + 1023) << 52);
+    }
+    for (__i = 0; __i < 8; __i++) { ((unsigned char *)&__answer)[__i] = ((unsigned char *)&__bits)[__i]; }
+    return __answer;
+}
 double __py2bin_strtod(const char *__text, char **__end) {
+    struct __py2bin_digits __held;
     const char *__at;
     const char *__back;
     double __value;
-    double __scale;
+    unsigned long long __whole = 0;
     int __negative;
-    int __any;
+    int __any = 0;
+    int __pointed = 0;
+    int __digits = 0;
     int __power;
     int __down;
 
+    __held.__n = 0;
+    __held.__point = 0;
+    __held.__more = 0;
     __at = __text;
     while (*__at == 32 || (*__at >= 9 && *__at <= 13)) { __at++; }
     __negative = 0;
@@ -4102,22 +4732,27 @@ double __py2bin_strtod(const char *__text, char **__end) {
         __negative = *__at == '-';
         __at++;
     }
-    __value = 0.0;
-    __any = 0;
-    while (*__at >= '0' && *__at <= '9') {
-        __value = __value * 10.0 + (double)(*__at - '0');
-        __any = 1;
-        __at++;
-    }
-    if (*__at == '.') {
-        __at++;
-        __scale = 1.0;
-        while (*__at >= '0' && *__at <= '9') {
-            __scale = __scale / 10.0;
-            __value = __value + (double)(*__at - '0') * __scale;
+    while ((*__at >= '0' && *__at <= '9') || (*__at == '.' && !__pointed)) {
+        if (*__at == '.') {
+            __pointed = 1;
+        } else {
             __any = 1;
-            __at++;
+            if (*__at == '0' && __held.__n == 0) {
+                /* A zero in front of the number: only where it puts the point. */
+                if (__pointed) { __held.__point = __held.__point - 1; }
+            } else {
+                if (__held.__n < 800) {
+                    __held.__d[__held.__n] = (unsigned char)(*__at - '0');
+                    __held.__n = __held.__n + 1;
+                } else if (*__at != '0') {
+                    __held.__more = 1;
+                }
+                if (__digits < 19) { __whole = __whole * 10 + (unsigned long long)(*__at - '0'); }
+                __digits++;
+                if (!__pointed) { __held.__point = __held.__point + 1; }
+            }
         }
+        __at++;
     }
     if (!__any) {
         /* Nothing was read, so the end is where the caller started - not
@@ -4136,13 +4771,10 @@ double __py2bin_strtod(const char *__text, char **__end) {
         if (*__at >= '0' && *__at <= '9') {
             __power = 0;
             while (*__at >= '0' && *__at <= '9') {
-                __power = __power * 10 + (int)(*__at - '0');
+                if (__power < 100000) { __power = __power * 10 + (int)(*__at - '0'); }
                 __at++;
             }
-            while (__power > 0) {
-                __value = __down ? __value / 10.0 : __value * 10.0;
-                __power--;
-            }
+            __held.__point = __held.__point + (__down ? -__power : __power);
         } else {
             /* `1e` with no digits after it: the `e` is not part of the
                number, and the reading stopped in front of it. */
@@ -4150,6 +4782,19 @@ double __py2bin_strtod(const char *__text, char **__end) {
         }
     }
     if (__end != 0) { *__end = (char *)__at; }
+    __power = __held.__point - __digits;
+    if (__held.__n == 0) {
+        __value = 0.0;
+    } else if (__digits <= 15 && __power >= -22 && __power <= 22) {
+        /* Both are doubles exactly, and one operation rounds once. */
+        double __ten = 1.0;
+        __value = (double)__whole;
+        for (__down = __power < 0 ? -__power : __power; __down > 0; __down--) { __ten = __ten * 10.0; }
+        __value = __power < 0 ? __value / __ten : __value * __ten;
+    } else {
+        __py2bin_digits_trim(&__held);
+        __value = __py2bin_digits_near(&__held);
+    }
     return __negative ? -__value : __value;
 }
 #endif
@@ -4240,7 +4885,7 @@ static int __py2bin_vformat(char *__py2bin_to, size_t __cap, const char *__f, va
         }
         else if (__conv == 100 || __conv == 105 || __conv == 117 || __conv == 120 || __conv == 88 || __conv == 111 || __conv == 112) {
             unsigned long long __v; int __neg = 0; unsigned long long __base = 10; char __rev[72]; int __r = 0;
-            if (__conv == 112) { __v = (unsigned long long)(size_t)va_arg(__ap, void *); __alt = 1; __conv = 120; }
+            if (__conv == 112) { __v = (unsigned long long)(size_t)va_arg(__ap, void *); __alt = 2; __conv = 120; }
             else if (__conv == 100 || __conv == 105) {
                 long long __sv;
                 if (__size == 4) { __sv = va_arg(__ap, long long); }
@@ -4259,16 +4904,18 @@ static int __py2bin_vformat(char *__py2bin_to, size_t __cap, const char *__f, va
             else if (__conv == 100 || __conv == 105) {
                 if (__plus) { __lead[__llen] = 43; __llen = __llen + 1; } else if (__space) { __lead[__llen] = 32; __llen = __llen + 1; }
             }
-            if (__alt && __base == 16 && __v != 0) { __lead[__llen] = 48; __lead[__llen + 1] = (char)__conv; __llen = __llen + 2; }
+            if (__alt && __base == 16 && (__v != 0 || __alt == 2)) { __lead[__llen] = 48; __lead[__llen + 1] = (char)__conv; __llen = __llen + 2; }
             while (__v != 0) {
                 int __d = (int)(__v % __base);
                 __rev[__r] = (char)(__d < 10 ? 48 + __d : (__conv == 88 ? 55 : 87) + __d);
                 __r = __r + 1; __v = __v / __base;
             }
             if (__r == 0 && __prec != 0) { __rev[0] = 48; __r = 1; }
-            if (__alt && __base == 8 && (__r == 0 || __rev[__r - 1] != 48) && __prec <= __r) { __prec = __r + 1; }
-            if (__prec > __r) { __zeros = __prec - __r; }
-            else if (__prec < 0 && __zero && !__left && __width > __r + __llen) { __zeros = __width - __r - __llen; }
+            if (__prec < 0 && __zero && !__left && __width > __r + __llen) { __zeros = __width - __r - __llen; }
+            else {
+                if (__alt && __base == 8 && (__r == 0 || __rev[__r - 1] != 48) && __prec <= __r) { __prec = __r + 1; }
+                if (__prec > __r) { __zeros = __prec - __r; }
+            }
             while (__r > 0) { __r = __r - 1; __body[__blen] = __rev[__r]; __blen = __blen + 1; }
         }
         else if (__conv == 102 || __conv == 70 || __conv == 101 || __conv == 69 || __conv == 103 || __conv == 71 || __conv == 97 || __conv == 65) {
@@ -4652,9 +5299,14 @@ int getc(FILE *__stream) { return fgetc(__stream); }
 /* The one character just read can go back - with what the program gives
    back, which is what C allows. */
 int ungetc(int __c, FILE *__stream) {
-    if (__c < 0 || __stream->__py2bin_fd != 0 || !__py2bin_in_back()) { return -1; }
+    if (__c < 0 || __stream->__py2bin_fd != 0) { return -1; }
+    /* Nothing taken yet: the place in front of the block is free. */
+    if (!__py2bin_in_back()) {
+        if (__py2bin_in_at < 1) { return -1; }
+        __py2bin_in_at = __py2bin_in_at - 1;
+    }
     __py2bin_in_buf[__py2bin_in_at] = (char)__c;
-    return __c;
+    return (unsigned char)__c;
 }
 /* A line, newline and all, in a buffer of `n` - or as much of one as fits. */
 char *fgets(char *__into, int __n, FILE *__stream) {
@@ -4683,7 +5335,7 @@ char *fgets(char *__into, int __n, FILE *__stream) {
 #: defines its own keeps it.
 _OFFSETOF = (
     "#ifndef offsetof\n"
-    "#define offsetof(TYPE, MEMBER) ((unsigned long)&((TYPE *)0)->MEMBER)\n"
+    "#define offsetof(TYPE, MEMBER) ((size_t)&((TYPE *)0)->MEMBER)\n"
     "#endif\n"
 )
 
@@ -4706,7 +5358,11 @@ typedef long off_t;
 #endif
 #ifndef __py2bin_time_t_defined
 #define __py2bin_time_t_defined
+#ifdef _WIN32
+typedef long long time_t;
+#else
 typedef long time_t;
+#endif
 #endif
 #ifndef __py2bin_clock_t_defined
 #define __py2bin_clock_t_defined
@@ -4739,7 +5395,11 @@ typedef unsigned long u_long;
 _TIME_H = """
 #ifndef __py2bin_time_t_defined
 #define __py2bin_time_t_defined
+#ifdef _WIN32
+typedef long long time_t;
+#else
 typedef long time_t;
+#endif
 #endif
 #ifndef __py2bin_clock_t_defined
 #define __py2bin_clock_t_defined
@@ -4754,8 +5414,90 @@ struct tm {
 };
 #endif
 #ifndef CLOCKS_PER_SEC
+#ifdef _WIN32
+#define CLOCKS_PER_SEC 1000
+#else
 #define CLOCKS_PER_SEC 1000000
 #endif
+#endif
+#ifndef NULL
+#define NULL ((void *)0)
+#endif
+#ifdef _WIN32
+extern void GetSystemTimeAsFileTime(void *);
+extern unsigned long long GetTickCount64(void);
+/* Counted by Windows in tenths of a microsecond from the year 1601. */
+time_t time(time_t *__into) {
+    unsigned long long __at = 0;
+    time_t __now;
+    GetSystemTimeAsFileTime(&__at);
+    __now = (time_t)(__at / 10000000ULL - 11644473600ULL);
+    if (__into != 0) { *__into = __now; }
+    return __now;
+}
+/* Since the first time it was asked, which is what is left of what Windows
+   counts here: the time that has passed, and not what the processor spent. */
+clock_t clock(void) {
+    static unsigned long long __from = 0;
+    unsigned long long __now = GetTickCount64();
+    if (__from == 0) { __from = __now; }
+    return (clock_t)(__now - __from);
+}
+#else
+extern int clock_gettime(int, void *);
+time_t time(time_t *__into) {
+    long __held[2];
+    __held[0] = 0;
+    clock_gettime(0, __held);
+    if (__into != 0) { *__into = (time_t)__held[0]; }
+    return (time_t)__held[0];
+}
+clock_t clock(void) {
+    long __held[2];
+    __held[0] = 0;
+    __held[1] = 0;
+#ifdef __py2bin_darwin__
+    clock_gettime(12, __held);
+#else
+    clock_gettime(2, __held);
+#endif
+    return (clock_t)(__held[0] * 1000000 + __held[1] / 1000);
+}
+#endif
+double difftime(time_t __later, time_t __sooner) { return (double)(__later - __sooner); }
+/* The day and the hour in Greenwich. There is no `localtime`: what the clock
+   on the wall says is in a table of the system's this does not read. */
+struct tm *gmtime(const time_t *__when) {
+    static struct tm __held;
+    long long __days = (long long)*__when / 86400;
+    long long __rest = (long long)*__when % 86400;
+    long long __era;
+    long long __day;
+    long long __year;
+    long long __month;
+    int __leap;
+    if (__rest < 0) { __rest = __rest + 86400; __days = __days - 1; }
+    __held.tm_hour = (int)(__rest / 3600);
+    __held.tm_min = (int)(__rest / 60 % 60);
+    __held.tm_sec = (int)(__rest % 60);
+    __held.tm_wday = (int)(((__days % 7) + 11) % 7);
+    /* Years that begin in March, so that the odd day comes last, in spans of
+       four hundred, which all have as many days. */
+    __days = __days + 719468;
+    __era = (__days >= 0 ? __days : __days - 146096) / 146097;
+    __day = __days - __era * 146097;
+    __year = (__day - __day / 1460 + __day / 36524 - __day / 146096) / 365;
+    __day = __day - (365 * __year + __year / 4 - __year / 100);
+    __month = (5 * __day + 2) / 153;
+    __held.tm_mday = (int)(__day - (153 * __month + 2) / 5) + 1;
+    __year = __year + __era * 400 + (__month >= 10 ? 1 : 0);
+    __leap = (__year % 4 == 0 && __year % 100 != 0) || __year % 400 == 0;
+    __held.tm_mon = (int)(__month >= 10 ? __month - 10 : __month + 2);
+    __held.tm_year = (int)(__year - 1900);
+    __held.tm_yday = (int)(__month >= 10 ? __day - 306 : __day + 59 + __leap);
+    __held.tm_isdst = 0;
+    return &__held;
+}
 """
 
 
@@ -6270,8 +7012,13 @@ typedef long long sigjmp_buf[24];
 #define PRIX64 "llX"
 #define PRIdMAX "lld"
 #define PRIuMAX "llu"
+#ifdef _WIN32
+#define PRIdPTR "lld"
+#define PRIuPTR "llu"
+#else
 #define PRIdPTR "ld"
 #define PRIuPTR "lu"
+#endif
 """,
 }
 

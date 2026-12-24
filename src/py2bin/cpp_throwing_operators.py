@@ -128,7 +128,7 @@ class _Refused(Exception):
 class _Node:
     __slots__ = (
         "kind", "start", "end", "kids", "symbol", "name", "written", "typed",
-        "asked", "wants", "via", "form", "own",
+        "asked", "wants", "via", "form", "own", "spelled",
     )
 
     def __init__(self, kind, start, end, kids=(), symbol="", name=""):
@@ -152,12 +152,14 @@ class _Node:
         self.wants = ""
         #: Whether this is a statement of its own.
         self.own = False
+        #: Whether the conversion is written: under a cast.
+        self.spelled = False
 
 
 class _Operator:
     __slots__ = (
         "owner", "symbol", "kind", "returns", "parameters", "start", "end",
-        "head", "body", "name", "throws", "qualified", "own", "free",
+        "head", "body", "name", "throws", "qualified", "own", "free", "explicit",
     )
 
 
@@ -166,6 +168,23 @@ def _strip(spelled: str) -> str:
 
     bare = re.sub(r"\b(?:const|volatile|struct|class|typename|mutable)\b", " ", spelled)
     return " ".join(bare.replace("&", " ").split())
+
+
+def _taken_as(parameter: str) -> str:
+    """The type of a parameter, its name and its default taken off."""
+
+    spelled = re.sub(r"=.*$", "", parameter, flags=re.S).strip()
+    named = re.search(r"([A-Za-z_]\w*)\s*$", spelled)
+    words = re.sub(r"\b(?:const|volatile|struct|class)\b", " ", spelled)
+    words = words.replace("&", " ").replace("*", " * ").split()
+    if (
+        named is not None
+        and len(words) > 1
+        and words[-1] == named.group(1)
+        and words[-1] not in _FUNDAMENTAL
+    ):
+        spelled = spelled[: named.start(1)].strip()
+    return " ".join(spelled.split())
 
 
 def _mangled(spelled: str) -> str:
@@ -195,6 +214,13 @@ class _Unit:
         self.spans = None
         self.strict = False
         self.levelled = None
+        #: Whether what cannot be read is left as it stands: for a conversion
+        #: that cannot throw, which C reports where it is not written.
+        self.lenient = False
+        #: symbol -> what each operator of two operands that is no member
+        #: takes, where a conversion has to know of one.
+        self.between: "dict[str, list[tuple[str, str]]]" = {}
+        self.prototypes: "dict[str, list[str]]" = {}
 
     # -- what the unit declares ------------------------------------------
 
@@ -268,6 +294,7 @@ class _Unit:
             one.owner = owner
             cut = max(ahead.rfind(mark) for mark in ";{}")
             returns = ahead[cut + 1:]
+            one.explicit = re.search(r"\bexplicit\b", returns) is not None
             returns = re.sub(r"\b(?:public|private|protected)\s*:(?!:)", " ", returns)
             returns = re.sub(
                 r"\b(?:inline|virtual|static|explicit|friend|constexpr|extern)\b", " ", returns
@@ -321,6 +348,12 @@ class _Unit:
                     one.kind = "unary"
                     one.free = True
             self.operators.append(one)
+            if len(parameters) == 2 and symbol != "()" and not conversion:
+                self.between.setdefault(symbol, []).append(
+                    tuple(_taken_as(part) for part in parameters)
+                )
+                if owner is not None:
+                    continue  # a friend's, written inside the class
             if owner is not None:
                 self.by_class.setdefault((owner, symbol, one.kind), []).append(one)
 
@@ -367,6 +400,30 @@ class _Unit:
                 return held
         return []
 
+    def taken_between(self, symbol: str, left, right) -> bool:
+        """Whether an operator that is no member takes these two as they are."""
+
+        def as_it_is(wanted: str, held) -> bool:
+            owner = self.class_of(held)
+            if owner is None:
+                return held is None or self.class_of(wanted) is None
+            return self.class_of(wanted) in self.every_base(owner)
+
+        return any(
+            as_it_is(first, left) and as_it_is(second, right)
+            for first, second in self.between.get(symbol, ())
+        )
+
+    def declared_alone(self, name: str) -> "list[str]":
+        """What a function this file only declares takes, form by form."""
+
+        if name not in self.prototypes:
+            self.prototypes[name] = [
+                ", ".join(one)
+                for one in self.F._parameter_lists(self.text, "", name)
+            ]
+        return self.prototypes[name]
+
     # -- which operators can throw ---------------------------------------
 
     def settle_throwing(self) -> None:
@@ -400,6 +457,8 @@ class _Unit:
                 name = called.group(1)
                 if name in F._NOT_A_TYPE or name in _STATEMENT_WORDS:
                     continue
+                if name in F._BUILDS_THAT_THROW:
+                    return True
                 if owner is not None and self.methods_of(owner, name):
                     if function_throws(owner, name, trail):
                         return True
@@ -424,7 +483,9 @@ class _Unit:
                          if self.functions.get((one, name))),
                         owner,
                     )
-                if body_throws((opening, closing), holder, trail | {key}):
+                if F._copies_a_thrower_in(_parameters) or body_throws(
+                    (opening, closing), holder, trail | {key}
+                ):
                     answer = True
                     break
             memo[key] = answer
@@ -436,7 +497,9 @@ class _Unit:
             if F._THROW.search(F._without_literals(text[one.body[0]: one.body[1]])):
                 one.throws = True
                 one.own = True
-            elif body_throws(one.body, None if one.free else one.owner, frozenset()):
+            elif F._copies_a_thrower_in(", ".join(one.parameters)) or body_throws(
+                one.body, None if one.free else one.owner, frozenset()
+            ):
                 one.throws = True
 
     def choose_names(self) -> None:
@@ -693,7 +756,10 @@ class _Body:
                 self.at += 1
                 close = self.closing(self.at)
                 self.at += 1
-                wants = None if piece == "switch" else "bool"
+                wants = (
+                    ("scalar" if self.unit.lenient else None)
+                    if piece == "switch" else "bool"
+                )
                 self.heading(close, wants)
                 self.at = close + 1
                 return
@@ -933,7 +999,16 @@ class _Body:
             piece = self.tokens[at][1]
             if piece == "=":
                 self.at = at + 1
-                if self.text_of() == "{":
+                if self.text_of() == "{" and self.unit.lenient:
+                    # `int t[2] = {n, m};`: each is taken as an element is.
+                    close = self.closing(at + 1)
+                    element = held.replace("*", " ").strip() if dimensions else held
+                    if self.unit.scalar(element):
+                        for one_begin, one_end in self.split_at(at + 2, close, ","):
+                            self.at = one_begin
+                            if one_begin < one_end and self.text_of() != "{":
+                                self.expression_until(one_end, wants=element)
+                elif self.text_of() == "{":
                     self.at = at + 1
                     self.expression_until(end, wants=None)
                 else:
@@ -1054,12 +1129,12 @@ class _Body:
                 end = self.tokens[close][3] if close < len(self.tokens) else self.hi
                 self.at = close + 1
                 node = _Node("opaque", start, end)
-                node.typed = "unsigned long"
+                node.typed = "unsigned " + self.F._as_wide_as_a_pointer()
                 node.asked = True
                 return self.postfix(node)
             operand = self.unary()
             node = _Node("opaque", start, operand.end)
-            node.typed = "unsigned long"
+            node.typed = "unsigned " + self.F._as_wide_as_a_pointer()
             node.asked = True
             return node
         if kind == "id" and piece in ("new", "delete", "throw", "co_await"):
@@ -1071,8 +1146,12 @@ class _Body:
                 self.take()
             if piece == "new":
                 # `new T(args)` and `new T[n]`: the type, then what builds it.
+                room = []
                 if self.text_of() == "(":
-                    raise _Unread()
+                    # `new (room) T(args)`, built where it is told to be.
+                    room = self.arguments(self.closing(self.at))
+                    if self.peek()[0] != "id":
+                        raise _Unread()
                 words = []
                 while self.peek()[0] == "id" or self.text_of() in ("::", "*"):
                     words.append(self.take()[1])
@@ -1091,8 +1170,9 @@ class _Body:
                     self.take()
                     kids = [inner]
                     end = self.tokens[close][3]
+                kids = [*room, *kids]
                 node = _Node("new", start, end, kids, name=" ".join(words))
-                for index, kid in enumerate(kids):
+                for kid in kids:
                     kid.wants = None
                 return node
             operand = self.unary()
@@ -1311,6 +1391,18 @@ class _Body:
                     return spelled
         return None
 
+    def as_a_number(self, typed: "str | None") -> "str | None":
+        """What an object is once it stands beside a number, if it can be one."""
+
+        owner = self.unit.class_of(typed)
+        if owner is None or not self.unit.lenient:
+            return None
+        every = {
+            one.symbol for one in self.unit.every_conversion_of(owner)
+            if not one.explicit and self.unit.scalar(one.symbol)
+        }
+        return next(iter(every)) if len(every) == 1 else None
+
     def results(self, owner: "str | None", name: str) -> "str | None":
         answered = {result for result, *_rest in self.unit.methods_of(owner, name)}
         if len(answered) == 1:
@@ -1384,6 +1476,8 @@ class _Body:
             return self.member_type(owner, node.name)
         if kind == "call":
             callee = node.kids[0]
+            while callee.kind == "paren":  # `(*this)(i, j)`
+                callee = callee.kids[0]
             if callee.kind == "name":
                 name = callee.name.split("::")[-1]
                 if name in unit.classes:
@@ -1408,6 +1502,13 @@ class _Body:
                         owner, "()", "unary"
                     )
                     answered = {one.returns for one in calls}
+                    if len(answered) > 1:
+                        # `T &operator()(i, j)` and the `const` one beside
+                        # it answer one type.
+                        answered = {
+                            " ".join(re.sub(r"\bconst\b|&", " ", one).split())
+                            for one in answered
+                        }
                     if len(answered) == 1:
                         return next(iter(answered))
                     return None
@@ -1418,7 +1519,7 @@ class _Body:
                 # unit is answered by is defined in this unit, so this
                 # answers a number or a pointer.
                 if held is None and not self.could_be(callee):
-                    return "long"
+                    return self.F._as_wide_as_a_pointer()
                 return None
             if callee.kind == "member":
                 held = self.type_of(callee.kids[0])
@@ -1483,7 +1584,11 @@ class _Body:
                 found = unit.operator_of(owner, node.symbol, "unary")
                 if found:
                     return found[0].returns
-                return None if node.symbol != "!" else "bool"
+                if node.symbol == "!":
+                    return "bool"
+                spelled = self.as_a_number(spelled)
+                if spelled is None:
+                    return None
             if node.symbol == "*":
                 if "*" in spelled:
                     return spelled.rstrip().rstrip("*").strip() or None
@@ -1503,16 +1608,18 @@ class _Body:
                     return next(iter(answered)) if len(answered) == 1 else None
                 if node.symbol == "!=" and unit.operator_of(owner, "==", "binary"):
                     return "bool"
-                return None
+                left = self.as_a_number(left)
             if left is None:
                 return None
             right = self.type_of(node.kids[1])
-            if right is None or unit.class_of(right) is not None:
+            if unit.class_of(right) is not None:
+                right = self.as_a_number(right)
+            if right is None:
                 return None
             if node.symbol in ("<", ">", "<=", ">=", "==", "!=", "&&", "||"):
                 return "bool"
             if "*" in str(left):
-                return "long" if "*" in str(right) else str(left)
+                return self.F._as_wide_as_a_pointer() if "*" in str(right) else str(left)
             if "*" in str(right):
                 return str(right)
             for wide in ("double", "float"):
@@ -1692,15 +1799,7 @@ class _Body:
             needed = sum(1 for part in parts if "=" not in part)
             if not needed <= count <= len(parts):
                 continue
-            spelled = re.sub(r"=.*$", "", parts[index], flags=re.S).strip()
-            named = re.search(r"([A-Za-z_]\w*)\s*$", spelled)
-            words = re.sub(r"\b(?:const|volatile|struct|class)\b", " ", spelled)
-            words = words.replace("&", " ").replace("*", " * ").split()
-            if named is not None and len(words) > 1 and words[-1] == named.group(1) and (
-                words[-1] not in _FUNDAMENTAL
-            ):
-                spelled = spelled[: named.start(1)].strip()
-            taken.add(" ".join(spelled.split()))
+            taken.add(_taken_as(parts[index]))
         if not taken:
             return None
         held = unit.class_of(self.type_of(node)) if node is not None else None
@@ -1750,6 +1849,8 @@ class _Body:
         lists = [
             parameters for _result, parameters, *_rest in self.unit.methods_of(owner, name)
         ]
+        if not lists and owner is None and self.unit.lenient:
+            lists = self.unit.declared_alone(name)
         if owner is not None and name == owner:
             # A class is built from another of itself whether or not it
             # says so.
@@ -1776,8 +1877,13 @@ class _Body:
             kids[0].wants = "bool"
             kids[1].wants = None
             kids[2].wants = None
+            if unit.lenient:
+                # `on ? flag : 0`: beside a number, the object is one too.
+                for one, other in (kids[1:3], kids[2:0:-1]):
+                    one.wants = "scalar" if unit.scalar(self.type_of(other)) else ""
         elif kind == "cast":
             kids[0].wants = node.name
+            kids[0].spelled = True
         elif kind == "keyword":
             kids[0].wants = ""
         elif kind == "member":
@@ -1786,7 +1892,7 @@ class _Body:
             kids[0].wants = ""
             held = self.type_of(kids[0])
             if held is not None and "*" in str(held):
-                kids[1].wants = "long"
+                kids[1].wants = self.F._as_wide_as_a_pointer()
             else:
                 owner = unit.class_of(held)
                 kids[1].wants = (
@@ -1797,6 +1903,12 @@ class _Body:
                     if owner is not None
                     else None
                 )
+                if owner is not None and unit.lenient and not unit.operator_of(
+                    owner, "[]", "binary"
+                ):
+                    # `text[0]` on a class that converts to a pointer.
+                    kids[0].wants = "scalar"
+                    kids[1].wants = self.F._as_wide_as_a_pointer()
         elif kind == "postfix":
             kids[0].wants = ""
         elif kind == "unary":
@@ -1843,6 +1955,10 @@ class _Body:
             right = self.type_of(kids[1])
             owner = unit.class_of(left)
             symbol = node.symbol
+            if unit.lenient and unit.taken_between(symbol, left, right):
+                kids[0].wants = ""
+                kids[1].wants = ""
+                return
             found = unit.operator_of(owner, symbol, "binary") if owner else []
             if not found and owner and symbol == "!=":
                 found = unit.operator_of(owner, "==", "binary")
@@ -1856,8 +1972,8 @@ class _Body:
             # object beside a number is converted to one.
             other = unit.class_of(right)
             if owner is not None and other is not None:
-                kids[0].wants = None
-                kids[1].wants = None
+                kids[0].wants = "scalar" if unit.lenient else None
+                kids[1].wants = "scalar" if unit.lenient else None
             elif owner is not None:
                 kids[0].wants = "scalar" if unit.scalar(right) else None
                 kids[1].wants = ""
@@ -1917,6 +2033,7 @@ class _Body:
                 elif all(word in _FUNDAMENTAL for word in callee.name.split()):
                     for argument in arguments:
                         argument.wants = callee.name
+                        argument.spelled = True
                     return
                 elif self.owner is not None and "::" not in callee.name and unit.methods_of(
                     self.owner, name
@@ -1976,15 +2093,25 @@ class _Body:
 
         unit = self.unit
         if node.kind == "paren" and node.written is None:
+            node.kids[0].spelled = node.spelled
             self.convert(node.kids[0], wants)
             return
+        if unit.lenient and node.kind == "choice" and wants:
+            # `int n = on ? a : b;`: each is taken as the whole is.
+            for arm in node.kids[1:]:
+                if unit.class_of(self.type_of(arm)) is not None:
+                    arm.wants = wants
         for kid in node.kids:
             self.convert(kid, kid.wants)
+        if unit.lenient and any(kid.kind == "converted" for kid in node.kids):
+            node.asked = node.via is not None  # what it is may have changed
         if node.via is not None:
             self.render(node)
         if wants == "":
             return
         held = self.type_of(node)
+        if held is None and unit.lenient:
+            return
         if held is None:
             if node.kind in (
                 "name", "member", "call", "index", "choice", "unary", "postfix"
@@ -1998,8 +2125,48 @@ class _Body:
         if conversions:
             self.converted(node, owner, conversions, wants)
 
+    def chosen_unasked(self, node: _Node, owner: str, wants) -> "_Operator | None":
+        """The conversion an object of `owner` goes through to be a `wants`.
+
+        The one that answers that type, or the only one there is that answers
+        a number or an address where one of those is wanted. An `explicit`
+        one is for a cast or a condition to use, and is written where those
+        are.
+        """
+
+        unit = self.unit
+        if wants is None:
+            return None
+        asked = node.spelled or wants == "bool"
+        every = [
+            one for one in unit.every_conversion_of(owner)
+            if asked or not one.explicit
+        ]
+        wanted = str(wants)
+        classes = {unit.class_of(one) for one in wanted.split("|")}
+        if None not in classes:
+            if classes & set(unit.every_base(owner)):
+                return None  # taken as the object it is
+            exact = [one for one in every if unit.class_of(one.symbol) in classes]
+            return exact[0] if len(exact) == 1 else None
+        every = [one for one in every if unit.scalar(one.symbol)]
+
+        def answers(spelled: str) -> str:
+            return " ".join(_strip(spelled).replace("_Bool", "bool").split())
+
+        exact = [one for one in every if answers(one.symbol) == answers(wanted)]
+        if exact:
+            return exact[0]
+        # A `const` form and one that is not are one conversion.
+        return every[0] if len({answers(one.symbol) for one in every}) == 1 else None
+
     def converted(self, node: _Node, owner: str, conversions, wants) -> None:
         unit = self.unit
+        if unit.lenient:
+            chosen = self.chosen_unasked(node, owner, wants)
+            if chosen is not None and chosen.name:
+                self.write_conversion(node, chosen)
+            return
         said = " ".join(self.source(node).split())
         described = ", ".join(sorted({f"operator {one.symbol}" for one in conversions}))
         if wants is None:
@@ -2056,6 +2223,11 @@ class _Body:
             chosen = every[0]
         if not chosen.name:
             return  # a conversion of this class that does not throw
+        self.write_conversion(node, chosen)
+
+    def write_conversion(self, node: _Node, chosen: _Operator) -> None:
+        """Make this node the call of `chosen` on what it was."""
+
         inner = _Node(node.kind, node.start, node.end, node.kids, node.symbol, node.name)
         inner.written = node.written
         inner.typed = node.typed
@@ -2063,6 +2235,8 @@ class _Body:
         inner.via = node.via
         inner.form = node.form
         inner.wants = ""
+        if self.unit.lenient and inner.via is None:
+            self.name_the_operator(inner)
         node.kind = "converted"
         node.kids = [inner]
         node.via = chosen.name
@@ -2071,6 +2245,31 @@ class _Body:
         self.render(node)
         node.typed = chosen.symbol
         node.asked = True
+
+    def name_the_operator(self, node: _Node) -> None:
+        """Write `!f` as `f.op_not()` where that answers an object.
+
+        What is asked of an operator's answer is asked of a call, which the
+        passes below give somewhere to put it.
+        """
+
+        unit = self.unit
+        while node.kind == "paren":
+            node = node.kids[0]
+        if node.kind not in ("unary", "binary", "postfix") or node.via is not None:
+            return
+        owner = unit.class_of(self.type_of(node.kids[0]))
+        found = unit.operator_of(owner, node.symbol, node.kind) if owner else []
+        if not found or any("&" in one.returns for one in found) or any(
+            unit.class_of(one.returns) is None or one.free for one in found
+        ):
+            return
+        name = self.F._operator_method_name(node.symbol, node.kind != "binary")
+        if node.kind == "postfix":
+            name = self.F._POSTFIX.get(name, name)
+        node.via = name
+        node.form = "binary" if node.kind == "binary" else "unary"
+        self.render(node)
 
     def check_chains(self, tree: _Node) -> None:
         """Refuse a throwing `<<` that is not written as a statement's chain."""
@@ -2153,6 +2352,56 @@ def name_throwing_operators(text: str, filename: str, frontend) -> "tuple[str, s
     named = [one for one in unit.operators if one.name]
     if not named and not unit.chained:
         return text, set()
+    return _written(unit, named), set(unit.named)
+
+
+def write_conversions(text: str, filename: str, frontend) -> str:
+    """The text with each conversion that happens unasked written as a call.
+
+    `int n = count;` where `count` is an object with an `operator int()` is
+    the call of it, and so is what stands beside a number, what a function
+    that answers one returns, and what is handed where one is taken. C has
+    no such thing to leave it to: handed a struct it says so, and handed the
+    address a reference is, a `bool` was made of that - which is never false.
+
+    The operator becomes a method of the name it has always had in the C,
+    and each use the call of it. An `explicit` one is left to where it is
+    asked for, and so is a use whose type cannot be read: that is an object
+    where C wants a number, which it reports.
+    """
+
+    F = frontend
+    if re.search(r"\boperator\s+[A-Za-z_]", text) is None:
+        return text
+    unit = _Unit(text, filename, F)
+    unit.lenient = True
+    unit.read_operators()
+    aliased = F._tags_a_typedef_names(text)
+    for one in unit.operators:
+        if (
+            one.kind == "conv"
+            and not one.explicit
+            and one.owner in unit.classes
+            and (unit.scalar(one.symbol) or unit.class_of(one.symbol) is not None)
+            and aliased.get(_strip(one.symbol)) not in unit.classes
+        ):
+            one.name = f"{F._CONVERSION_PREFIX}{F._type_code(one.symbol)}"
+    named = [one for one in unit.operators if one.name]
+    if not named:
+        return text
+    unit.read_functions()
+    return re.sub(
+        r"(\.|->)\s*operator\s+((?:const\s+)?[A-Za-z_]\w*(?:\s+[A-Za-z_]\w*)*[\s*]*)\(\s*\)",
+        lambda found: f"{found.group(1)}{F._CONVERSION_PREFIX}{F._type_code(found.group(2))}()",
+        _written(unit, named),
+    )
+
+
+def _written(unit: _Unit, named: "list[_Operator]") -> str:
+    """The text with each use of a named operator the call of it."""
+
+    F = unit.F
+    text, filename = unit.text, unit.filename
     unit.symbols = {(one.symbol, one.kind) for one in named if one.kind != "conv"}
     conversions: "dict[str, list[_Operator]]" = {}
     every_conversion: "dict[str, list[_Operator]]" = {}
@@ -2247,7 +2496,7 @@ def name_throwing_operators(text: str, filename: str, frontend) -> "tuple[str, s
         if unit.suspects.search(bare, match.start(), closing) is None:
             continue
         owner = unit.owner_of(match)
-        if match.re is F._OPERATOR_DEFINITION:
+        if match.re is F._OPERATOR_DEFINITION or unit.lenient:
             held = next(
                 (
                     one for one in unit.operators
@@ -2280,6 +2529,13 @@ def name_throwing_operators(text: str, filename: str, frontend) -> "tuple[str, s
             # `operator int` -> `int NAME`
             between = text[one.start + len("operator"): symbol_at]
             edits.append((one.start + len("operator"), symbol_at, f"{between.strip()} {one.name}"))
+            if one.qualified:
+                # `Ratio::operator double() const {`: the type goes first.
+                scope = re.search(r"[A-Za-z_]\w*\s*::\s*$", bare[: one.start])
+                edits[-2:] = [
+                    (scope.start(), symbol_at,
+                     f"{between.strip()} {one.qualified}::{one.name}")
+                ]
             ahead = bare[max(0, one.start - 60): one.start]
             marked = re.search(r"\bexplicit\s*$", ahead)
             if marked is not None:
@@ -2297,4 +2553,4 @@ def name_throwing_operators(text: str, filename: str, frontend) -> "tuple[str, s
         out.append(written)
         last = end
     out.append(text[last:])
-    return "".join(out), set(unit.named)
+    return "".join(out)

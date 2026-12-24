@@ -2990,6 +2990,176 @@ runtime and library adapters.
 The full history, with the reasoning behind each fix, is in
 [the guide](docs/DETAILED_GUIDE.md). This is the short form.
 
+### 0.9.13 - what is copied, what is moved, and what a call builds
+
+**C++: a class with both a copy and a move may be held in any container.**
+It was refused by name. `std::move(x)` is now carried down to the place a
+copy would be made, and that place asks whether what it copies from may be
+taken from: a parameter taken by value, an element a container builds, a
+member, a base, what a function returns or throws. `push_back`, `insert`,
+`erase`, `resize`, `std::sort`, `std::swap`, `std::map`, `std::optional` and
+the rest make the copies and the moves clang++ and its library make, in the
+same order, on the programs compared. A temporary handed over by value is
+the parameter, with no copy between, and a local that is returned is built
+where the caller wants it. A `const` local is copied, and a class that can
+only be moved works in the same places.
+
+**C++: these gave a wrong answer, with nothing said.**
+
+*An object built from an argument was never destroyed.* `f("text")` where `f`
+takes a `const std::string &` makes a string, and its storage was never given
+back; a class that counts its objects counted one too many. It ends with the
+statement now. In a loop's condition it is built again on every pass, where
+it was built once.
+
+*What a condition builds outlived the condition.* `if (locked(Guard(m)))`
+held the lock through both branches and to the end of the block. It is let
+go before the branch runs, as it is in `switch` and on either side of `&&`
+and `||`.
+
+*`nullptr` handed to a function taking a smart pointer or a `std::function`
+by reference* - `v.push_back(nullptr)`, `look(nullptr)`, a default of
+`nullptr` - passed no object at all, and the program crashed when it was
+read.
+
+*`T t = v.back();`*, and a copy of anything else a call answers by reference,
+was not destroyed at the end of its scope.
+
+*A call answering a reference could run too early.* In
+`p != nullptr && p->name() == "x"`, where `name` answers a `const std::string
+&`, the call was made before `p` was asked about; `p ? p->name() : other` and
+the parts of `cout << a() << b()` had the same fault. Each now runs in its
+turn, and only if its turn comes.
+
+*Two members declared together, each with a value* - `std::string a = "x", b
+= "y";` in a class - gave the second one nothing.
+
+**C++: classes that derive from more than one, and from templates.** A class
+template may derive from another (`template <typename T> struct V : P<T>`),
+and a constructor may build a base by its template's name (`: P<int>(a, b)`)
+and every base after the first (`: Logged(name), Shape(4)`): each was
+refused. So was calling a method on a container that a base holds, from
+outside the class - `d.items.size()`.
+
+**C++: what is reached through a smart pointer.** A tree of `unique_ptr`
+nodes can be written the ways it usually is: `if (key < node->key)` where
+`node` is a `const std::unique_ptr<Node> &`; `node->left->key`;
+`node->name + "!"`; and the walk that keeps a `std::unique_ptr<Node> *` and
+asks `while (*link)`. A function that answers a reference may answer `*it->second`
+or `*held.pointer`. `cout << shape->name()` works in a loop over a vector of
+holders where `name` is pure virtual. A factory whose methods answer
+`std::unique_ptr<Base>` may return `make_unique<Derived>(...)`, and that may be
+assigned to a member, an element or a `shared_ptr`.
+
+**C++: these were refused as well.** `make_unique<Node>(1, nullptr)` and
+`emplace_back(nullptr)`. `v[1] = 5` and `m[k] = 5` where the element is an
+`std::optional` or any class with an assignment of its own. `v[1] ? a : b`,
+`!v.back()` and `*v[1] == 4` on elements that are smart pointers. A
+`std::list` and a `std::deque` made from a range, from a count, or from a
+count and a value. A struct holding members with no default constructor,
+built from a list of values. `static_cast<T &&>(x)`. A subscript on a member
+of an element (`t.kids[0].w[1]`), a literal assigned through a `std::string
+&`, and default arguments whose type has parentheses in it
+(`std::function<int()> f = nullptr`). A constructor taking a
+`std::initializer_list` on a class template, and one taking a list of lists,
+which is how a matrix is written. `items(count, value)` in a constructor's
+list, where the value is a parameter. `auto a = f(), b = g();`, and `for
+(auto it = v.begin(), end = v.end(); ...)`. `and`, `or` and `not`. Member
+templates that call each other, or are given some of their arguments. A
+`std::function` over a class template's own type. `std::next`, `std::prev` and
+`std::distance`. `throw std::runtime_error("no " + name)` where `name` is a
+reference. `*a + *b` on pointers to objects. A function that returns a
+global, or a reference it holds. A variable named as a library function is
+(`Money end(10);`).
+
+**Several names in one declaration.** Braces may stand on any of them:
+`vector<string> v{"x", "y"}, w(2);`, `int a{1}, b = 2;`, `Held two[2] = {...},
+rest[3];` and `for (int i{0}, n = 3; ...)` were compile errors. So were a
+pointer or a reference given its value in braces beside other names, as in
+`double h{1}, *p{&h};`. `std::move(first, last, out)` moves a range, and
+`copy_backward` and `move_backward` are there with it.
+
+**C++: what exceptions leave behind.** A list cut short by an exception
+destroys the members it had built and no others, and so does an array, a `new`
+and a list that is thrown. A copy that throws - of an argument, a pair, an
+optional, a member - leaves nothing half made. What `throw Error{...}` throws,
+and a local a function returns, are built where they are going to be, in a
+program that throws as in one that does not. A handler takes a type by any name
+it has: with `typedef long long big;`, `throw 7LL` went past `catch (big n)`.
+`throw true` is a `bool`, and `throw big(7)` builds. `std::variant` holds the
+alternative it has and nothing of the others; it takes two or three.
+
+**C++: closures and functions held as values.** A `std::function` keeps a
+closure that holds objects in storage of its own: the closure's class needs no
+default constructor, it is destroyed when the function is given something else
+or `nullptr`. An object with a call operator may be put in one whatever its
+constructors take (`std::function<int(int)> f = Mul(4);`), in a list of them
+too. A lambda may stand inside a list (`Button b{"ok", [&](int n) { ... }};`),
+in a function template, and in a condition, and sees the members it uses. A
+call through a function pointer that answers an object makes no copy.
+
+**C++: everyday lines that did not build, or were read wrongly.**
+`return f(x);` in a method, and `new T(f(x))`, build one object. `T *p = new
+T(std::move(other))` works on a class with no constructor of its own.
+`std::string s{'a', 'b'}` is the text and not a count. `'a' + 'b'` is a
+number. `"-" + *p` and `"-" + p[1]` where `p` points at strings. `*it++`,
+`V b = ++a;`, `x.operator+(y)` and `++*p`. A name is the one the nearest scope
+declares, whatever else in the file is called the same. A template's members
+are written out where they are used, so one that would not compile for a type
+is no error until it is. Operators and default arguments may be given to
+methods defined outside the class. `static` objects in functions are built
+once, and the object a method is called on is worked out before the arguments
+are. `while (std::cin >> x)`, `std::atomic`'s `++`, `--`, `+=` and `-=`,
+`auto p{3}, q{4};`, `T &&r = f();` and a member function called on what
+another answers. `1 + n` where only `operator+(const Num &, const Num &)` is
+written, `using Base::step;` beside a `step` of the class's own, a class of
+the same name inside two functions, `for (const P<int> &p : v)`, and
+`std::unique_ptr<A> held(new A());` outside every function.
+
+**C: numbers.** `strtod`, `atof`, `scanf`, `std::stod` and `cin` give the
+nearest `double` to what is written, whatever its length, and `sin`, `cos`
+and `tan` are right for arguments of any size. `%08f` of an infinity is
+padded with spaces, and `%#08o` with zeros. `int i = (int)2.9;` outside a
+function, or in a `static`, builds.
+
+**Windows programs.** A program built for Windows could be given bad memory by
+its first allocation, or end without a word; both are put right. Atomics,
+`printf` inside functions, calls with more than eight arguments, imported
+functions used as values, variable-length arrays and large stack frames work.
+`size_t`, `std::string::npos`, `std::streamsize` and the distance between two
+pointers are eight bytes, `uniform_int_distribution` keeps to a range wider
+than four, `time_t` is what the library expects, `rename` replaces, an
+`ofstream` ends the lines of a text file with `\r\n`, and the few functions
+Windows has no equal of are refused by name. On Linux a program that ends with
+threads running ends all of them. Building for Windows and for another system
+in one Python process no longer mixes up their types.
+
+**Speed.** Translating C++ takes less than half the time it did for a short
+program (5.2 seconds of processor time against 11.4) and three fifths of it for
+one of nine hundred lines (31.4 against 52.1). A text the translator had already
+read was being read again each time it was asked about, and only what a
+program can reach is written out.
+
+A parameter taken by value is destroyed when the function returns. C++ leaves
+that to the compiler, and clang++ waits for the end of the whole expression,
+so a program that prints from its destructors can show the two in a different
+order.
+
+Still not accepted: `c ? &kid : &base` on two classes, an anonymous union
+with a member that has a constructor, `std::get<T>` on an element of a
+container, `alignas`, a static member that is itself a template, a generic
+lambda taking a pack, a `unique_ptr` whose deleter is a pointer to a function,
+a member given a list where it is declared (`V v{1, 2};`) when its class takes
+a `std::initializer_list` beside another constructor, a `std::variant` of
+four or more, `std::mt19937_64`, and a `count_if` over a `std::list` given a
+lambda. A `std::atomic` takes eight bytes whatever it holds, so `sizeof`
+of one, or of a class with one in it, is not what clang++ answers.
+
+2840 tests; 1847 C and C++ programs against clang on the host, and 9 more with
+no reference; 15 projects; 11162 builds across six targets, and the same
+programs run on Linux x86-64, Windows x86-64 and Windows arm64; 152 Python
+programs against CPython through `compile-capi`.
+
 ### 0.9.13 - objects in arrays, and what a declaration leaves unsaid
 
 **C++: these gave a wrong answer, with nothing said.**
