@@ -286,8 +286,8 @@ More detail:
 
 ## Status
 
-The version is 0.9.13. Its latest check passed 2,840 tests, and the output of
-1,847 C and C++ programs matched clang's on macOS arm64. Those programs, with
+The version is 0.10.0. Its latest check passed 2,842 tests, and the output of
+1,848 C and C++ programs matched clang's on macOS arm64. Those programs, with
 nine more that have no reference answer, were built for all six targets; the
 only refusals were the two that call `pthread_create`, on Windows. All 152
 Python programs compared matched CPython.

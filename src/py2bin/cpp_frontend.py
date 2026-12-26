@@ -43202,6 +43202,15 @@ def _rewrite_operators(
                 # element's `operator=` as though it were an element.
                 return match.group(0)
             source = match.group(2)
+            if source.startswith("&") and (
+                known.get(v.partition(".")[0]) or ""
+            ).startswith("__py2bin_lambda_"):
+                # `f.n = &n;` is a closure being told where what it captured
+                # by reference is. The program did not write it and it assigns
+                # nothing to the object: read as an assignment, a class with
+                # one `operator=` taking a number, which is what an atomic is,
+                # was handed the address as its value.
+                return match.group(0)
             spelled = known.get(source) or _deduced_type(source, scope or body)
             if spelled is None:
                 return match.group(0)
@@ -64398,6 +64407,26 @@ def _already_supplied(
     return supplied + read_again + guarded
 
 
+def _start_as_imported() -> None:
+    """What reading one program left behind, taken away before the next.
+
+    A build may translate several: `--native` is repeatable. What the passes
+    note about a program is kept in tables of this module, and a function of
+    the program before with the same name - one that answered a string, one
+    that could throw - was taken for this one's: a `try` was left as written
+    for the C stage to refuse. Every table goes back to what it held when the
+    module was read, so that none has to be remembered here.
+    """
+
+    for name, held in _AS_IMPORTED.items():
+        table = globals()[name]
+        if isinstance(table, list):
+            table[:] = held
+        else:
+            table.clear()
+            table.update(held)
+
+
 def translate_unity(
     sources: "tuple[Path, ...]",
     include_dirs: "tuple[str, ...]" = (),
@@ -64416,6 +64445,7 @@ def translate_unity(
     was always going to be one translation unit.
     """
 
+    _start_as_imported()
     seen: set[Path] = set()
     shared: set[str] = set()
     # Each file's `static` names are its own, and joined they would meet:
@@ -64565,3 +64595,12 @@ def _where_it_was_written(
     if len(best) > 1 and best[0][0] == best[1][0]:
         return None
     return best[0][1], best[0][2]
+
+
+#: Every table of this module as it stands when nothing has been translated.
+#: Last in the file, where all of them have been made. See `_start_as_imported`.
+_AS_IMPORTED = {
+    name: held.copy()
+    for name, held in list(globals().items())
+    if isinstance(held, (dict, list, set)) and not name.startswith("__")
+}

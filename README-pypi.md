@@ -14,6 +14,10 @@ py2bin freeze app.py --compact -o app  # Python shipped with its interpreter
 py2bin make                            # answer three questions instead
 ```
 
+What goes in, what each kind of file passes through, and what comes out:
+
+![What py2bin does with each kind of file: Python, C and C++ source are translated to C and compiled to machine code by py2bin's own compiler; headers are read where an include names them; packages, web files and other data are carried into the bundle unchanged.](https://raw.githubusercontent.com/yu314-coder/python_to_binary/v0.10.0/docs/file-kinds.svg)
+
 ## New in 0.10.0
 
 - **C++.** `py2bin cc main.cpp` builds C++ with no C++ compiler installed:
@@ -48,6 +52,26 @@ you carry one inside as shown below.
 
 Integers in `compile` wrap at 64 bits. `freeze` and `compile-capi` have
 Python's unbounded integers.
+
+## Building from a clone with `build.py`
+
+Nothing has to be installed. `build.py` runs the py2bin in the clone it sits
+in, finds the files that belong to your program, and makes one file to ship:
+
+```sh
+git clone https://github.com/yu314-coder/python_to_binary.git
+cd python_to_binary
+
+python3 build.py                                          # asks three questions
+python3 build.py path/to/app.py --how compile-capi        # Python
+python3 build.py path/to/main.cpp --target windows-x86_64 # C or C++
+```
+
+The result goes in a `dist` folder. For C and C++, the other source files
+beside the one you name are compiled with it. Add `--auto-fetch` to let it
+download a missing runtime, package, header or library, and `--help` to see
+every option. `py2bin make` asks the same questions when you installed with
+pip.
 
 ## Targets
 

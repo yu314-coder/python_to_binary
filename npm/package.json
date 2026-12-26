@@ -1,6 +1,6 @@
 {
   "name": "py2bin",
-  "version": "0.9.13",
+  "version": "0.10.0",
   "description": "Turn Python or C into a native executable - no gcc, clang, assembler or linker. A thin wrapper over the py2bin Python package.",
   "keywords": [
     "compiler",

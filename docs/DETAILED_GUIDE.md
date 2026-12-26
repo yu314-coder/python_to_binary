@@ -1786,13 +1786,47 @@ permanently out of reach of this tier.
 
 ### Accepted
 
-- A fixed table of 110 exported CPython entry points (interpreter lifecycle,
-  `PyLong`/`PyUnicode`/`PyList` constructors, `PyNumber_*` arithmetic,
-  `PyObject_*` calls and attribute access, `PyImport_ImportModule`, the
-  `PySys_*`/`PyFile_*` output functions, `Py_IncRef`/`Py_DecRef`, and the
-  `PyErr_*` trio). Each is a real exported function with a fixed count of
-  word-sized arguments; a test asserts the running interpreter's dylib exports
-  every one of them.
+- A fixed table of 110 exported CPython entry points:
+  `PyBytes_FromStringAndSize`, `PyCFunction_New`, `PyDict_New`,
+  `PyDict_SetItem`, `PyErr_Clear`, `PyErr_ExceptionMatches`,
+  `PyErr_GetHandledException`, `PyErr_GetRaisedException`, `PyErr_Occurred`,
+  `PyErr_Print`, `PyErr_SetHandledException`, `PyErr_SetObject`,
+  `PyErr_SetRaisedException`, `PyFile_WriteObject`, `PyFile_WriteString`,
+  `PyFloat_AsDouble`, `PyFloat_FromDouble`, `PyImport_AddModule`,
+  `PyImport_ImportModule`, `PyInstanceMethod_New`, `PyIter_Next`,
+  `PyList_Append`, `PyList_New`, `PyList_SetItem`, `PyLong_AsLongLong`,
+  `PyLong_FromLongLong`, `PyLong_FromString`, `PyLong_FromVoidPtr`,
+  `PyMethod_New`, `PyNumber_Add`, `PyNumber_And`, `PyNumber_FloorDivide`,
+  `PyNumber_InPlaceAdd`, `PyNumber_InPlaceAnd`,
+  `PyNumber_InPlaceFloorDivide`, `PyNumber_InPlaceLshift`,
+  `PyNumber_InPlaceMatrixMultiply`, `PyNumber_InPlaceMultiply`,
+  `PyNumber_InPlaceOr`, `PyNumber_InPlacePower`,
+  `PyNumber_InPlaceRemainder`, `PyNumber_InPlaceRshift`,
+  `PyNumber_InPlaceSubtract`, `PyNumber_InPlaceTrueDivide`,
+  `PyNumber_InPlaceXor`, `PyNumber_Invert`, `PyNumber_Lshift`,
+  `PyNumber_MatrixMultiply`, `PyNumber_Multiply`, `PyNumber_Negative`,
+  `PyNumber_Or`, `PyNumber_Positive`, `PyNumber_Power`,
+  `PyNumber_Remainder`, `PyNumber_Rshift`, `PyNumber_Subtract`,
+  `PyNumber_ToBase`, `PyNumber_TrueDivide`, `PyNumber_Xor`, `PyObject_Call`,
+  `PyObject_CallNoArgs`, `PyObject_CallOneArg`, `PyObject_DelItem`,
+  `PyObject_Format`, `PyObject_GC_Del`, `PyObject_GC_UnTrack`,
+  `PyObject_GenericGetAttr`, `PyObject_GenericSetAttr`, `PyObject_GetAttr`, `PyObject_GetAttrString`,
+  `PyObject_GetItem`, `PyObject_GetIter`, `PyObject_IsInstance`,
+  `PyObject_IsTrue`, `PyObject_Repr`, `PyObject_RichCompare`,
+  `PyObject_RichCompareBool`, `PyObject_SetAttr`, `PyObject_SetAttrString`,
+  `PyObject_SetItem`, `PyObject_Size`, `PyObject_Str`,
+  `PyObject_Vectorcall`, `PyObject_VectorcallMethod`, `PyRun_SimpleString`,
+  `PySequence_Check`, `PySequence_Contains`, `PySequence_GetItem`,
+  `PySlice_New`, `PySys_GetObject`, `PySys_WriteStdout`, `PyTuple_GetItem`,
+  `PyTuple_New`, `PyTuple_Pack`, `PyTuple_SetItem`, `PyType_FromSpec`,
+  `PyType_GenericAlloc`, `PyUnicode_CompareWithASCIIString`,
+  `PyUnicode_Concat`, `PyUnicode_DecodeUTF8`, `PyUnicode_FromString`,
+  `PyUnicode_InternFromString`, `PyUnicode_Join`, `Py_DecRef`,
+  `Py_EnterRecursiveCall`, `Py_Finalize`, `Py_IncRef`, `Py_Initialize`,
+  `Py_IsInitialized`, `Py_LeaveRecursiveCall`
+- Each of those is a real exported function with a fixed count of word-sized
+  arguments; a test asserts the running interpreter's dylib exports every one
+  of them.
 - Opaque handles in locals, parameters, and return values; `== NULL` and
   `!= NULL` checks; `long long` arithmetic and control flow alongside them;
   calls to your own functions, including recursive ones.
