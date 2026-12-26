@@ -229,7 +229,9 @@ several library headers.
 - C++ not accepted yet: `alignas`, `std::variant` with four or more types,
   `std::mt19937_64`, static member templates, generic lambdas that take a
   pack, a `unique_ptr` with a function pointer as its deleter, an anonymous
-  union with a member that has a constructor, and `c ? &derived : &base`.
+  union with a member that has a constructor, `c ? &derived : &base`, and
+  starting threads directly inside a container or an array: name each
+  `std::thread` first, then `std::move` it in.
 - `std::atomic<T>` always takes eight bytes, so `sizeof` differs from other
   compilers.
 - A parameter passed by value is destroyed when the function returns. The
