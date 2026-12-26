@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import cpp_parts
-from . import cpp_braced_members, patterns as re
+from . import cpp_braced_members, cpp_threads, patterns as re
 
 
 class CppTranslationError(ValueError):
@@ -8839,7 +8839,10 @@ _LAMBDA = re.compile(
     # reads exactly like a lambda capturing `2`. A subscript always follows
     # something - a name, a `]`, a `)` - and a capture list never does.
     r"(?<![\w\]\)])"
-    r"\[([^\]\[]*)\]\s*(?:\(([^()]*)\)\s*)?(?:mutable\s*)?"
+    # A subscript may stand in the list, `[first = v[0]]`, and always after
+    # what it is asked of - which `[[likely]]` is not.
+    r"\[((?:[^\]\[]|(?<=[\w)\]])\[[^\]\[]*\])*)\]"
+    r"\s*(?:\(([^()]*)\)\s*)?(?:mutable\s*)?"
     r"(?:->\s*([^{;]+?))?\s*\{"
 )
 
@@ -17354,6 +17357,10 @@ def _capture_type(name: str, text: str, at: int, under: _InForce) -> "str | None
     answered in each copy. Read here, it could only be guessed at.
     """
 
+    if _binding_of(name, text[_enclosing_function_start(text[:at]): at]) is not None:
+        # What a binding names is a member of a class that may be a copy
+        # nobody has written out yet.
+        return f"{_TYPE_OF}({name})"
     if not under.parameters:
         # Failing the text before the lambda, the whole of it at the place the
         # lambda stands: `auto self = shared_from_this();` is typed by the
@@ -17373,6 +17380,91 @@ def _capture_type(name: str, text: str, at: int, under: _InForce) -> "str | None
     if held is None or words - {one.group(2) for one in _CLASS_HEAD.finditer(text)}:
         return f"{_TYPE_OF}({name})"
     return held
+
+
+def _names_a_parameter(held: str, text: str) -> bool:
+    """Whether a type read outside every template names a template's parameter.
+
+    `half(3.5)` answers whatever `half` is declared to, which is `T` until
+    the copy for a `double` is written out.
+    """
+
+    return any(
+        re.search(rf"\b(?:typename|class)\s+{re.escape(word)}\s*[,>=]", text)
+        and not any(head.group(2) == word for head in _CLASS_HEAD.finditer(text))
+        for word in re.findall(r"[A-Za-z_]\w*", held)
+        if word not in _TYPE_WORDS
+    )
+
+
+def _enclosing_function_start(before: str) -> int:
+    """Where the outermost block of the function `before` ends in begins."""
+
+    code = _without_literals(before)
+    end = len(before)
+    while True:
+        start = _enclosing_body_start(before[:end])
+        if not start or _HEADS_A_CLASS.search(code[:start - 1].rstrip()):
+            return end if end < len(before) else start
+        end = start - 1
+
+
+def _binding_of(name: str, own: str) -> "tuple[re.Match[str], int] | None":
+    """The binding that declares `name` at the end of `own`, and which of its
+    names it is; None where something nearer declares it, or nothing does."""
+
+    if "[" not in own:
+        return None
+    code = _without_literals(own)
+    found = None
+    for one in _STRUCTURED_BINDING.finditer(code):
+        names = [each.strip() for each in one.group(1).split(",")]
+        if name in names and _still_in_scope(code, one.start(), len(code)):
+            found = (one, names.index(name))
+    if found is None:
+        return None
+    since = own[found[0].end():]
+    if name in _declared_here(since) or _said_to_be_auto(name, since):
+        return None
+    return found
+
+
+def _type_a_binding_gives(name: str, region: str, begins: int, at: int, scope: str) -> "str | None":
+    """What `name` is at `at`, where a structured binding declares it."""
+
+    bound = _binding_of(name, region[begins:at])
+    if bound is None:
+        return None
+    found, which = bound
+    here = begins + found.start()
+    opened = begins + found.end()
+    if found.group(2) == "=":
+        shut = _without_literals(region).find(";", opened)
+    else:
+        opened = begins + found.end(2)
+        shut = (
+            _closing_paren(region, opened - 1) if found.group(2) == "("
+            else _matching(region, opened - 1) - 1
+        )
+    if shut < 0:
+        return None
+    value = region[opened:shut].strip()
+    whole = f"{region}\n{scope}"
+    held = _deduced_type(value, whole, here)
+    if held is None:
+        return None
+    if value.isidentifier() and getattr(held, "array", 0) == 1:
+        return re.sub(r"\*\s*$", "", held).strip()
+    holds = re.sub(r"\b(?:const|struct|volatile)\b|[*&]", " ", held).strip()
+    members = _members_a_binding_names(whole, holds)
+    if not members:
+        return None
+    if _binds_by_element(whole, holds):
+        members = [one for one in members if one.extents]
+        return members[0].spelled if len(members) == 1 else None
+    if which >= len(members) or members[which].extents:
+        return None
+    return members[which].spelled
 
 
 def _its_own_text(text: str, under: _InForce, at: int) -> str:
@@ -17882,6 +17974,28 @@ def _uses_the_object(body: str, text: str, owner: str) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=4)
+def _bodies_of_classes(text: str) -> "tuple[list, list]":
+    """(head begins, body begins, body ends, class) of every class body in
+    `text`, and of every method defined outside its class.
+
+    Asked of the same text for one place after another, thousands of times
+    over a unit, so it is read once.
+    """
+
+    def read(pattern, group: int) -> "list[tuple[int, int, int, str]]":
+        found = []
+        for head in pattern.finditer(text):
+            try:
+                closing = _matching(text, head.end() - 1)
+            except ValueError:
+                continue
+            found.append((head.start(), head.end(), closing, head.group(group)))
+        return found
+
+    return read(_CLASS_HEAD, 2), read(_OUT_OF_LINE_HEAD, 1)
+
+
 def _enclosing_class(text: str, at: int) -> "str | None":
     """The class whose body contains `at`, if any.
 
@@ -17890,31 +18004,20 @@ def _enclosing_class(text: str, at: int) -> "str | None":
     translated. The name is all that was missing.
     """
 
-    found = None
-    for head in _CLASS_HEAD.finditer(text):
-        if head.start() > at:
-            break
-        try:
-            closing = _matching(text, head.end() - 1)
-        except ValueError:
-            continue
-        if head.end() <= at < closing:
-            found = head.group(2)
-    if found is not None:
-        return found
+    inside, outside = _bodies_of_classes(text)
     # A method defined outside its class is still a method of it, and its
     # body sits at the top level with no class braces around it. The name
     # says which class - which is the only thing this needs.
-    for head in _OUT_OF_LINE_HEAD.finditer(text):
-        if head.start() > at:
-            break
-        try:
-            closing = _matching(text, head.end() - 1)
-        except ValueError:
-            continue
-        if head.end() <= at < closing:
-            found = head.group(1)
-    return found
+    for bodies in (inside, outside):
+        found = None
+        for head, begins, closing, name in bodies:
+            if head > at:
+                break
+            if begins <= at < closing:
+                found = name
+        if found is not None:
+            return found
+    return None
 
 
 #: `Callback<I>(lambda)` - WRL's way of writing a COM object whose whole
@@ -18338,11 +18441,13 @@ def _lambda_captures(
         given = re.match(r"^([A-Za-z_]\w*)\s*=(?!=)\s*(.+)$", name, re.S)
         if given is not None:
             name, source = given.group(1), given.group(2).strip()
-            found = _what_is_copied(
-                _deduced_type(source, text, at)
-                or _deduced_type(source, text[:at])
-                or "int"
-            )
+            # Failing both, asked where the templates are written out, by
+            # when what a call on one of their copies answers can be read.
+            # Taken for an `int` here, a `double` lost its fraction.
+            read = _deduced_type(source, text, at) or _deduced_type(source, text[:at])
+            if read is None or not under.parameters and _names_a_parameter(read, text):
+                read = f"{_TYPE_OF}({source})"
+            found = _what_is_copied(read)
             held.append(
                 (name, found, by_reference, f"&({source})" if by_reference else source)
             )
@@ -18351,7 +18456,7 @@ def _lambda_captures(
             raise CppTranslationError(
                 filename, _line_of(text, at), f"cannot read the capture {name!r}"
             )
-        found = _capture_type(name, text, at, under) or "int"
+        found = _capture_type(name, text, at, under) or f"{_TYPE_OF}({name})"
         held.append(
             (name, found, by_reference, f"&{name}" if by_reference else name)
         )
@@ -18416,14 +18521,7 @@ def _captures_used(
     its_own |= set(_declared_here(body)) | {
         found.group(1) for found in _AUTO_NAMED.finditer(_without_literals(body))
     }
-    start = _enclosing_body_start(before)
-    scope = before[start:]
-    # The names the enclosing function was given, which are as much a part of
-    # the scope as anything declared inside it. Read from the head, since the
-    # body starts after it: a `[&]` lambda inside `handle(const string
-    # &message, int &counter)` captured neither, and the C it became named
-    # both as though they were globals - which nothing had declared.
-    parameters = _enclosing_parameter_names(before, start)
+    declared = _names_in_the_function(before) | _declared_by_this_statement(before)
     held: "list[tuple[str, str, bool, str]]" = []
     seen: "set[str]" = set()
     for match in re.finditer(r"(?<![.\w>])([A-Za-z_]\w*)", _without_literals(body)):
@@ -18437,13 +18535,6 @@ def _captures_used(
         # `std::function`, or a lambda held in `auto`. Skipped on the shape
         # of the use alone, a closure that called another closure did not
         # capture it, and the C named a function nothing had defined.
-        after = body[match.end():].lstrip()
-        declared = set(_declared_here(scope)) | set(parameters) | {
-            found.group(1)
-            for found in _AUTO_NAMED.finditer(_without_literals(scope))
-        } | _declared_by_this_statement(before)
-        if after.startswith("(") and name not in declared:
-            continue
         if name not in declared:
             continue
         found = _capture_type(name, text, at, under)
@@ -18454,6 +18545,52 @@ def _captures_used(
             (name, found, by_reference, f"&{name}" if by_reference else name)
         )
     return held
+
+
+#: `for (`, `while (`, `if (` and `switch (`, whose parentheses hold statements.
+_HEADS_WITH_STATEMENTS = re.compile(r"(?<![.\w>])(?:for|while|if|switch)\s*$")
+
+
+def _names_in_the_function(before: str) -> "set[str]":
+    """Every name in scope at the end of `before` that a function declares.
+
+    Out through each block it stands in, as far as the function's own: a
+    lambda in a loop uses what was declared in front of the loop as readily
+    as what the loop declares, and one inside another uses what the outer one
+    captures. Of each block, what it declares and what its head does - a
+    function's parameters among them, a lambda's, and a `for`'s counter.
+    Past the function are its class and the file, whose names are reached
+    without being captured.
+    """
+
+    names: "set[str]" = set()
+    code = _without_literals(before)
+    end = len(before)
+    while True:
+        start = _enclosing_body_start(before[:end])
+        head = code[:start - 1].rstrip() if start else ""
+        if end < len(before) and (not start or _HEADS_A_CLASS.search(head)):
+            return names
+        # Of the blocks further out, not what a block that has closed holds.
+        scope = before[start:end]
+        if end < len(before):
+            scope = _at_its_own_level(scope)
+        names |= set(_declared_here(scope))
+        names |= {one.group(1) for one in _AUTO_NAMED.finditer(_without_literals(scope))}
+        for one in _STRUCTURED_BINDING.finditer(_without_literals(scope)):
+            names |= {name.strip() for name in one.group(1).split(",")}
+        if not start or _HEADS_A_CLASS.search(head):
+            return names
+        opening = _opening_paren(head, len(head) - 1) if head.endswith(")") else -1
+        if opening >= 0 and _HEADS_WITH_STATEMENTS.search(head[:opening]):
+            # `int i = 0; i < n; i++`: the first is the declaration, and an
+            # `if` may have no more than that one.
+            first = before[opening + 1: len(head) - 1].partition(";")[0] + ";"
+            names |= set(_declared_here(first))
+            names |= {one.group(1) for one in _AUTO_NAMED.finditer(first)}
+        elif re.search(r"(?:[;{}:]|(?<!\w)(?:else|do|try))$", head) is None:
+            names |= set(_enclosing_parameter_names(before, start - 1))
+        end = start - 1
 
 
 def _enclosing_parameter_names(before: str, start: int) -> "dict[str, bool]":
@@ -20153,12 +20290,34 @@ def _types_asked_for(region: str, scope: str) -> str:
         # stands in: a name that function declares in a way that cannot be
         # read is not some other function's variable of the same name.
         own = _its_own_text(region, under, found.start())
-        held = _deduced_type(name, own)
-        if _said_to_be_auto(name, own):
+        bound = _binding_of(name, own)
+        if bound is not None:
+            held = _type_a_binding_gives(
+                name, region, under.begins, found.start(), scope
+            )
+        else:
+            # `x + y` of two such names: said as declarations of them.
+            given = {
+                word: _type_a_binding_gives(
+                    word, region, under.begins, found.start(), scope
+                )
+                for word in set(re.findall(r"(?<![.\w>])[A-Za-z_]\w*", name))
+                if not name.isidentifier() and _binding_of(word, own) is not None
+            }
+            if None in given.values():
+                continue
+            own += ";" + "".join(f" {kind} {word};" for word, kind in given.items())
+            held = _deduced_type(name, own) or (
+                None if name.isidentifier()
+                else _deduced_type(name, f"{own}\n{scope}", len(own))
+            )
+        if bound is None and _said_to_be_auto(name, own):
             held = _deduced_type(name, region[: found.start()]) or _deduced_type(
                 name, region + "\n" + scope, found.start()
             )
         if held is None or _TYPE_OF in held or re.search(r"\bauto\b", held):
+            continue
+        if not name.isidentifier() and _names_a_parameter(held, f"{region}\n{scope}"):
             continue
         plain = re.sub(r"\s*&\s*\Z", "", held).strip()
         out.append(region[at: found.start()])
@@ -20171,15 +20330,16 @@ def _types_asked_for(region: str, scope: str) -> str:
 def _refuse_types_not_read(text: str, filename: str) -> str:
     """The text, if every type a lambda's copy asked for was answered."""
 
-    for found in re.finditer(rf"\b{_TYPE_OF}\s*\(\s*([A-Za-z_]\w*)\s*\)", text):
+    for found in re.finditer(rf"\b{_TYPE_OF}\s*\(", text):
         if _in_force_at(text, found.start()).parameters:
             continue  # a member template nothing has called
+        asked = text[found.end(): _closing_paren(text, found.end() - 1)].strip()
         raise CppTranslationError(
             filename, _line_of(text, found.start()),
-            f"cannot work out the type of `{found.group(1)}`, which a lambda "
-            f"in a template captures. py2bin reads it in each copy of the "
-            f"template, from the declaration in the same function; declare "
-            f"`{found.group(1)}` with its type",
+            f"cannot work out the type of `{asked}`, which a lambda "
+            f"captures. py2bin reads it from what the function around the "
+            f"lambda declares; give it a variable declared with its type, "
+            f"and capture that",
         )
     return text
 
@@ -26266,284 +26426,6 @@ _CLASS_TEMPLATE_HEAD = re.compile(
 _DEDUCED_CLASS = re.compile(
     r"(?<![.\w>:])([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*\(([^;{}()]*)\)\s*;"
 )
-
-
-#: `std::thread worker(f);` and `worker_ = std::thread(&Host::run, this);` -
-#: a thread being given what to run. The `std::` is gone by the time this
-#: runs, and both spellings name the same thing.
-_A_THREAD_MADE = re.compile(
-    r"(?<![.\w>])thread\s*(?:([A-Za-z_]\w*)\s*)?\(([^;{}()]*)\)"
-)
-
-#: What the pass below calls the function it writes.
-_THREAD_ENTRY_PREFIX = "__py2bin_thread_run_"
-
-
-def _rewrite_threads(text: str, filename: str) -> str:
-    """Give each `std::thread` a plain function to start.
-
-    A platform starts a thread at a function taking one pointer. C++ starts
-    one at anything callable, and a callable here is a class with a call
-    operator, or a member function and an object to call it on. Neither is a
-    plain function, so one is written - a trampoline that takes the pointer,
-    puts it back into the shape it came from, and makes the call.
-
-    Which shape that is, is decided here and not while running, which is why
-    the thread object itself holds only a handle: what it runs was settled
-    where it was written.
-    """
-
-    if not re.search(r"(?<![.\w>])(?:class|struct)\s+thread\b", text):
-        return text
-    made: "list[str]" = []
-    counter = 0
-    for _round in range(_HOIST_ROUNDS):
-        bare = _without_literals(text)
-        found = None
-        for match in _A_THREAD_MADE.finditer(bare):
-            if _is_a_definition(bare, match.end() - 1):
-                continue
-            given = [
-                one.strip()
-                for one in _split_arguments(match.group(2))
-                if one.strip()
-            ]
-            if not given:
-                continue
-            found = (match, given)
-            break
-        if found is None:
-            break
-        match, given = found
-        counter += 1
-        entry = f"{_THREAD_ENTRY_PREFIX}{counter}"
-        held = given[0]
-        member = re.match(r"^&\s*([A-Za-z_]\w*)\s*::\s*([A-Za-z_]\w*)$", held)
-
-        def packed(on_type: str, on_value: str, bound: "list[str]", call: str) -> str:
-            """A class holding the object and the bound arguments, a trampoline
-            reading them back, and what the thread is handed: `new` of it."""
-
-            spelled_types = [_deduced_type(one, text, match.start()) for one in bound]
-            if any(one is None for one in spelled_types):
-                raise CppTranslationError(
-                    filename, _line_of(text, match.start()),
-                    f"a thread is started here on `{held}` with arguments "
-                    f"py2bin cannot read the types of. It reads a literal "
-                    f"and a variable it can see declared; give the argument "
-                    f"a variable of its own and pass that",
-                )
-            pack = f"__py2bin_thread_args_{counter}"
-            members = f"    {on_type} on;\n" + "".join(
-                f"    {one} a{index};\n" for index, one in enumerate(spelled_types)
-            )
-            parameters = ", ".join(
-                [f"{on_type} v_on"] + [f"{one} v{index}" for index, one in enumerate(spelled_types)]
-            )
-            # As above: built, not assigned, and in the form the
-            # initialiser-list pass leaves - it has run already.
-            built = f"{_MEMBER_INIT}(on, v_on); " + " ".join(
-                f"{_MEMBER_INIT}(a{index}, v{index});"
-                for index in range(len(bound))
-            )
-            passing = ", ".join(f"__py2bin_a->a{index}" for index in range(len(bound)))
-            made.append(
-                f"class {pack} {{\npublic:\n{members}"
-                f"    {pack}({parameters}) {{ {built} }}\n}};\n"
-                f"static long {entry}(void *__py2bin_given) {{ "
-                f"{pack} *__py2bin_a = ({pack} *)__py2bin_given; "
-                # Through a plain local, as the branches below write the
-                # call: a call on `(*__py2bin_a->on)` is not one the pass
-                # that rewrites calls on callable objects recognises.
-                f"{on_type} __py2bin_on_{counter} = __py2bin_a->on; "
-                f"{call.format(passing=passing, on=f'__py2bin_on_{counter}')}; return 0; }}"
-            )
-            return f"(void *)(new {pack}({', '.join([on_value, *bound])}))"
-
-        if member is not None and len(given) > 2:
-            # `thread t(&Bridge::run, this, 80);` - the member, the object
-            # to call it on, and what to call it with. The object is held
-            # by address, as `this` and `&bridge` already are.
-            owner, method = member.group(1), member.group(2)
-            on = given[1]
-            on_type = _deduced_type(on, text, match.start()) or ""
-            on_value = on if "*" in on_type or on == "this" else f"&{on}"
-            passed = packed(f"{owner} *", on_value, given[2:], f"{{on}}->{method}({{passing}})")
-        elif member is not None and len(given) == 2:
-            # `thread(&Host::run, this)` - a member function and the object
-            # to call it on. The object is the argument, and the trampoline
-            # is the call.
-            owner, method = member.group(1), member.group(2)
-            # Through a name and not through the cast: a call on a cast is
-            # not a shape the pass that rewrites member calls reads, and a
-            # pointer that has a name is.
-            made.append(
-                f"static long {entry}(void *__py2bin_given) {{ "
-                f"{owner} *__py2bin_on = ({owner} *)__py2bin_given; "
-                f"__py2bin_on->{method}(); return 0; }}"
-            )
-            passed = f"(void *)({given[1]})"
-        elif len(given) > 1 and (
-            not re.fullmatch(r"[A-Za-z_]\w*", held)
-            or (
-                _declared_return(text, None, held) is None
-                and _deduced_type(held, text, match.start()) is not None
-            )
-        ):
-            # `thread t(work, 6, 7);` where `work` is a lambda or any object
-            # with a call operator, and arguments to call it with. Held by
-            # address, as a callable on its own already is.
-            holds = _deduced_type(held, text, match.start())
-            owner = (
-                re.sub(r"\b(?:const|struct|volatile)\b", " ", holds or "")
-                .replace("*", " ")
-                .strip()
-            )
-            if not owner:
-                raise CppTranslationError(
-                    filename, _line_of(text, match.start()),
-                    f"a thread is started here on `{held}`, and py2bin "
-                    f"cannot read what that is. It writes the function the "
-                    f"platform starts a thread at, and needs the type to "
-                    f"know what that function should call",
-                )
-            passed = packed(f"{owner} *", f"&{held}", given[1:], "(*{on})({passing})")
-        elif (
-            len(given) == 1
-            and re.fullmatch(r"[A-Za-z_]\w*", held)
-            and _declared_return(text, None, held) is not None
-        ):
-            # `thread t(work);` - a plain function and nothing to call it
-            # with. The trampoline calls it by name and the platform is
-            # handed nothing, because there is nothing to hand it.
-            #
-            # Read as a callable object instead - which is what the branch
-            # below is for - the address of the *function* was passed as
-            # though it were the address of a variable holding one, and
-            # calling through it read the first eight bytes of the code as a
-            # pointer. It never got that far: the type it needed had no
-            # name, because the name of the function is what a typedef is
-            # written for and this pass had already taken it out of the text.
-            made.append(
-                f"static long {entry}(void *__py2bin_given) {{ "
-                f"{held}(); return 0; }}"
-            )
-            passed = "0"
-        elif len(given) == 1:
-            # Anything callable held in a name: the object is what the
-            # trampoline calls, and it is the argument too.
-            # A callable held in a name. What class it is comes from where
-            # it was declared, which is the only place that says.
-            holds = _deduced_type(held, text, match.start())
-            owner = (
-                re.sub(r"\b(?:const|struct|volatile)\b", " ", holds or "")
-                .replace("*", " ")
-                .strip()
-            )
-            if not owner:
-                raise CppTranslationError(
-                    filename, _line_of(text, match.start()),
-                    f"a thread is started here on `{held}`, and py2bin "
-                    f"cannot read what that is. It writes the function the "
-                    f"platform starts a thread at, and needs the type to "
-                    f"know what that function should call",
-                )
-            made.append(
-                f"static long {entry}(void *__py2bin_given) {{ "
-                f"{owner} *__py2bin_on = ({owner} *)__py2bin_given; "
-                f"(*__py2bin_on)(); return 0; }}"
-            )
-            passed = f"(void *)(&{held})"
-        elif re.fullmatch(r"[A-Za-z_]\w*", held) and _declared_return(
-            text, None, held
-        ) is not None:
-            # `thread(add, 1000)` - a function and what to call it with. A
-            # platform hands its thread one pointer, so the arguments are put
-            # in something and that is the pointer: a small class written
-            # here, built with `new` so it outlives the statement that starts
-            # the thread. It is never freed, which is what a thread argument
-            # pack costs; py2bin's heap is an arena and gives it back at exit.
-            bound = given[1:]
-            spelled_types = [
-                _deduced_type(one, text, match.start()) for one in bound
-            ]
-            if any(one is None for one in spelled_types):
-                raise CppTranslationError(
-                    filename, _line_of(text, match.start()),
-                    f"a thread is started here on `{held}` with arguments "
-                    f"py2bin cannot read the types of. It reads a literal "
-                    f"and a variable it can see declared; give the argument "
-                    f"a variable of its own and pass that",
-                )
-            pack = f"__py2bin_thread_args_{counter}"
-            members = "".join(
-                f"    {one} a{index};\n"
-                for index, one in enumerate(spelled_types)
-            )
-            parameters = ", ".join(
-                f"{one} v{index}" for index, one in enumerate(spelled_types)
-            )
-            # Each member built rather than assigned, and written as the
-            # marker the initialiser-list pass leaves behind rather than as
-            # a list: that pass has already run by the time this one writes
-            # the class, so a list written here would still be a list when
-            # the class is read. An argument may be of a class whose only
-            # constructor takes something, and a member of one cannot be
-            # brought into existence empty and filled in afterwards.
-            built = " ".join(
-                f"{_MEMBER_INIT}(a{index}, v{index});"
-                for index in range(len(bound))
-            )
-            passing = ", ".join(
-                f"__py2bin_a->a{index}" for index in range(len(bound))
-            )
-            made.append(
-                f"class {pack} {{\npublic:\n{members}"
-                f"    {pack}({parameters}) {{ {built} }}\n}};\n"
-                f"static long {entry}(void *__py2bin_given) {{ "
-                f"{pack} *__py2bin_a = ({pack} *)__py2bin_given; "
-                f"{held}({passing}); return 0; }}"
-            )
-            passed = f"(void *)(new {pack}({', '.join(bound)}))"
-        else:
-            raise CppTranslationError(
-                filename, _line_of(text, match.start()),
-                f"a thread is started here with {len(given)} arguments and "
-                f"py2bin cannot tell what the first of them is. It writes "
-                f"the function a platform starts a thread at, and can write "
-                f"one for a callable on its own, for a member function and "
-                f"the object to call it on, or for a function and the "
-                f"arguments bound to it",
-            )
-        naming = match.group(1)
-        ends = match.end()
-        if naming:
-            spelled = f"thread {naming}; {naming}.__begin({entry}, {passed});"
-            begins = match.start()
-            if bare[ends: ends + 1] == ";":
-                ends += 1
-        else:
-            # `worker_ = thread(...);` - the thread is made and moved into
-            # something that already exists. There is nothing to move here:
-            # the handle is the whole of the object, so the one that exists
-            # is simply the one that is started.
-            assigned = re.search(
-                r"(?<![.\w>])((?:this\s*->\s*)?[A-Za-z_]\w*)\s*=\s*$",
-                bare[: match.start()],
-            )
-            if assigned is None:
-                raise CppTranslationError(
-                    filename, _line_of(text, match.start()),
-                    "a thread is made here without being named or given to "
-                    "anything; py2bin starts one where it can see what holds "
-                    "the handle, because the handle is how it is joined",
-                )
-            begins = assigned.start(1)
-            spelled = f"{assigned.group(1)}.__begin({entry}, {passed})"
-        text = text[:begins] + spelled + text[ends:]
-    if not made:
-        return text
-    return _above_the_first_use(text, "\n".join(made))
 
 
 def _deduce_class_arguments(text: str) -> str:
@@ -33648,7 +33530,7 @@ def _hoist_object_operators(
                         _just_before(bare, match.start()),
                     ):
                         continue
-                    end = _one_operand(body, match.end())
+                    end = _right_operand(body, match.end(), symbol)
                     if end < 0:
                         continue
                     begins = _statement_start(body, match.start())
@@ -41759,7 +41641,7 @@ def _rewrite_value_operators(
             owner = _find_method(reachable[left], name, classes)
             if owner is None or not _method_named(owner, name, classes, True):
                 continue
-            end = _one_operand(body, match.end())
+            end = _right_operand(body, match.end(), symbol)
             if end < 0 or body[end:].lstrip()[:1] != ";":
                 continue
             right = body[match.end(): end].strip()
@@ -42337,6 +42219,56 @@ def _assign_to_element_members(
     return _sub_code(_AN_ELEMENT_MEMBER_ASSIGNED, body, one)
 
 
+#: `counts[i] = 0;` - an element assigned an expression with no `=` in it.
+_AN_ELEMENT_ASSIGNED_A_VALUE = re.compile(
+    r"(?<![.\w>*&)\]])((?:this\s*->\s*)?[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*"
+    r"\s*(?:\[[^\[\];]*\]\s*)+)=(?!=)\s*([^={;]+?)\s*;"
+)
+
+
+def _assign_values_to_elements(
+    body: str, classes: "dict[str, Class]", scope: str
+) -> str:
+    """`counts[i] = 0;` where the element's class says how to take a number.
+
+    An array of `std::atomic<int>`, or of any class with an `operator=`
+    taking a plain value: found by name, what is assigned to had none, and
+    the C stage was handed a struct assigned an int.
+    """
+
+    text = f"{body}\n{scope}"
+
+    def one(match: "re.Match[str]", whole: str) -> "str | None":
+        ahead = re.search(r"([A-Za-z_]\w*)\s*$", whole[: match.start()])
+        if ahead is not None and ahead.group(1) not in _NOT_A_TYPE:
+            return None  # `int n[2] = ...` declares it
+        target = whole[match.start(1): match.end(1)].strip()
+        spelled = _deduced_type(target, text) or ""
+        held = _class_named(spelled.replace("&", " "))
+        if "*" in spelled or held not in classes:
+            return None
+        owner = _find_method(held, "op_assign", classes)
+        if owner is None:
+            return None
+        value = whole[match.start(2): match.end(2)].strip()
+        given = _deduced_type(value, text)
+        if given is None or _class_named(given.replace("&", " ")) in classes:
+            return None
+        forms = _overload_set(owner, "op_assign", classes)
+        picked = _chosen_overload(forms, [value], text, -1)
+        if picked is None:
+            return None
+        declared = _parameter_types(picked.parameters)
+        if not declared or (
+            not declared[0].endswith("_p") and _class_named(declared[0]) in classes
+        ):
+            return None
+        suffix = _suffix_of(owner, picked, classes) if len(forms) > 1 else None
+        return f"{_c_name(owner, 'op_assign', suffix)}(&{target}, {value});"
+
+    return _sub_code(_AN_ELEMENT_ASSIGNED_A_VALUE, body, one)
+
+
 #: `seen[id] = made;` - an element assigned a name, or a member of one.
 _AN_ELEMENT_ASSIGNED_A_NAME = re.compile(
     r"(?<![.\w>])((?:this\s*->\s*)?[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)*)"
@@ -42439,7 +42371,7 @@ def _rewrite_indexed_operator(
         after = body[found.end():]
         if after[:1] and after[:1] in _LONGER_AFTER.get(symbol, ""):
             continue
-        end = _one_operand(body, found.end())
+        end = _right_operand(body, found.end(), symbol)
         if end < 0:
             continue
         right = body[found.end(): end].strip()
@@ -42708,7 +42640,7 @@ def _rewrite_binary_operator(
         after = body[found.end():]
         if after[:1] and after[:1] in _LONGER_AFTER.get(symbol, ""):
             continue
-        end = _one_operand(body, found.end())
+        end = _right_operand(body, found.end(), symbol)
         if end < 0:
             continue
         right = body[found.end(): end].strip()
@@ -42762,6 +42694,79 @@ def _rewrite_binary_operator(
         at = end
     out.append(body[at:])
     return "".join(out)
+
+
+#: The operators that may stand in front of an operand, longest first.
+_IN_FRONT_OF_AN_OPERAND = ("++", "--", "-", "+", "!", "~", "&")
+
+
+def _right_operand(text: str, at: int, symbol: str) -> int:
+    """The end of the whole right operand of `symbol`, or -1.
+
+    `a == x + n` compares with `x + n`, and `a += x + n` adds it: whatever
+    binds tighter than the operator belongs to what stands on its right.
+    `a + x + n` is `(a + x) + n`, so one that binds as tightly does not. An
+    assignment takes everything up to the end of the expression, a
+    conditional and a further assignment included.
+
+    Taking the first operand alone wrote `t += x + n` as a call handed `x`
+    with `+ n` left beside it, which is C and adds the wrong number.
+    """
+
+    assigns = symbol not in _BINDS
+    floor = _BINDS.get(symbol, 0)
+    index = at
+    asked = 0
+    while True:
+        while index < len(text) and text[index] in " \t\n":
+            index += 1
+        stepped = next(
+            (one for one in _IN_FRONT_OF_AN_OPERAND if text.startswith(one, index)),
+            None,
+        )
+        if stepped is not None:
+            index += len(stepped)
+            continue
+        end = _one_operand(text, index)
+        if end < 0:
+            return -1
+        while True:
+            after = end
+            while after < len(text) and text[after] in " \t\n":
+                after += 1
+            if text.startswith(("++", "--"), after):
+                end = after + 2
+                continue
+            # `"one" "two"` is one literal written in two pieces.
+            if text[after: after + 1] == '"' and text[end - 1: end] == '"':
+                end = _one_operand(text, after)
+                continue
+            break
+        if assigns and text[after: after + 1] == "?":
+            asked += 1
+            index = after + 1
+            continue
+        if asked and text[after: after + 1] == ":":
+            asked -= 1
+            index = after + 1
+            continue
+        written = re.compile(r"(?:<<|>>|[-+*/%&|^])?=(?!=)").match(text, after)
+        if written is not None:
+            if not assigns:
+                return end
+            index = written.end()
+            continue
+        joined = next(
+            (
+                text[after: after + length]
+                for length in (3, 2, 1)
+                if text[after: after + length] in _BINDS
+            ),
+            None,
+        )
+        if joined is None or _BINDS[joined] <= floor:
+            return end
+        index = after + len(joined)
 
 
 def _one_operand(text: str, at: int) -> int:
@@ -43301,6 +43306,7 @@ def _rewrite_operators(
     # which of its `operator=` is meant is what the value is.
     body = _assign_to_element_members(body, classes, known, scope)
     body = _assign_objects_to_elements(body, classes, known, pointers)
+    body = _assign_values_to_elements(body, classes, scope)
 
     # `a[i]` where a is an object with an index operator. Written out rather
     # than routed through the array rewriter: that one turns `bank[i].m()`
@@ -43367,6 +43373,8 @@ def _rewrite_operators(
     # what a lambda's capture by reference becomes.
     body = _arrows_through_a_dereference(body, classes, scope or body, known)
     body = _operators_past_an_arrow(body, classes, known, pointers, scope)
+    # `(*this->one)++`, whose star has become a call by now.
+    body = _reached_and_stepped(body, classes, scope)
     # `(*v[i])(x)` - a call on something that is not a name. `v[i]` has
     # already become a call answering an address by here, and a container of
     # callables is exactly what a program keeps one of.
@@ -43897,9 +43905,39 @@ def _rewrite_holder_operators(
                         part,
                     ),
                 )
+            # And `(*p)++` is the class's on what `p` holds the address of.
+            for name, symbol in (("op_inc_post", "++"), ("op_dec_post", "--")):
+                owner = _find_method(known[variable], name, classes)
+                if owner is None or _method_named(owner, name, classes, returns_object=True):
+                    continue
+                body = _map_code(
+                    body,
+                    lambda part, v=variable, s=symbol, call=_c_name(owner, name): re.sub(
+                        rf"(?<![\w)\]])((?:\breturn)?\s*)\(\s*\*\s*{re.escape(v)}\s*\)"
+                        rf"\s*{re.escape(s)}",
+                        rf"\1{call}({v})",
+                        part,
+                    ),
+                )
             continue
         holds = known[variable]
         address = variable if by_reference else f"&{variable}"
+        if holds.partition("__")[0] in _classes_shipped() and _find_method(
+            holds, "op_arrow", classes
+        ) is not None:
+            # `(*p).load()` is `p->load()`, which a holder of the library's
+            # answers alike; a class of the program's may not. A reference to
+            # one is a pointer by now, and its arrow is written `(*p)->`.
+            reached_by = f"(*{variable})" if by_reference else variable
+            body = _map_code(
+                body,
+                lambda part, v=variable, by=reached_by: re.sub(
+                    rf"(?<![\w)\]])((?:\breturn)?\s*)\(\s*\*\s*{re.escape(v)}\s*\)"
+                    r"\s*\.(?=\s*[A-Za-z_])",
+                    rf"\1{by}->",
+                    part,
+                ),
+            )
         owner = None if by_reference else _find_method(holds, "op_arrow", classes)
         if owner is not None:
             reached = _arrow_target(owner, classes)
@@ -44016,7 +44054,107 @@ def _rewrite_holder_operators(
                     part,
                 ),
             )
-    return body
+    return _reached_and_stepped(body, classes, scope)
+
+
+def _reached_and_stepped(body: str, classes: "dict[str, Class]", scope: str) -> str:
+    """`counts[i]++` and `(**p)--`, where what is reached is of a class whose
+    own operator answers something that is not an object.
+
+    By name above; this is everything with no name, told by its type.
+    """
+
+    at = 0
+    while True:
+        bare = _without_literals(body)
+        found = re.compile(r"[\])]\s*(\+\+|--)(?!\s*[\w(])").search(bare, at)
+        if found is None:
+            return body
+        at = found.end()
+        begins = _where_a_reached_begins(bare, found.start())
+        if begins is None:
+            continue
+        operand = body[begins: found.start() + 1].strip()
+        spelled = _deduced_type(
+            operand, f"{scope}\n{body}", len(scope) + 1 + begins
+        ) or ""
+        # `(box__int__op_deref(&b))++`: a call answering a reference is where
+        # the object is, until a star is put to it.
+        address = _what_a_star_reaches(f"*{operand}", classes, "", -1)
+        if address and "op_" in operand:
+            spelled = address
+        elif "*" not in spelled and _class_named(spelled.replace("&", " ")) not in classes:
+            spelled = _what_a_star_reaches(
+                operand, classes, f"{scope}\n{body}", len(scope) + 1 + begins
+            )
+        held = _class_named(spelled.replace("&", " "))
+        # A pointer to one is C's to step, wherever it is kept.
+        if "*" in spelled or held not in classes:
+            continue
+        name = "op_inc_post" if found.group(1) == "++" else "op_dec_post"
+        owner = _find_method(held, name, classes)
+        if owner is None or _method_named(owner, name, classes, returns_object=True):
+            continue
+        call = f"{_c_name(owner, name)}({'' if address and 'op_' in operand else '&'}{operand})"
+        body = body[:begins] + call + body[found.end():]
+        at = begins + len(call)
+
+
+def _what_a_star_reaches(
+    operand: str, classes: "dict[str, Class]", text: str, at: int
+) -> str:
+    """What `(*this->box)` is, or `(*box__int__op_deref(&b))`, by its class."""
+
+    while operand.startswith("(") and _closing_paren(operand, 0) == len(operand) - 1:
+        operand = operand[1:-1].strip()
+    if operand.startswith("*") and operand[1:].lstrip().startswith("("):
+        inside = operand[1:].strip()
+        if _closing_paren(inside, 0) == len(inside) - 1:
+            operand = f"*{inside[1:-1].strip()}"
+    if operand.startswith("*") and text:
+        held = _deduced_type(operand[1:].strip(), text, at) or ""
+        owner = _class_named(held.replace("&", " "))
+        if "*" not in held and owner in classes:
+            owner = _find_method(owner, _DEREFERENCE, classes)
+            method = _method_named(owner, _DEREFERENCE, classes) if owner else None
+            return method.returns.replace("&", " ") if method is not None else ""
+    called = re.match(r"\*\s*([A-Za-z_]\w*?)__(op_[a-z]+)(?:__\w+)?\s*\(", operand)
+    if called is None or called.group(1) not in classes:
+        return ""
+    if _closing_paren(operand, called.end() - 1) != len(operand) - 1:
+        return ""
+    method = _method_named(called.group(1), called.group(2), classes)
+    return method.returns.replace("&", " ") if method is not None else ""
+
+
+def _where_a_reached_begins(bare: str, last: int) -> "int | None":
+    """Where the operand whose last character is the bracket at `last` begins.
+
+    Back over brackets, names and the dots and arrows between them; None for
+    a cast or a condition, whose parentheses hold no operand.
+    """
+
+    index = last + 1
+    while index > 0:
+        letter = bare[index - 1]
+        if letter in ")]":
+            depth = 0
+            while index > 0:
+                index -= 1
+                depth += (bare[index] in ")]") - (bare[index] in "([")
+                if depth == 0:
+                    break
+            if depth:
+                return None
+        elif letter.isalnum() or letter in "_.":
+            index -= 1
+        elif bare[max(0, index - 2): index] == "->":
+            index -= 2
+        else:
+            break
+    if re.match(r"(?:if|while|for|switch|return|sizeof)\b", bare[index:]):
+        return None
+    return index
 
 
 def _answers_an_object_here(
@@ -48847,6 +48985,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # arms are emptied: those are told apart by what a directive says. See
     # `_protect_literals`.
     text = _protect_literals(text)
+    # `vector<int>a{1, 2};`: a declaration's name is looked for as a word of
+    # its own after the type. Between two operands the space says nothing.
+    text = _map_code(text, lambda part: re.sub(r"(?<!-)>(?=[A-Za-z_])", "> ", part))
     text = _operators_spelled_as_words(text)
     text = _objects_off_the_class(text)
     # Before any pass takes the braces of `: n{3} {` for a body, or those of
@@ -49035,6 +49176,9 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # After the lambdas: `auto f = <lambda>` is the one `auto` whose type has
     # no spelling, and it is already gone by here.
     text = _rewrite_auto(text)
+    # Before the member templates: `workers.emplace_back(f)` is a copy of one
+    # that builds a thread from a thread, whatever it is written with.
+    text = cpp_threads.started(text, filename)
     # Before the templates are read: a member defined outside its class
     # template belongs to the pattern the reader is about to copy.
     text = _fold_out_of_line_templates(text)
@@ -49047,12 +49191,12 @@ def _translate_text(source: str, filename: str = "<c++>") -> str:
     # Before the copies are written out: a class named without its arguments
     # has to have them by the time the copy is asked for.
     text = _deduce_class_arguments(text)
-    text = _rewrite_threads(text, filename)
     text = _rewrite_tuple_get(text)
     text = _rewrite_variant_alternatives(text)
     text = _rewrite_duration_cast(text)
     text, operator_templates = _hold_back_operator_templates(text)
     text = _refuse_types_not_read(_expand_templates(text, filename), filename)
+    text = cpp_threads.started(text, filename, copies=True)
     # And those of a function template, one more for every copy of it.
     text = _local_classes_apart(text)
     text = _constants_ahead_of_copies(text)
@@ -58744,12 +58888,37 @@ public:
     /* Detaching leaves the thread running and forgets the handle. Nothing is
        reclaimed, which is what the arena does with everything. */
     void detach() { __handle = 0; }
+    /* One handle, and one thread that may be joined through it. A program
+       cannot copy one; what is copied here is what answers one by value. */
+    void __py2bin_copy_from(const thread &other) { __handle = other.__handle; }
+    void __py2bin_assign_from(const thread &other) { __handle = other.__handle; }
+    void __py2bin_move_from(thread &other) {
+        __handle = other.__handle;
+        other.__handle = 0;
+    }
+    thread &__py2bin_move_over(thread &other) {
+        if (this != &other) { __py2bin_move_from(other); }
+        return *this;
+    }
+    void swap(thread &other) {
+        unsigned long held;
+        held = __handle;
+        __handle = other.__handle;
+        other.__handle = held;
+    }
     __py2bin_thread_id get_id() const {
         __py2bin_thread_id made;
         made.__id = __py2bin_thread_id_of(__handle);
         return made;
     }
 };
+
+/* One started where there is no name to start it under. */
+thread __py2bin_thread_made(__py2bin_thread_entry entry, void *argument) {
+    thread made;
+    made.__begin(entry, argument);
+    return made;
+}
 
 /* The running thread, which is a namespace and not a class in C++ too. */
 namespace this_thread {

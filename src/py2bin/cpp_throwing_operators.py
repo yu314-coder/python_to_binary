@@ -1549,7 +1549,9 @@ class _Body:
                 return None
             spelled = str(held)
             if "*" in spelled:
-                return spelled.rstrip().rstrip("*").strip() or None
+                # One star for one subscript: an array of pointers indexed is
+                # a pointer, and not what it points at.
+                return re.sub(r"\*\s*$", "", spelled).strip() or None
             owner = unit.class_of(spelled)
             if owner is None:
                 return None
@@ -1591,7 +1593,7 @@ class _Body:
                     return None
             if node.symbol == "*":
                 if "*" in spelled:
-                    return spelled.rstrip().rstrip("*").strip() or None
+                    return re.sub(r"\*\s*$", "", spelled).strip() or None
                 return None
             if node.symbol == "&":
                 return spelled + " *"

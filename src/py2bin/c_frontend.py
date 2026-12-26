@@ -5657,6 +5657,9 @@ class Lowerer:
                 return self.to_integer(value.expr, target)
             if isinstance(value.ctype, IntegerType):
                 return self.fit(value.expr, target)
+            if isinstance(value.ctype, PointerType) and target == BOOL:
+                # C11 6.3.1.2: whether it is a null one.
+                return self.fit(value.expr, target)
             if isinstance(value.ctype, PointerType):
                 self.error(
                     f"{what} needs {target}, but this is a pointer; C requires an "
@@ -9297,7 +9300,7 @@ class Lowerer:
             if isinstance(ctype, VoidType):
                 self.error(f"{entry.name!r} cannot have type void", entry.token)
             if isinstance(ctype, ArrayType) and ctype.count is None:
-                ctype = self.deduce_array(ctype, entry.initializer, entry.token)
+                ctype = self.deduce_array(ctype, entry.initializer, entry.token, True)
                 entry.ctype = ctype
             self.statics[entry.name] = Local(
                 ctype, self.allocate_static(ctype, entry.token), static=True
@@ -9323,7 +9326,7 @@ class Lowerer:
             for node in _stored_declarations(function.body):
                 for ctype, name, initializer in node.entries:
                     if isinstance(ctype, ArrayType) and ctype.count is None:
-                        ctype = self.deduce_array(ctype, initializer, node.token)
+                        ctype = self.deduce_array(ctype, initializer, node.token, True)
                     key = (id(node), name)
                     if key in self.stored_locals:
                         continue
@@ -9398,11 +9401,32 @@ class Lowerer:
         return converted
 
     def deduce_array(
-        self, ctype: ArrayType, initializer: object, token: Token
+        self,
+        ctype: ArrayType,
+        initializer: object,
+        token: Token,
+        static: bool = False,
     ) -> ArrayType:
         if isinstance(initializer, tuple):
-            self.in_declaration_order(ctype, initializer[1], token)
-            return ArrayType(ctype.element, max(1, len(initializer[1])))
+            items = initializer[1]
+            self.in_declaration_order(ctype, items, token, static)
+            if isinstance(ctype.element, (ArrayType, StructType)) and any(
+                not isinstance(one, (tuple, StringLiteral)) for one in items
+            ):
+                # `struct P list[] = {1, 2, 3, 4}` is two of them, not four:
+                # counted once the braces it leaves out are back.
+                rebuilt: "list[object]" = []
+                index = 0
+                while index < len(items):
+                    began = index
+                    taken, index = self.taken_for(
+                        ctype.element, items, index, token, static
+                    )
+                    if index == began:
+                        break
+                    rebuilt.append(taken)
+                items[:] = rebuilt
+            return ArrayType(ctype.element, max(1, len(items)))
         if isinstance(initializer, StringLiteral) and _string_fits(
             initializer, ctype.element, self.target
         ):
@@ -9435,6 +9459,15 @@ class Lowerer:
             self.array_initializer(base, ctype, initializer, token, static=static)
             return
         if isinstance(ctype, StructType):
+            if not static and self.is_one_of(ctype, initializer):
+                # An object of that type, copied whole.
+                source = self.rvalue(initializer)
+                if not self.copied_by_code(
+                    ctype, base, source.expr, token, construct=True,
+                    taken=self.takes_from(initializer),
+                ):
+                    self.copy_bytes(ctype, base, source.expr)
+                return
             if not isinstance(initializer, tuple):
                 self.error(
                     f"{ctype} needs a braced initializer, not a single value",
@@ -9507,8 +9540,27 @@ class Lowerer:
             index += 1
         return combined, index
 
+    def is_one_of(self, ctype: "StructType", item: object) -> bool:
+        """Whether `item` is an expression whose value is a `ctype`.
+
+        C11 6.7.9p13: a struct inside an array or another struct may be given
+        by one, `struct P list[2] = {p, make()};`, and the braces are not then
+        taken to have been left out.
+        """
+
+        return (
+            isinstance(item, Node)
+            and not isinstance(item, (StringLiteral, IntLiteral))
+            and self.type_unevaluated(item) is ctype
+        )
+
     def taken_for(
-        self, ctype: "CType", items: "list[object]", index: int, token: Token
+        self,
+        ctype: "CType",
+        items: "list[object]",
+        index: int,
+        token: Token,
+        static: bool = False,
     ) -> "tuple[object, int]":
         """One sub-object's initializer, taken off the front of a flat list.
 
@@ -9538,12 +9590,16 @@ class Lowerer:
             for _ in range(ctype.count):
                 if index >= len(items):
                     break
-                taken, index = self.taken_for(ctype.element, items, index, token)
+                taken, index = self.taken_for(
+                    ctype.element, items, index, token, static
+                )
                 if taken is None:
                     break
                 gathered.append(taken)
             return (token, gathered), index
         if isinstance(ctype, StructType) and ctype.members is not None:
+            if not static and self.is_one_of(ctype, item):
+                return item, index + 1
             members = list(ctype.members)
             if ctype.is_union:
                 members = members[:1]
@@ -9553,7 +9609,9 @@ class Lowerer:
                     continue
                 if index >= len(items):
                     break
-                taken, index = self.taken_for(member.ctype, items, index, token)
+                taken, index = self.taken_for(
+                    member.ctype, items, index, token, static
+                )
                 if taken is None:
                     break
                 gathered.append(taken)
@@ -9561,7 +9619,11 @@ class Lowerer:
         return item, index + 1
 
     def in_declaration_order(
-        self, ctype: "CType", items: "list[object]", token: Token
+        self,
+        ctype: "CType",
+        items: "list[object]",
+        token: Token,
+        static: bool = False,
     ) -> None:
         """Rewrite a list that uses designators as the list without them.
 
@@ -9645,7 +9707,9 @@ class Lowerer:
                     f"that {ctype} holds",
                     token,
                 )
-            taken, index = self.taken_for(held_at(cursor), items, index, token)
+            taken, index = self.taken_for(
+                held_at(cursor), items, index, token, static
+            )
             placed[cursor] = taken
             cursor += 1
         ordered: "list[object]" = []
@@ -9692,6 +9756,7 @@ class Lowerer:
         items: "list[object]",
         slots: "list[CType]",
         token: Token,
+        static: bool = False,
     ) -> "list[object]":
         """That list with one entry per slot, or as it was if it is that already.
 
@@ -9713,7 +9778,7 @@ class Lowerer:
         for held in slots:
             if index >= len(items):
                 break
-            taken, index = self.taken_for(held, items, index, token)
+            taken, index = self.taken_for(held, items, index, token, static)
             if taken is None:
                 break
             rebuilt.append(taken)
@@ -9758,7 +9823,7 @@ class Lowerer:
                 base, member.ctype, value, token, static=static
             )
             return
-        self.in_declaration_order(ctype, items, token)
+        self.in_declaration_order(ctype, items, token, static)
         members = list(ctype.members)
         if ctype.is_union:
             members = members[:1]
@@ -9766,7 +9831,7 @@ class Lowerer:
             one for one in members if not one.name.startswith(_UNNAMED_BITFIELD)
         ]
         items = self.with_braces_put_back(
-            ctype, list(items), [one.ctype for one in named], token
+            ctype, list(items), [one.ctype for one in named], token, static
         )
         if len(items) > len(named):
             self.error(
@@ -9878,7 +9943,7 @@ class Lowerer:
             else one
             for one in items
         ]
-        self.in_declaration_order(ctype, items, token)
+        self.in_declaration_order(ctype, items, token, static)
         # Only an array *of* aggregates can have braces left out, and asked
         # first so a million-element array of ints does not have a slot
         # written down for each of them to answer a question with one shape.
@@ -9886,7 +9951,7 @@ class Lowerer:
             not isinstance(one, (tuple, StringLiteral)) for one in items
         ):
             items = self.with_braces_put_back(
-                ctype, list(items), [ctype.element] * ctype.count, token
+                ctype, list(items), [ctype.element] * ctype.count, token, static
             )
         if len(items) > ctype.count:
             self.error(

@@ -230,8 +230,7 @@ several library headers.
   `std::mt19937_64`, static member templates, generic lambdas that take a
   pack, a `unique_ptr` with a function pointer as its deleter, an anonymous
   union with a member that has a constructor, `c ? &derived : &base`, and
-  starting threads directly inside a container or an array: name each
-  `std::thread` first, then `std::move` it in.
+  `std::ref` anywhere but in the arguments of a `std::thread`.
 - `std::atomic<T>` always takes eight bytes, so `sizeof` differs from other
   compilers.
 - A parameter passed by value is destroyed when the function returns. The
@@ -286,11 +285,12 @@ More detail:
 
 ## Status
 
-The version is 0.10.0. Its latest check passed 2,842 tests, and the output of
-1,848 C and C++ programs matched clang's on macOS arm64. Those programs, with
-nine more that have no reference answer, were built for all six targets; the
-only refusals were the two that call `pthread_create`, on Windows. All 152
-Python programs compared matched CPython.
+The version is 0.10.1. Its latest check passed 2,888 tests, and the output of
+1,870 C and C++ programs matched clang's on macOS arm64. One more prints how
+far apart two heap blocks are, which is the allocator's own choice, and nine
+have no reference answer. All of them were built for all six targets; the only
+refusals were the two that call `pthread_create`, on Windows. All 152 Python
+programs compared matched CPython.
 
 Earlier release notes are in the
 [previous README](https://github.com/yu314-coder/python_to_binary/blob/d8ae4f669ce58fb4deb5d109fb44e0e6a2f35227/README.md#release-notes).
