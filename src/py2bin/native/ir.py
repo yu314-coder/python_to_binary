@@ -436,10 +436,10 @@ class HeapAlloc:
 
 @dataclass(frozen=True, slots=True)
 class AtomicAdd:
-    """Add ``value`` to the 64-bit word at ``address`` and store what was
+    """Add ``value`` to the ``size``-byte word at ``address`` and store what was
     there before into ``dest_slot`` -- as one indivisible step.
 
-    The only atomic operation py2bin emits, and the smallest one that lets an
+    One of the three atomic operations py2bin emits, and the smallest one that lets an
     allocator be shared: a bump pointer moved with this hands two callers two
     different blocks, where a read followed by a write hands them the same
     one. Every other atomic a program might want is refused, and says so,
@@ -449,14 +449,15 @@ class AtomicAdd:
     dest_slot: int
     address: IntExpression
     value: IntExpression
+    size: int = 8
 
 
 @dataclass(frozen=True, slots=True)
 class AtomicSwap:
-    """Put ``value`` in the 64-bit word at ``address`` and store what was
+    """Put ``value`` in the word of ``size`` bytes at ``address`` and store what was
     there before into ``dest_slot`` -- as one indivisible step.
 
-    The second and last atomic py2bin emits. An add cannot write a value
+    The second of them. An add cannot write a value
     without knowing what is there, and a lock cannot be taken without one:
     taking it *is* writing a one and finding out whether it was already one.
     """
@@ -464,6 +465,24 @@ class AtomicSwap:
     dest_slot: int
     address: IntExpression
     value: IntExpression
+    size: int = 8
+
+
+@dataclass(frozen=True, slots=True)
+class AtomicCompare:
+    """Put ``value`` in the ``size`` bytes at ``address`` where they hold
+    ``expected``, and store what was there into ``dest_slot`` -- as one
+    indivisible step.
+
+    Whether it was written is whether what was there is what was expected,
+    which is all `compare_exchange` answers.
+    """
+
+    dest_slot: int
+    address: IntExpression
+    expected: IntExpression
+    value: IntExpression
+    size: int = 8
 
 
 @dataclass(frozen=True, slots=True)

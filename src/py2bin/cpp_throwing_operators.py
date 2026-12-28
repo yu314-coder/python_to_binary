@@ -221,6 +221,11 @@ class _Unit:
         #: takes, where a conversion has to know of one.
         self.between: "dict[str, list[tuple[str, str]]]" = {}
         self.prototypes: "dict[str, list[str]]" = {}
+        #: symbol -> (what is taken on each side, the operator), of those
+        #: whose left operand is no object. See `name_what_is_between`.
+        self.standing: "dict[str, list[tuple[str, str, _Operator]]]" = {}
+        #: Whether the program is being read a second time.
+        self.rereading = False
 
     # -- what the unit declares ------------------------------------------
 
@@ -391,6 +396,29 @@ class _Unit:
                 return held
         return []
 
+    def told_apart(self, found: "list[_Operator]", given: "str | None"):
+        """The one of a class's operators that takes what is on its right.
+
+        `seconds - milliseconds` is milliseconds and `seconds - seconds` is
+        seconds: which of them answered is read off the operand. None where
+        they answer different things and nothing says which was meant.
+        """
+
+        if len({one.returns for one in found}) <= 1:
+            return found[0] if found else None
+        held = self.class_of(given)
+        for one in found:
+            taken = _taken_as(one.parameters)
+            if held is not None and self.class_of(taken) in self.every_base(held):
+                return one
+            if held is None and given and _strip(taken) == _strip(str(given)):
+                return one
+        if held is None and self.scalar(given):
+            numbers = [one for one in found if self.scalar(_taken_as(one.parameters))]
+            if len({one.returns for one in numbers}) == 1:
+                return numbers[0]
+        return None
+
     def methods_of(self, owner: "str | None", name: str):
         if owner is None:
             return self.functions.get((None, name), [])
@@ -501,6 +529,55 @@ class _Unit:
                 one.body, None if one.free else one.owner, frozenset()
             ):
                 one.throws = True
+
+    def settle_every_other(self) -> None:
+        """Mark the operators that cannot throw too, where a call will do.
+
+        For a program the passes that read an operator by its operands' names
+        turned away: here each operand is an expression with a type. Not `=`
+        on the class's own object, which every pass knows as a copy, and not
+        the star and the arrow a holder is read through.
+        """
+
+        for one in self.operators:
+            if one.throws or one.kind == "conv" or one.owner not in self.classes:
+                continue
+            if one.symbol in ("->", "&", "*", "++", "--") and one.kind != "binary":
+                continue
+            if one.symbol in _FOLLOWED_ELSEWHERE or one.symbol in _NOT_NAMED:
+                continue
+            if one.symbol == "<<" or one.symbol not in _WORDS:
+                continue
+            if one.symbol == "=" and self.class_of(_taken_as(one.parameters)) == one.owner:
+                continue
+            one.throws = True
+
+    def name_what_is_between(self) -> None:
+        """`operator==(int, const M &)`: named, and used as the function it is.
+
+        One whose left operand is no object is a method of nothing. Only for
+        a program that is read a second time, as `settle_every_other` says.
+        """
+
+        for one in self.operators:
+            if one.owner is not None or one.kind != "binary" or one.name:
+                continue
+            if one.symbol not in _WORDS or one.symbol in ("<<", ">>"):
+                continue
+            taken = [
+                _taken_as(part) for part in self.F._split_arguments(one.parameters)
+                if part.strip()
+            ]
+            if (
+                len(taken) == 2
+                and self.class_of(taken[0]) is None
+                and self.class_of(taken[1]) is not None
+            ):
+                # Named for both operands: `double + complex<double>` and
+                # `float + complex<float>` are two functions.
+                between = re.sub(r"\W+", "_", f"{taken[0]}_{self.class_of(taken[1])}")
+                one.name = f"{_PREFIX}{_WORDS[one.symbol]}__between_{between}"
+                self.standing.setdefault(one.symbol, []).append((*taken, one))
 
     def choose_names(self) -> None:
         """Name every operator of a family one of which can throw.
@@ -1606,8 +1683,8 @@ class _Body:
             if owner is not None:
                 found = unit.operator_of(owner, node.symbol, "binary")
                 if found:
-                    answered = {one.returns for one in found}
-                    return next(iter(answered)) if len(answered) == 1 else None
+                    chosen = unit.told_apart(found, self.type_of(node.kids[1]))
+                    return chosen.returns if chosen is not None else None
                 if node.symbol == "!=" and unit.operator_of(owner, "==", "binary"):
                     return "bool"
                 left = self.as_a_number(left)
@@ -1650,6 +1727,179 @@ class _Body:
             return written
         return f"({written})"
 
+    def reached(self, node: _Node) -> str:
+        """The same with the `.` - or, on `*p`, `p->`, which every pass reads."""
+
+        inner = node
+        while inner.kind == "paren":
+            inner = inner.kids[0]
+        if (
+            self.unit.rereading
+            and inner.kind == "unary"
+            and inner.symbol == "*"
+            and inner.written is None
+            and self.goes_through_an_arrow(inner.kids[0])
+        ):
+            return f"{self.receiver(inner.kids[0])}->"
+        return f"{self.receiver(node)}."
+
+    def goes_through_an_arrow(self, node: _Node) -> bool:
+        """Whether `node->m` is `(*node).m`: a pointer, or a library's holder."""
+
+        held = self.type_of(node)
+        if held is None:
+            return False
+        if "*" in str(held):
+            return True
+        owner = self.unit.class_of(held)
+        return (
+            owner is not None
+            and (
+                owner.startswith("__")
+                or owner.partition("__")[0] in self.F._classes_shipped()
+            )
+            and bool(self.unit.operator_of(owner, "->", "unary"))
+        )
+
+    def place_of(self, node: _Node) -> bool:
+        """Whether this names an object that stays where it is."""
+
+        while node.kind == "paren":
+            node = node.kids[0]
+        return node.kind in ("name", "index") or (
+            node.kind == "member" or node.kind == "unary" and node.symbol == "*"
+        )
+
+    def first_bases(self, name: str) -> "list[str]":
+        """The bases whose object starts where the class's own does."""
+
+        found: "list[str]" = []
+        while name in self.unit.classes and self.unit.bases.get(name):
+            name = self.unit.bases[name][0].strip()
+            if name in found or name not in self.unit.classes:
+                break
+            found.append(name)
+        return found
+
+    def build_what_is_handed(self, node: _Node) -> None:
+        """`v.push_back(text)` into a vector of `X`: `v.push_back(X(text))`.
+
+        Where every form of what is called takes an object of one class in
+        that place, and what is handed is of another that is no kind of it.
+        C++ builds the object from it, and there it is written out.
+        """
+
+        unit = self.unit
+        callee = node.kids[0]
+        if callee.kind == "member":
+            held = str(self.type_of(callee.kids[0]) or "")
+            if callee.symbol == "->":
+                if "*" not in held:
+                    return
+                held = held.rstrip().rstrip("*")
+            owner = unit.class_of(held)
+            if owner is None:
+                return
+        elif callee.kind == "name":
+            owner = None
+        else:
+            return
+        count = len(node.kids) - 1
+        forms = [
+            [part for part in self.F._split_arguments(parameters) if part.strip()]
+            for _result, parameters, *_rest in unit.methods_of(owner, callee.name)
+        ]
+        forms = [one for one in forms if len(one) == count]
+        if not forms:
+            return
+        for index, argument in enumerate(node.kids[1:]):
+            taken = {_taken_as(one[index]) for one in forms}
+            if len(taken) != 1:
+                continue
+            wanted = unit.class_of(next(iter(taken)))
+            given = self.type_of(argument)
+            if wanted is None or "*" in next(iter(taken)) or given is None:
+                continue
+            handed = unit.class_of(given)
+            built_from = [
+                _taken_as(parameters)
+                for _result, parameters, *_rest in unit.methods_of(wanted, wanted)
+            ]
+            spelled = self.emit(argument)
+            if handed is None:
+                # A string as C writes it, where one of the forms takes a
+                # `string` and none takes it as it is.
+                if not re.fullmatch(r"(?:const\s+)?char\s*(?:const\s*)?(?:\*|\[\w*\])", given.strip()):
+                    continue
+                if any("char" in one and "*" in one for one in built_from):
+                    continue
+                handed = "string"
+                spelled = f"string({spelled})"
+            if wanted == handed or wanted in unit.every_base(handed):
+                continue
+            if not any(
+                "*" not in one and unit.class_of(one) == handed for one in built_from
+            ):
+                continue
+            argument.written = f"{wanted}({spelled})"
+            argument.typed = wanted
+
+    def reread(self, node: _Node) -> None:
+        """What else a program read a second time has written for it.
+
+        Each is the same expression said the way the later passes read:
+        `(*p).m` as `p->m`, `(*p)[i]` as `p->operator[](i)`, a conditional
+        between two objects as the one its address was chosen of, and one
+        between pointers to a class and to its base as two of the base's.
+        """
+
+        unit = self.unit
+        if node.written is not None:
+            return
+        if node.kind == "member" and node.symbol == ".":
+            begun = self.reached(node.kids[0])
+            if begun.endswith("->"):
+                node.written = begun + node.name
+        elif node.kind == "index":
+            owner = unit.class_of(self.type_of(node.kids[0]))
+            begun = self.reached(node.kids[0])
+            if owner is not None and begun.endswith("->") and unit.operator_of(
+                owner, "[]", "binary"
+            ):
+                node.written = (
+                    f"{begun}{self.F._operator_method_name('[]', False)}"
+                    f"({self.emit(node.kids[1])})"
+                )
+        elif node.kind == "call":
+            self.build_what_is_handed(node)
+        elif node.kind == "choice":
+            first, second = node.kids[1:]
+            held, other = (
+                " ".join(re.sub(r"\b(?:const|volatile|struct)\b|&", " ", str(one or "")).split())
+                for one in (self.type_of(first), self.type_of(second))
+            )
+            asked = self.emit(node.kids[0])
+            if held and held == other and held in unit.classes:
+                if self.place_of(first) and self.place_of(second):
+                    node.written = (
+                        f"(*(({asked}) ? &({self.emit(first)}) : &({self.emit(second)})))"
+                    )
+            elif held.endswith("*") and other.endswith("*") and held != other:
+                one, two = held[:-1].strip(), other[:-1].strip()
+                if one in unit.classes and two in unit.classes:
+                    if two in self.first_bases(one):
+                        node.typed = other
+                        node.written = (
+                            f"(({asked}) ? ({two} *)({self.emit(first)}) "
+                            f": {self.emit(second)})"
+                        )
+                    elif one in self.first_bases(two):
+                        node.typed = held
+                        node.written = (
+                            f"(({asked}) ? {self.emit(first)} "
+                            f": ({one} *)({self.emit(second)}))"
+                        )
+
     def emit(self, node: _Node) -> str:
         if node.written is not None:
             return node.written
@@ -1668,7 +1918,9 @@ class _Body:
         kids = node.kids
         form = node.form
         if form == "binary":
-            node.written = f"{self.receiver(kids[0])}.{node.via}({self.emit(kids[1])})"
+            node.written = f"{self.reached(kids[0])}{node.via}({self.emit(kids[1])})"
+        elif form == "between":
+            node.written = f"{node.via}({self.emit(kids[0])}, {self.emit(kids[1])})"
         elif form == "unequal":
             node.written = (
                 f"(!{self.receiver(kids[0])}.{node.via}({self.emit(kids[1])}))"
@@ -1728,6 +1980,11 @@ class _Body:
         node.form = form
         self.render(node)
         node.typed = "bool" if form == "unequal" else found.returns
+        if form == "binary":
+            chosen = unit.told_apart(
+                unit.operator_of(owner, symbol, kind), self.type_of(node.kids[1])
+            )
+            node.typed = chosen.returns if chosen is not None else None
         node.asked = form != "arrow"
         if len(node.kids) > 1:
             node.kids[1].wants = self.operand_wanted(owner, symbol, found, node.kids[1])
@@ -1740,12 +1997,29 @@ class _Body:
         unit = self.unit
         for kid in node.kids:
             self.walk(kid)
+        if unit.rereading:
+            self.reread(node)
         self.place(node)
         kind = node.kind
         symbols = unit.symbols
         if kind == "binary" and (node.symbol, "binary") in symbols:
             if self.use(node, node.kids[0], node.symbol, "binary", "binary"):
                 return
+        if kind == "binary" and node.symbol in unit.standing:
+            left, right = (self.type_of(kid) for kid in node.kids)
+            owner = unit.class_of(right)
+            if owner is not None and unit.class_of(left) is None and left is not None:
+                fits = [
+                    one for _first, second, one in unit.standing[node.symbol]
+                    if unit.class_of(second) in unit.every_base(owner)
+                ]
+                if fits:
+                    node.via, node.form = fits[0].name, "between"
+                    self.render(node)
+                    answers = {one.returns for one in fits}
+                    node.typed = answers.pop() if len(answers) == 1 else None
+                    node.asked = True
+                    return
         if kind == "binary" and node.symbol == "!=" and ("==", "binary") in symbols:
             if self.use(node, node.kids[0], "==", "binary", "unequal"):
                 return
@@ -2340,21 +2614,49 @@ def name_throwing_operators(text: str, filename: str, frontend) -> "tuple[str, s
     """
 
     F = frontend
-    if "operator" not in text:
+    if "operator" not in text and not F._EVERY_OPERATOR_NAMED:
         return text, set()
     unit = _Unit(text, filename, F)
     unit.read_operators()
-    if not unit.operators:
+    if not unit.operators and not F._EVERY_OPERATOR_NAMED:
         return text, set()
     unit.read_functions()
     unit.settle_throwing()
-    if not any(one.throws for one in unit.operators):
+    if F._EVERY_OPERATOR_NAMED:
+        unit.settle_every_other()
+        unit.name_what_is_between()
+    elif not any(one.throws for one in unit.operators):
         return text, set()
     unit.choose_names()
     named = [one for one in unit.operators if one.name]
-    if not named and not unit.chained:
+    if not named and not unit.chained and not F._EVERY_OPERATOR_NAMED:
         return text, set()
-    return _written(unit, named), set(unit.named)
+    unit.rereading = F._EVERY_OPERATOR_NAMED
+    written = _written(unit, named)
+    if F._EVERY_OPERATOR_NAMED:
+        written = _calls_out_of_parentheses(written, F)
+    return written, set(unit.named)
+
+
+def _calls_out_of_parentheses(text: str, F) -> str:
+    """`(u.plus(w)).times(2)` as `u.plus(w).times(2)`: one chain of calls."""
+
+    bare = F._without_literals(text)
+    for found in reversed(list(re.finditer(r"\)(?=\s*\.\s*__py2bin_op_)", bare))):
+        opened = F._opening_paren(bare, found.start())
+        if opened < 0 or re.search(r"[\w)\]>]\s*$", bare[:opened]) and not re.search(
+            r"\breturn\s*$", bare[:opened]
+        ):
+            continue
+        inside = bare[opened + 1: found.start()]
+        while re.search(r"\([^()]*\)", inside):
+            inside = re.sub(r"\([^()]*\)", "", inside)
+        if re.fullmatch(r"\s*[A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)+\s*", inside) is None:
+            continue
+        # One space for each, so nothing found further on has moved.
+        text = f"{text[:opened]} {text[opened + 1: found.start()]} {text[found.end():]}"
+        bare = f"{bare[:opened]} {bare[opened + 1: found.start()]} {bare[found.end():]}"
+    return text
 
 
 def write_conversions(text: str, filename: str, frontend) -> str:
@@ -2431,7 +2733,7 @@ def _written(unit: _Unit, named: "list[_Operator]") -> str:
 
     # The classes whose objects a use could be on, and every name that could
     # hold one: a function that mentions none of them is not read at all.
-    owners = {one.owner for one in named} | set(unit.chained)
+    owners = {one.owner for one in named if one.owner is not None} | set(unit.chained)
     changed = True
     while changed:
         changed = False
@@ -2466,7 +2768,9 @@ def _written(unit: _Unit, named: "list[_Operator]") -> str:
     every = "|".join(
         re.escape(one) for one in sorted(carriers | holders, key=len, reverse=True)
     )
-    unit.suspects = re.compile(rf"(?<![\w])(?:{every})\b")
+    unit.suspects = re.compile(
+        "" if unit.rereading else rf"(?<![\w])(?:{every})\b"
+    )
     converting_owners = set(conversions)
     for name in unit.classes:
         if any(base in conversions for base in unit.every_base(name)):

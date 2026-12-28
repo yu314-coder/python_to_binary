@@ -28,6 +28,7 @@ from .ir import (
     HeapLoad,
     HeapStore,
     AtomicAdd,
+    AtomicCompare,
     AtomicSwap,
     IntBinary,
     IntCompare,
@@ -70,7 +71,42 @@ _ARM64_LOADS = {
     (1, False): 0x39400000,  # ldrb  w0, [x0]
     (1, True): 0x39800000,  # ldrsb x0, [x0]
 }
-def _atomic_swap_words() -> "list[int]":
+def _narrowed(words: "list[int]", size: int) -> "list[int]":
+    """An exclusive pair's words, on a word of `size` bytes and not eight.
+
+    How wide a load or a store of the pair is, is the top two bits of it;
+    the rest of the instruction is the same.
+    """
+
+    width = {8: 3, 4: 2, 2: 1, 1: 0}[size] << 30
+    return [
+        (one & 0x3FFFFFFF) | width
+        if one & 0x3F20FC00 == 0x0800FC00 or one & 0x3F60FC00 == 0x0840FC00
+        else one
+        for one in words
+    ]
+
+
+def _atomic_compare_words(size: int = 8) -> "list[int]":
+    """Put x1 at x0 where x5 is what it holds, leaving what was there in x0.
+
+    What is loaded comes with nothing above it, so what it is compared with
+    is cut to the same width first.
+    """
+
+    return [
+        {8: 0xAA0503E5, 4: 0x2A0503E5, 2: 0x53003CA5, 1: 0x53001CA5}[size],
+        # ^ mov x5,x5 / mov w5,w5 / uxth w5,w5 / uxtb w5,w5
+        *_narrowed([0xC85FFC02], size),  # ldaxr x2, [x0]
+        0xEB05005F,  # cmp   x2, x5
+        0x54000061,  # b.ne  +3 instructions - past the retry
+        *_narrowed([0xC804FC01], size),  # stlxr w4, x1, [x0]
+        0x35FFFF84,  # cbnz  w4, -4 instructions - back to the ldaxr
+        0xAA0203E0,  # mov   x0, x2  - what was there before
+    ]
+
+
+def _atomic_swap_words(size: int = 8) -> "list[int]":
     """Put x1 in the word at x0, leaving what was there in x0.
 
     The same exclusive pair as the add, without the add: nothing is read to
@@ -78,15 +114,15 @@ def _atomic_swap_words() -> "list[int]":
     the store checks. Checked against an assembler by the same test.
     """
 
-    return [
+    return _narrowed([
         0xC85FFC02,  # ldaxr x2, [x0]
         0xC804FC01,  # stlxr w4, x1, [x0]
         0x35FFFFC4,  # cbnz  w4, -2 instructions - back to the ldaxr
         0xAA0203E0,  # mov   x0, x2  - what was there before
-    ]
+    ], size)
 
 
-def _atomic_add_words() -> "list[int]":
+def _atomic_add_words(size: int = 8) -> "list[int]":
     """Add x1 to the word at x0, leaving what was there in x0.
 
     Written as the exclusive pair rather than as `ldaddal`, which is an
@@ -110,13 +146,13 @@ def _atomic_add_words() -> "list[int]":
     every test that did not collide passed.
     """
 
-    return [
+    return _narrowed([
         0xC85FFC02,  # ldaxr x2, [x0]
         0x8B010043,  # add   x3, x2, x1
         0xC804FC03,  # stlxr w4, x3, [x0]
         0x35FFFFA4,  # cbnz  w4, -3 instructions - back to the ldaxr
         0xAA0203E0,  # mov   x0, x2  - what was there before
-    ]
+    ], size)
 
 
 _ARM64_STORES = {
@@ -1678,6 +1714,12 @@ def _float_expression(
         return
     if isinstance(expression, BitsFloat):
         held = expression.value
+        if isinstance(held, FloatBits) and held.size == expression.size == 4:
+            # Rounded to a float, and nothing else.
+            _float_expression(words, held.value, slot_base, refs, depth)
+            words.append(0x1E624000)  # fcvt s0, d0
+            words.append(0x1E22C000)  # fcvt d0, s0
+            return
         if (
             isinstance(held, HeapLoad)
             and held.size == expression.size == 8
@@ -2157,13 +2199,27 @@ def encode_windows(
                 call("WriteFile")
                 words.append(0x910043FF)  # add sp, sp, #16
                 continue
+            if isinstance(operation, AtomicCompare):
+                _expression(words, operation.address, slot_base, refs)
+                words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+                _expression(words, operation.expected, slot_base, refs)
+                words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+                _expression(words, operation.value, slot_base, refs)
+                words.append(0xAA0003E1)                # mov x1, x0
+                words.extend((0xF94003E5, 0x910043FF))  # ldr x5,[sp]; add sp,#16
+                words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
+                words.extend(_atomic_compare_words(operation.size))
+                words.extend(
+                    _slot_instruction(False, operation.dest_slot, slot_base)
+                )
+                continue
             if isinstance(operation, AtomicSwap):
                 _expression(words, operation.address, slot_base, refs)
                 words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
                 _expression(words, operation.value, slot_base, refs)
                 words.append(0xAA0003E1)                # mov x1, x0
                 words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
-                words.extend(_atomic_swap_words())
+                words.extend(_atomic_swap_words(operation.size))
                 words.extend(
                     _slot_instruction(False, operation.dest_slot, slot_base)
                 )
@@ -2174,7 +2230,7 @@ def encode_windows(
                 _expression(words, operation.value, slot_base, refs)
                 words.append(0xAA0003E1)                # mov x1, x0
                 words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
-                words.extend(_atomic_add_words())
+                words.extend(_atomic_add_words(operation.size))
                 words.extend(
                     _slot_instruction(False, operation.dest_slot, slot_base)
                 )
@@ -2520,13 +2576,25 @@ def _emit_operations(
             words.append(0x8B000020)  # add x0, x1, x0  (new bump)
             words.extend(_slot_instruction(False, operation.bump_slot, slot_base))
             continue
+        if isinstance(operation, AtomicCompare):
+            _expression(words, operation.address, slot_base, refs)
+            words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+            _expression(words, operation.expected, slot_base, refs)
+            words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
+            _expression(words, operation.value, slot_base, refs)
+            words.append(0xAA0003E1)                # mov x1, x0
+            words.extend((0xF94003E5, 0x910043FF))  # ldr x5,[sp]; add sp,#16
+            words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
+            words.extend(_atomic_compare_words(operation.size))
+            _store_slot(words, operation.dest_slot, slot_base)
+            continue
         if isinstance(operation, AtomicSwap):
             _expression(words, operation.address, slot_base, refs)
             words.extend((_sub_sp(16), 0xF90003E0))  # str x0, [sp]
             _expression(words, operation.value, slot_base, refs)
             words.append(0xAA0003E1)                # mov x1, x0
             words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
-            words.extend(_atomic_swap_words())
+            words.extend(_atomic_swap_words(operation.size))
             _store_slot(words, operation.dest_slot, slot_base)
             continue
         if isinstance(operation, AtomicAdd):
@@ -2535,7 +2603,7 @@ def _emit_operations(
             _expression(words, operation.value, slot_base, refs)
             words.append(0xAA0003E1)                # mov x1, x0
             words.extend((0xF94003E0, 0x910043FF))  # ldr x0,[sp]; add sp,#16
-            words.extend(_atomic_add_words())
+            words.extend(_atomic_add_words(operation.size))
             _store_slot(words, operation.dest_slot, slot_base)
             continue
         if isinstance(operation, HeapStore):

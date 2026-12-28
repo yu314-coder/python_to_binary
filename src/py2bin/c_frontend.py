@@ -25,9 +25,8 @@ What is implemented
   arithmetic, IEEE comparisons (including the unordered case NaN produces),
   the usual arithmetic conversions between the integer and floating types, and
   conversions in both directions -- with ``float`` objects really four bytes
-  wide. Every floating expression is EVALUATED in double precision and rounded
-  to ``float`` only where C requires the extra precision removed, which is
-  ``FLT_EVAL_METHOD == 1``. A floating argument or result crosses a call as its
+  wide. Each operation on two ``float``s is worked out in double precision and
+  rounded to ``float``, which is the answer the ``float`` operation has. A floating argument or result crosses a call as its
   IEEE bit pattern in an integer register; that ABI is py2bin's own and never
   meets a platform C function. ``long double`` is a type of its own with the
   format of ``double``, which ``<float.h>`` states;
@@ -83,6 +82,8 @@ objects on the targets that have no call ABI or static block yet.
 from __future__ import annotations
 
 import dataclasses
+import fractions
+import math
 import re
 import struct
 
@@ -116,6 +117,7 @@ from .native.ir import (
     GlobalAddress,
     FileCall,
     AtomicAdd,
+    AtomicCompare,
     AtomicSwap,
     HeapInit,
     HeapLoad,
@@ -237,6 +239,23 @@ _SIMPLE_ESCAPES = {
     "t": 0x09,
     "v": 0x0B,
 }
+
+
+def _nearest_float(text: str, value: float) -> float:
+    """The number ``text`` spells as a binary32, rounded once.
+
+    ``value`` is that number as a double already. Where the double fell
+    halfway between two floats and the number did not, the number says which.
+    """
+
+    nearest = struct.unpack("<f", struct.pack("<f", value))[0]
+    halfway = int.from_bytes(struct.pack("<d", value), "little") & 0x1FFFFFFF == 0x10000000
+    if halfway and not text[:2].lower() == "0x":
+        meant = fractions.Fraction(text)
+        if meant != fractions.Fraction(value):
+            value = math.nextafter(value, math.inf if meant > value else -math.inf)
+            nearest = struct.unpack("<f", struct.pack("<f", value))[0]
+    return nearest
 
 
 class Lexer:
@@ -415,7 +434,7 @@ class Lexer:
             self.error(f"{text!r} is not a valid floating constant", line, column)
         if suffix == "f":
             try:
-                value = struct.unpack("<f", struct.pack("<f", value))[0]
+                value = _nearest_float(text, value)
             except OverflowError:
                 value = float("inf")
         if value in (float("inf"), float("-inf")):
@@ -699,11 +718,10 @@ class IntegerType:
 class FloatingType:
     """``float`` or ``double``, both held in IEEE-754 binary64 registers.
 
-    py2bin's C evaluates every floating expression in double precision and
-    rounds to ``float`` only where C says the extra precision must be removed
-    -- assignment, cast, argument passing and return. That is exactly
-    ``FLT_EVAL_METHOD == 1``, which C11 6.3.1.8p2 explicitly permits, and it is
-    what lets one register file and one set of instructions serve both types.
+    py2bin's C works out each operation in double precision and rounds the
+    answer of one on two ``float``s to ``float`` there and then. That is the
+    ``float`` operation's own answer, since a double has more than twice its
+    digits, and it lets one register file serve both types.
     ``size`` is still the real storage size, so a ``float`` object occupies four
     bytes in memory and a ``float`` array indexes by four.
     """
@@ -1853,6 +1871,8 @@ class Declaration(Node):
     stored: bool = False
     #: Said to be `const`, so an object it declares is not one to take from.
     fixed: bool = False
+    #: The strictest alignment asked for of the objects it declares, or 0.
+    aligned: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -1959,6 +1979,7 @@ class GlobalObject:
     ctype: CType
     initializer: object
     token: Token
+    aligned: int = 0
 
 
 @dataclasses.dataclass(slots=True)
@@ -2053,6 +2074,14 @@ _RESERVED = frozenset(
         *_QUALIFIERS,
     }
 )
+
+#: What may stand among the specifiers of a declaration and is no type.
+_DECORATIONS = ("__declspec", "__attribute__", "__attribute", "_Alignas")
+
+#: `typedef char __py2bin_align_NAME[N];` in front of `NAME`, in one struct
+#: or one block: how the C++ stage says `alignas(N)`, a declaration being
+#: what every pass of it knows how to carry. With no NAME it is the struct's.
+_AN_ALIGNMENT = "__py2bin_align_"
 
 _UNSUPPORTED_KEYWORDS = {
     "static": "'static' is accepted on a declaration - at file scope, where all "
@@ -2179,6 +2208,11 @@ class Parser:
         #: starts at a multiple of the larger of its own alignment and this;
         #: a struct is padded to at least this.
         self.requested_alignment: int = 0
+        #: And how much of that `_Alignas` asked, which is only ever of what
+        #: is being declared.
+        self.object_alignment: int = 0
+        #: What a marker asked for the next object of that name.
+        self.alignments_marked: "dict[str, int]" = {}
         # Copied per parse: a typedef in one translation unit must not
         # leak into the next compilation in the same process.
         self.typedefs: dict[str, CType] = typedefs_for(target)
@@ -2284,7 +2318,7 @@ class Parser:
             return True
         if name in _TYPE_KEYWORDS or name in _QUALIFIERS:
             return True
-        if name in {"struct", "union", "enum", "typedef"}:
+        if name in {"struct", "union", "enum", "typedef", "_Alignas"}:
             return True
         if name in self.typedefs:
             return not self.shadowed(name)
@@ -2358,6 +2392,10 @@ class Parser:
     def typedef_declaration(self) -> None:
         """Record ``typedef <type> <name>;`` for the rest of this unit."""
 
+        marked = self.alignment_marked()
+        if marked is not None:
+            self.alignments_marked[marked[0]] = marked[1]
+            return
         keyword = self.take()  # 'typedef'
         base = self.type_specifier()
         while True:
@@ -2452,6 +2490,11 @@ class Parser:
         still rejected.
         """
 
+        # `_Alignas(16) struct { ... } m;` is asked of `m`, and not of the type.
+        asked_of_the_object = self.object_alignment
+        self.object_alignment = 0
+        if asked_of_the_object >= self.requested_alignment:
+            self.requested_alignment = 0
         keyword = self.take()  # 'struct' or 'union'
         # `struct __attribute__((packed)) T` and `struct __declspec(align(8))
         # T` - which is where both compilers write the one that decides
@@ -2478,6 +2521,8 @@ class Parser:
         if not self.at("{"):
             if tag is None:
                 self.error("an anonymous struct needs a body", keyword)
+            self.object_alignment = 0
+            self.requested_alignment = max(self.requested_alignment, asked_of_the_object)
             return struct
         again = None
         if struct.members is not None:
@@ -2492,12 +2537,20 @@ class Parser:
         self.take("{")
         members: "list[tuple[str, CType] | tuple[str, CType, int]]" = []
         alignments: dict[str, int] = {}
+        asked_for: "dict[str, int]" = {}
         seen: set[str] = set()
         while not self.accept("}"):
             if self.token.kind == "eof":
                 self.error("unterminated struct body", keyword)
             member_start = self.token
-            self.requested_alignment = 0
+            marked = self.alignment_marked()
+            if marked is not None:
+                if marked[0]:
+                    asked_for[marked[0]] = marked[1]
+                else:
+                    whole_alignment = max(whole_alignment, marked[1])
+                continue
+            self.requested_alignment = self.object_alignment = 0
             base = self.type_specifier()
             if self.at(";") and isinstance(base, StructType) and base.name is None:
                 # `union { ... };` with no name of its own. Laid out as one
@@ -2560,12 +2613,13 @@ class Parser:
                     )
                 seen.add(member_name)
                 members.append((member_name, ctype))
-                if self.requested_alignment:
-                    alignments[member_name] = self.requested_alignment
+                asked = max(self.requested_alignment, asked_for.get(member_name, 0))
+                if asked:
+                    alignments[member_name] = asked
                 if not self.accept(","):
                     break
             self.take(";")
-        self.requested_alignment = 0
+        self.requested_alignment = self.object_alignment = 0
         if not members:
             self.error("an empty struct has no size in C", keyword)
         for field, spans, declared in lay_out(
@@ -2587,6 +2641,8 @@ class Parser:
                     keyword,
                 )
             return again
+        self.object_alignment = 0
+        self.requested_alignment = max(self.requested_alignment, asked_of_the_object)
         return struct
 
     def bitfield_width(self, ctype: CType, name: str, token: Token) -> int:
@@ -2633,7 +2689,7 @@ class Parser:
             if name in _IGNORED_SPECIFIERS:
                 self.index += 1
                 continue
-            if name in ("__declspec", "__attribute__", "__attribute"):
+            if name in _DECORATIONS:
                 self.skip_decorations()
                 continue
             if name in _UNSUPPORTED_KEYWORDS:
@@ -2790,6 +2846,40 @@ class Parser:
             )
         self.requested_alignment = max(self.requested_alignment, asked)
 
+    def alignment_specifier(self) -> None:
+        """``_Alignas(16)`` or ``_Alignas(double)``: noted like `aligned`."""
+
+        keyword = self.take()  # '_Alignas'
+        self.take("(")
+        if self.at_type():
+            asked = align_of(self.type_name())
+        else:
+            asked = ConstantEvaluator(self.filename, self.constants_here()).value(
+                self.conditional_expression()
+            )
+        self.take(")")
+        self.alignment_asked(asked, keyword)
+        self.object_alignment = max(self.object_alignment, asked)
+
+    def alignment_asked(self, asked: int, keyword: Token) -> None:
+        if asked < 0 or asked & (asked - 1):
+            self.error(f"an alignment of {asked} is not a power of two", keyword)
+        self.requested_alignment = max(self.requested_alignment, asked)
+
+    def alignment_marked(self) -> "tuple[str, int] | None":
+        """The name and the alignment of a marker the C++ stage wrote here."""
+
+        if not (
+            self.token.value == "typedef"
+            and self.peek().value == "char"
+            and str(self.peek(2).value).startswith(_AN_ALIGNMENT)
+        ):
+            return None
+        self.take()
+        ctype, name = self.declarator_of_known_size(self.type_specifier())
+        self.take(";")
+        return name[len(_AN_ALIGNMENT):], size_of(ctype) or 1
+
     def skip_decorations(self) -> None:
         """Every `__declspec` and `__attribute__` written here, in a row.
 
@@ -2798,13 +2888,11 @@ class Parser:
         both put the one that decides layout, and after a declarator.
         """
 
-        while self.token.kind == "identifier" and self.token.value in (
-            "__declspec",
-            "__attribute__",
-            "__attribute",
-        ):
+        while self.token.kind == "identifier" and self.token.value in _DECORATIONS:
             if self.token.value == "__declspec":
                 self.skip_declspec()
+            elif self.token.value == "_Alignas":
+                self.alignment_specifier()
             else:
                 self.skip_attribute()
 
@@ -3478,6 +3566,7 @@ class Parser:
         # here. Read off before the type, which is where C++ and C both put
         # it and where the type reader would otherwise refuse it.
         stored = False
+        self.requested_alignment = self.object_alignment = 0
         while self.token.kind == "identifier" and (
             self.token.value == "static"
             or self.token.value in _IGNORED_SPECIFIERS
@@ -3486,9 +3575,9 @@ class Parser:
             # GCC's own headers write one, and read as though the storage
             # class had to be first, the `static` after it was reported as
             # being somewhere C does not put it.
-            or self.token.value in ("__declspec", "__attribute__", "__attribute")
+            or self.token.value in _DECORATIONS
         ):
-            if self.token.value in ("__declspec", "__attribute__", "__attribute"):
+            if self.token.value in _DECORATIONS:
                 self.skip_decorations()
                 continue
             stored = stored or self.token.value == "static"
@@ -3497,12 +3586,16 @@ class Parser:
         base = self.type_specifier()
         fixed = self.says_const(begins)
         entries: list[tuple[CType, str, object]] = []
+        aligned = 0
         while True:
             ctype, name = self.declarator(base)
             initializer: object = None
             if self.accept("="):
                 initializer = self.initializer()
             entries.append((ctype, name, initializer))
+            aligned = max(
+                aligned, self.requested_alignment, self.alignments_marked.pop(name, 0)
+            )
             self.settle(name, ctype, initializer if fixed else None)
             # After the declarator and its initializer, which is where C says
             # the name arrives: `path path = path;` reads the *outer* `path`
@@ -3512,7 +3605,7 @@ class Parser:
             if self.accept(";"):
                 break
             self.take(",")
-        return Declaration(token, entries, stored, bool(fixed))
+        return Declaration(token, entries, stored, bool(fixed), aligned)
 
     def initializer(self) -> object:
         if self.at("{"):
@@ -3891,7 +3984,7 @@ class Parser:
             index < len(self.tokens)
             and self.tokens[index].kind == "identifier"
             and self.tokens[index].value
-            in ("__declspec", "__attribute__", "__attribute")
+            in _DECORATIONS
         ):
             index += 1
             depth = 0
@@ -3936,6 +4029,7 @@ class Parser:
         """
 
         started = self.index
+        self.requested_alignment = self.object_alignment = 0
         while self.token.kind == "identifier" and (
             self.token.value == "static"
             or self.token.value in _IGNORED_SPECIFIERS
@@ -3944,9 +4038,9 @@ class Parser:
             # GCC's own headers write one, and read as though the storage
             # class had to be first, the `static` after it was reported as
             # being somewhere C does not put it.
-            or self.token.value in ("__declspec", "__attribute__", "__attribute")
+            or self.token.value in _DECORATIONS
         ):
-            if self.token.value in ("__declspec", "__attribute__", "__attribute"):
+            if self.token.value in _DECORATIONS:
                 self.skip_decorations()
                 continue
             self.take()
@@ -4046,7 +4140,10 @@ class Parser:
             if self.accept("="):
                 initializer = self.initializer()
             self.declare_global(
-                GlobalObject(name, ctype, initializer, name_token)
+                GlobalObject(
+                    name, ctype, initializer, name_token,
+                    max(self.requested_alignment, self.alignments_marked.pop(name, 0)),
+                )
             )
             self.settle(name, ctype, initializer if fixed else None)
             if self.accept(";"):
@@ -4641,6 +4738,17 @@ def _way_through_a_base(
     return None
 
 
+def _a_standard_stream(node: Node) -> bool:
+    """Whether an argument is `stdout` or `stderr`, spelled as itself."""
+
+    return (
+        isinstance(node, Unary)
+        and node.operator == "&"
+        and isinstance(node.operand, Identifier)
+        and node.operand.name in ("__py2bin_stdout_file", "__py2bin_stderr_file")
+    )
+
+
 class ConstantEvaluator:
     """Evaluates the constant expressions C needs before code generation.
 
@@ -5224,13 +5332,14 @@ _VARIADIC_PARAMETER = "__py2bin_va_area"
 _RESULT_POINTER = "__py2bin_result_area"
 
 
-def _reaches_an_answer(node: Node) -> bool:
+def _reaches_an_answer(node: Node, type_of) -> bool:
     """Whether this names part of a value a call has just answered.
 
     The object such a member belongs to stops existing at the end of the
     expression, so C makes the whole thing a value and not an lvalue.
     """
 
+    inside: list[Node] = []
     while True:
         if isinstance(node, MemberAccess) and not node.through_pointer:
             node = node.base
@@ -5240,9 +5349,16 @@ def _reaches_an_answer(node: Node) -> bool:
             # past the guard below, so `arr().v[0] = 9` was accepted - which
             # C does not allow, and which writes into a slot released at the
             # end of the expression.
+            #
+            # Not where what is subscripted is a pointer: `row(1)[2] = 9`
+            # writes where the answer points, which is somebody's own storage.
+            inside.append(node.base)
             node = node.base
         else:
-            return isinstance(node, Call)
+            break
+    if not isinstance(node, Call):
+        return False
+    return not any(isinstance(type_of(base), PointerType) for base in inside)
 
 
 def _by_value_parameter(name: str) -> str:
@@ -5345,6 +5461,9 @@ class Lowerer:
         self.target = target
         #: Whether this is C the C++ translator wrote. See `bound_reference`.
         self.cplusplus = cplusplus
+        #: Set as a function of <math.h> is called for the type it was
+        #: chosen for, so that the call is not chosen for again.
+        self.width_settled = False
         self.operations: list[Operation] = []
         self.stack_slots = 0
         #: The largest the frame ever was, which is what it must be built to.
@@ -5525,7 +5644,7 @@ class Lowerer:
         # File scope is the outermost scope, so a local of the same name wins.
         return self.statics.get(name)
 
-    def allocate_static(self, ctype: CType, token: Token) -> int:
+    def allocate_static(self, ctype: CType, token: Token, aligned: int = 0) -> int:
         """Reserve aligned space for one file-scope object and return its offset."""
 
         size = size_of(ctype)
@@ -5533,7 +5652,7 @@ class Lowerer:
             self.error(
                 f"a file-scope object cannot have the incomplete type {ctype}", token
             )
-        alignment = align_of(ctype)
+        alignment = max(align_of(ctype), aligned)
         offset = (self.static_bytes + alignment - 1) & ~(alignment - 1)
         self.static_bytes = offset + size
         if self.static_bytes > _MAXIMUM_STATIC_BYTES:
@@ -5595,10 +5714,44 @@ class Lowerer:
         signed = value.ctype.signed or value.ctype.size < 8
         return IntToFloat(self.fit(value.expr, value.ctype), signed=signed)
 
+    def widened(self, value: Value, common: CType) -> FloatExpression:
+        """An operand as the type both are brought to: beside a ``float`` an
+        ``int`` is made one, and keeps no more than its digits."""
+
+        if is_floating(value.ctype) or common.size != 4 or value.ctype.size < 4:
+            return self.widen(value)
+        return self.as_floating(value, common)
+
+    def as_floating(self, value: Value, target: FloatingType) -> FloatExpression:
+        """A number as ``target``, rounded once."""
+
+        if target.size == 4 and isinstance(value.ctype, IntegerType) and value.ctype.size == 8:
+            # By way of a double, which would round a number of 64 bits first.
+            # So what a double has no room for is put into its last place: that
+            # there was something there is all the second rounding asks.
+            whole = self.materialize(self.fit(value.expr, value.ctype))
+            large = _compare(
+                "ult", IntConstant(1 << 54),
+                _binary("add", whole, IntConstant(1 << 53)),
+            ) if value.ctype.signed else _compare(
+                "ult", IntConstant(1 << 53), whole
+            )
+            low = _binary("and", whole, IntConstant(4095))
+            marked = _binary("or", _binary("sub", whole, low), _binary(
+                "lshift", _compare("ne", low, IntConstant(0)), IntConstant(11)
+            ))
+            picked = _binary("sub", IntConstant(0), large)
+            value = Value(value.ctype, _binary("xor", whole, _binary(
+                "and", _binary("xor", whole, marked), picked
+            )))
+        return self.narrow(self.widen(value), target)
+
     def narrow(self, expression: FloatExpression, target: FloatingType) -> FloatExpression:
         """Remove the extra precision C requires a conversion to remove."""
 
         if target.size == 4:
+            if isinstance(expression, BitsFloat) and expression.size == 4:
+                return expression  # four bytes' worth already
             return BitsFloat(FloatBits(expression, 4), 4)
         return expression
 
@@ -5644,7 +5797,7 @@ class Lowerer:
     ) -> IntExpression | FloatExpression:
         if isinstance(target, FloatingType):
             if is_arithmetic(value.ctype):
-                return self.narrow(self.widen(value), target)
+                return self.as_floating(value, target)
             if isinstance(value.ctype, PointerType):
                 self.error(
                     f"{what} needs {target}, but this is a pointer; C has no "
@@ -6188,7 +6341,7 @@ class Lowerer:
     def unary(self, node: Unary) -> Value:
         if node.operator == "&":
             self.packed = None
-            if _reaches_an_answer(node.operand):
+            if _reaches_an_answer(node.operand, self.type_unevaluated):
                 # The object a call answered stops existing at the end of the
                 # expression, so C makes the whole thing a value. Reading it
                 # is fine; taking its address hands back a pointer into a slot
@@ -6246,7 +6399,7 @@ class Lowerer:
         return Value(ctype, self.fit(IntUnary("invert", expression), ctype))
 
     def increment(self, node: IncDec) -> Value:
-        if _reaches_an_answer(node.operand):
+        if _reaches_an_answer(node.operand, self.type_unevaluated):
             # Same rule as assignment: `make(3).x++` writes through a value,
             # which C does not have. The read is accepted, so the write has to
             # be turned away by name.
@@ -6334,13 +6487,15 @@ class Lowerer:
                     token,
                 )
             ctype = arithmetic_conversions(left.ctype, right.ctype)
-            # No rounding here: C11 6.3.1.8p2 lets an implementation keep the
-            # extra range and precision of a wider evaluation format, which is
-            # what py2bin does (FLT_EVAL_METHOD == 1). The rounding happens
-            # where C requires it -- assignment, cast, argument and return.
-            return Value(
-                ctype, FloatBinary(names[operator], self.widen(left), self.widen(right))
-            )
+            # Worked out as doubles and rounded to the type each time. One
+            # operation on two floats done that way is the float's own answer:
+            # a double has more than twice the digits, so the second rounding
+            # never moves the first.
+            return Value(ctype, self.narrow(
+                FloatBinary(
+                    names[operator], self.widened(left, ctype), self.widened(right, ctype)
+                ), ctype
+            ))
         if operator in {"<<", ">>"}:
             ctype = promote(left.ctype)
             value = self.fit(left.expr, ctype)
@@ -6465,9 +6620,10 @@ class Lowerer:
             # An IEEE comparison has four outcomes, and the backends give the
             # unordered one its own handling: every ordering below is false
             # when either operand is a NaN, and only '!=' is true.
-            return Value(
-                INT, FloatCompare(name, self.widen(left), self.widen(right))
-            )
+            common = arithmetic_conversions(left.ctype, right.ctype)
+            return Value(INT, FloatCompare(
+                name, self.widened(left, common), self.widened(right, common)
+            ))
         ctype = usual_conversions(left.ctype, right.ctype)
         if not ctype.signed and ctype.size == 8 and name not in {"eq", "ne"}:
             # Only a 64-bit unsigned type needs the unsigned condition codes:
@@ -6608,7 +6764,7 @@ class Lowerer:
                     node.token,
                 )
             # A cast is one of the places C requires the extra precision to go.
-            return Value(target, self.narrow(self.widen(value), target))
+            return Value(target, self.as_floating(value, target))
         if isinstance(target, IntegerType):
             if isinstance(value.ctype, FloatingType):
                 return Value(target, self.to_integer(value.expr, target))
@@ -7073,7 +7229,7 @@ class Lowerer:
 
     def assignment(self, node: Assignment) -> Value:
         self.packed = None
-        if _reaches_an_answer(node.target):
+        if _reaches_an_answer(node.target, self.type_unevaluated):
             # Reading `make().x` is C; writing to it is not, and now that the
             # read is accepted the write has to be turned away by name rather
             # than by the member access failing to find an lvalue.
@@ -7188,25 +7344,62 @@ class Lowerer:
         ):
             return None
         plain = node.name[:-1]
-        if self.lookup(plain) is not None or plain in self.unit.externs:
+        if self.lookup(plain) is not None or not self.of_doubles(plain):
             return None
-        known = self.unit.functions.get(plain)
-        if known is None:
-            if plain not in _MATH_BUILTINS:
-                return None
-        else:
-            # A header py2bin ships is named `<math.h>` where a token of it
-            # says where it came from.
-            if (known.token.origin or "") != "<math.h>":
-                return None
-            if known.result != DOUBLE or any(
-                held != DOUBLE for held, _name in known.parameters
-            ):
-                return None
+        self.width_settled = True
         value = self.call(Call(node.token, plain, list(node.arguments)))
         if value.ctype != DOUBLE:
             return None
         if suffix == "l":
+            return Value(LONG_DOUBLE, value.expr)
+        return Value(FLOAT, self.narrow(value.expr, FLOAT))
+
+    def of_doubles(self, name: str) -> bool:
+        """Whether this is a function of <math.h>: doubles in, a double out,
+        and not one the program wrote or declared itself."""
+
+        known = self.unit.functions.get(name)
+        if known is not None and (known.body is not None or name not in _CABI_SYMBOLS):
+            # A header py2bin ships is named `<math.h>` where a token of it
+            # says where it came from.
+            return (
+                (known.token.origin or "") == "<math.h>"
+                and known.result == DOUBLE
+                and all(held == DOUBLE for held, _name in known.parameters)
+            )
+        if name in _MATH_BUILTINS:
+            return True
+        if name not in _CABI_SYMBOLS or _CABI_RESULTS.get(name) != "float":
+            return False
+        signature = _CABI_SYMBOLS[name][1]
+        return bool(signature) and all(kind == "f64" for kind in signature)
+
+    def math_overload(self, node: Call) -> "Value | None":
+        """`std::sqrt(f)` of a float answers a float.
+
+        <cmath> has each of these for a float and for a long double as well,
+        chosen by what it is given. The answer of the double one, printed or
+        measured, is another number.
+        """
+
+        if not self.cplusplus or not node.arguments:
+            return None
+        if self.lookup(node.name) is not None or not self.of_doubles(node.name):
+            return None
+        given = [self.type_unevaluated(one) for one in node.arguments]
+        if not all(isinstance(one, FloatingType) for one in given):
+            return None
+        if all(one == FLOAT for one in given):
+            answer = FLOAT
+        elif any(one == LONG_DOUBLE for one in given):
+            answer = LONG_DOUBLE
+        else:
+            return None
+        self.width_settled = True
+        value = self.call(node)
+        if value.ctype != DOUBLE:
+            return value
+        if answer == LONG_DOUBLE:
             return Value(LONG_DOUBLE, value.expr)
         return Value(FLOAT, self.narrow(value.expr, FLOAT))
 
@@ -7360,7 +7553,54 @@ class Lowerer:
             )
         slot = self.take(8)
         made = AtomicSwap if swap else AtomicAdd
-        self.emit(made(slot, address.expr, self.fit(value.expr, LONG)))
+        self.emit(
+            made(
+                slot, address.expr, self.fit(value.expr, LONG),
+                self.atomic_width(address.ctype),
+            )
+        )
+        return Value(LONG, IntLoad(slot))
+
+    @staticmethod
+    def atomic_width(ctype) -> int:
+        """How many bytes an atomic operation through such a pointer touches."""
+
+        reached = ctype.target if isinstance(ctype, PointerType) else None
+        scalar = reached is not None and (
+            is_integer(reached) or isinstance(reached, (FloatingType, PointerType))
+        )
+        held = size_of(reached) if scalar else 8
+        return held if held in (1, 2, 4) else 8
+
+    def atomic_compare_builtin(self, node: Call) -> Value:
+        """`__py2bin_atomic_compare(&word, expected, v)` - what was there.
+
+        `v` is written where that is `expected`, and nothing is where it is
+        not.
+        """
+
+        if len(node.arguments) != 3:
+            self.error(
+                "__py2bin_atomic_compare(address, expected, value) takes "
+                "three arguments",
+                node.token,
+            )
+        address, expected, value = (self.rvalue(one) for one in node.arguments)
+        if not isinstance(address.ctype, PointerType):
+            self.error(
+                "the first argument is the address of the word to compare",
+                node.arguments[0].token,
+            )
+        for one, held in zip(node.arguments[1:], (expected, value)):
+            if not is_integer(held.ctype):
+                self.error("a word is compared with and given a number", one.token)
+        slot = self.take(8)
+        self.emit(
+            AtomicCompare(
+                slot, address.expr, self.fit(expected.expr, LONG),
+                self.fit(value.expr, LONG), self.atomic_width(address.ctype),
+            )
+        )
         return Value(LONG, IntLoad(slot))
 
     def file_builtin(self, node: Call) -> Value:
@@ -7749,6 +7989,15 @@ class Lowerer:
             return node
         reader, at = entry
         if (
+            node.name == "fprintf"
+            and len(node.arguments) > 1
+            and reader in self.unit.functions
+            and "__py2bin_file_put" in self.unit.functions
+            and not _a_standard_stream(node.arguments[0])
+        ):
+            # Any file at all, and which is known as the program runs.
+            return Call(node.token, reader, list(node.arguments))
+        if (
             len(node.arguments) <= at
             or reader not in self.unit.functions
             or (
@@ -7766,6 +8015,12 @@ class Lowerer:
         narrower = self.math_of_another_width(node)
         if narrower is not None:
             return narrower
+        if self.width_settled:
+            self.width_settled = False
+        else:
+            chosen = self.math_overload(node)
+            if chosen is not None:
+                return chosen
         if self.unit.owning and self.already_in_place(node):
             return Value(VOID, IntConstant(0))
         if node.name in _BUILT_FROM_ANOTHER and node.name not in self.unit.functions:
@@ -7807,6 +8062,11 @@ class Lowerer:
             and node.name not in self.unit.functions
         ):
             return self.atomic_add_builtin(node, swap=True)
+        if (
+            node.name == "__py2bin_atomic_compare"
+            and node.name not in self.unit.functions
+        ):
+            return self.atomic_compare_builtin(node)
         if node.name in _FILE_BUILTINS and node.name not in self.unit.functions:
             return self.file_builtin(node)
         if (
@@ -8591,6 +8851,21 @@ class Lowerer:
                 raise AssertionError("a parameter must occupy exactly one stack slot")
         return copied
 
+    def align_up(self, local: Local, ctype: CType, aligned: int) -> None:
+        """Put a local at a multiple of ``aligned``.
+
+        A slot is at a multiple of eight. Room for the rest of the way to the
+        next multiple of this, and its address held.
+        """
+
+        room = self.allocate((size_of(ctype) or 1) + aligned - 8)
+        self.emit(Store(local.slot, _binary(
+            "and",
+            _binary("add", SlotAddress(room), IntConstant(aligned - 1)),
+            IntConstant(-aligned),
+        )))
+        local.indirect = True
+
     def copy_aggregates_in(
         self, function: Function, copied: "list[tuple[Local, str, StructType]]"
     ) -> None:
@@ -8603,9 +8878,11 @@ class Lowerer:
 
         for passed, name, parameter_type in copied:
             local = self.declare(name, parameter_type, function.token)
+            if align_of(parameter_type) > 8:
+                self.align_up(local, parameter_type, align_of(parameter_type))
             if self.copied_by_code(
                 parameter_type,
-                SlotAddress(local.slot),
+                self.address_of(local),
                 self.load(passed.ctype, SlotAddress(passed.slot)).expr,
                 function.token,
                 construct=True,
@@ -8613,7 +8890,7 @@ class Lowerer:
                 continue
             self.copy_bytes(
                 parameter_type,
-                SlotAddress(local.slot),
+                self.address_of(local),
                 self.load(passed.ctype, SlotAddress(passed.slot)).expr,
             )
 
@@ -9221,6 +9498,9 @@ class Lowerer:
                     )
                     continue
             local = self.declare(name, ctype, node.token)
+            aligned = max(node.aligned, align_of(ctype))
+            if aligned > 8:
+                self.align_up(local, ctype, aligned)
             local.fixed = node.fixed
             if (
                 name.startswith(_A_TEMPORARY)
@@ -9303,7 +9583,7 @@ class Lowerer:
                 ctype = self.deduce_array(ctype, entry.initializer, entry.token, True)
                 entry.ctype = ctype
             self.statics[entry.name] = Local(
-                ctype, self.allocate_static(ctype, entry.token), static=True
+                ctype, self.allocate_static(ctype, entry.token, entry.aligned), static=True
             )
         # Every offset is fixed before any initializer is lowered, so one
         # object's initializer may take the address of another.
@@ -9331,7 +9611,7 @@ class Lowerer:
                     if key in self.stored_locals:
                         continue
                     local = Local(
-                        ctype, self.allocate_static(ctype, node.token), static=True
+                        ctype, self.allocate_static(ctype, node.token, node.aligned), static=True
                     )
                     self.stored_locals[key] = local
                     if initializer is not None:
@@ -10182,6 +10462,14 @@ class Lowerer:
             self.emit(Jump(context.return_label))
             return
         if isinstance(context.function.result, VoidType):
+            if self.cplusplus and isinstance(
+                self.type_unevaluated(node.value), VoidType
+            ):
+                # `return log(x);` where both answer nothing: C++ says it is
+                # the call, and then the return.
+                self.rvalue(node.value)
+                self.return_statement(dataclasses.replace(node, value=None))
+                return
             self.error(
                 f"{context.function.name}() returns void and cannot return a value",
                 node.token,

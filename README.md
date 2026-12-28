@@ -226,13 +226,11 @@ several library headers.
 
 - No linker, so object files and static libraries cannot be used.
 - `pthread_create` is refused on Windows targets; `std::thread` works there.
-- C++ not accepted yet: `alignas`, `std::variant` with four or more types,
-  `std::mt19937_64`, static member templates, generic lambdas that take a
-  pack, a `unique_ptr` with a function pointer as its deleter, an anonymous
-  union with a member that has a constructor, `c ? &derived : &base`, and
-  `std::ref` anywhere but in the arguments of a `std::thread`.
-- `std::atomic<T>` always takes eight bytes, so `sizeof` differs from other
-  compilers.
+- Some C++ is refused with a message, such as a function that takes `...`,
+  `ATOMIC_FLAG_INIT`, a static variable template in a class, and conversions
+  between your own `duration` types.
+- `freopen` and `tmpfile` are not provided.
+- `printf` does not have `%a`.
 - A parameter passed by value is destroyed when the function returns. The
   standard allows this, but clang waits for the end of the expression.
 
@@ -285,9 +283,9 @@ More detail:
 
 ## Status
 
-The version is 0.10.1. Its latest check passed 2,888 tests, and the output of
-1,870 C and C++ programs matched clang's on macOS arm64. One more prints how
-far apart two heap blocks are, which is the allocator's own choice, and nine
+The version is 0.10.1. Its latest check passed 2,924 tests, and the output of
+2,067 C and C++ programs matched clang's on macOS arm64. One more prints how
+far apart two heap blocks are, which is the allocator's own choice, and ten
 have no reference answer. All of them were built for all six targets; the only
 refusals were the two that call `pthread_create`, on Windows. All 152 Python
 programs compared matched CPython.

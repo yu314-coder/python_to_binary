@@ -141,8 +141,10 @@ program.
 - Compiled Python functions make no frames of their own, so debuggers cannot
   step into them and a traceback does not show your source lines.
 - There is no linker: object files and static libraries cannot be used.
-- Some C++ is not accepted yet, such as `alignas`, `std::variant` with four or
-  more types, and `std::mt19937_64`.
+- Some C++ is refused with a message, such as a function that takes `...`,
+  `ATOMIC_FLAG_INIT`, a static variable template in a class, and conversions
+  between your own `duration` types.
+- `freopen` and `tmpfile` are not provided.
 - A compiled Linux program uses the Python installed on that machine; use
   `freeze` on Linux to carry one.
 

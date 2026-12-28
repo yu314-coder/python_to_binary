@@ -394,13 +394,17 @@ class _Maker:
             if left:
                 raise _NotRead(f"more values than {kind} has members")
             return
-        if self.front._takes_push_back(self.unit.text, kind) and not (
-            # `string t{"dflt"}`: characters it is built from, not one of them.
-            _STRING.fullmatch(values[0]) and self.front._takes_characters(self.unit.text, kind)
-        ):
+        # `string t{"dflt"}`: characters it is built from, not one of them.
+        whole = _STRING.fullmatch(values[0]) is not None and self.front._takes_characters(
+            self.unit.text, kind
+        )
+        if self.front._takes_push_back(self.unit.text, kind) and not whole:
             self.filled(place, kind, values)
             return
-        if self.front._takes_insert(self.unit.text, kind) or not self.unit.constructed(kind):
+        if (
+            self.front._takes_insert(self.unit.text, kind) and not whole
+            or not self.unit.constructed(kind)
+        ):
             raise _NotRead(f"a list of elements for a {kind}")
         self.constructed(place, kind, values)
 

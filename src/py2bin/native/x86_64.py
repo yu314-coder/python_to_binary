@@ -29,6 +29,7 @@ from .ir import (
     HeapLoad,
     HeapStore,
     AtomicAdd,
+    AtomicCompare,
     AtomicSwap,
     IntBinary,
     IntCompare,
@@ -404,6 +405,13 @@ def _float_expression(
         code.extend(b"\xf2\x0f\x58\xc0")  # addsd xmm0, xmm0
         return
     if isinstance(expression, BitsFloat):
+        held = expression.value
+        if isinstance(held, FloatBits) and held.size == expression.size == 4:
+            # Rounded to a float, and nothing else.
+            _float_expression(code, held.value, slot_base, refs)
+            code.extend(b"\xf2\x0f\x5a\xc0")  # cvtsd2ss xmm0, xmm0
+            code.extend(b"\xf3\x0f\x5a\xc0")  # cvtss2sd xmm0, xmm0
+            return
         _expression(code, expression.value, slot_base, refs)
         if expression.size == 8:
             code.extend(b"\x66\x48\x0f\x6e\xc0")  # movq xmm0, rax
@@ -503,6 +511,21 @@ _LOCK_XADD = b"\xf0\x48\x0f\xc1\x01"
 #: locked whether or not one is written, which is the one place on x86 where
 #: that is true and worth saying rather than leaving to be wondered about.
 _XCHG = b"\x48\x87\x01"
+
+#: And each on a word of that many bytes: the prefix, the operand's width and
+#: the opcode's low bit are where the width is written.
+_LOCK_XADDS = {
+    8: _LOCK_XADD, 4: b"\xf0\x0f\xc1\x01",
+    2: b"\xf0\x66\x0f\xc1\x01", 1: b"\xf0\x0f\xc0\x01",
+}
+_XCHGS = {8: _XCHG, 4: b"\x87\x01", 2: b"\x66\x87\x01", 1: b"\x86\x01"}
+
+#: `lock cmpxchg [rcx], rdx`: rdx is written where rax is what is there, and
+#: rax is what was there either way.
+_LOCK_CMPXCHGS = {
+    8: b"\xf0\x48\x0f\xb1\x11", 4: b"\xf0\x0f\xb1\x11",
+    2: b"\xf0\x66\x0f\xb1\x11", 1: b"\xf0\x0f\xb0\x11",
+}
 
 _SPILL = b"\x48\x83\xec\x10\x48\x89\x04\x24"  # sub rsp,16; mov [rsp],rax
 # mov <reg>, [rsp + disp32] for each argument register, in order.
@@ -964,6 +987,22 @@ def _emit_x86_operations(
             code.extend(b"\x48\x89\x8d" + struct.pack("<i", slot_base + operation.dest_slot * 8))
             code.extend(b"\x48\x01\xc8")
             code.extend(b"\x48\x89\x85" + struct.pack("<i", slot_base + operation.bump_slot * 8))
+        elif isinstance(operation, AtomicCompare):
+            _expression(code, operation.value, slot_base, refs)
+            code.extend(_SPILL)
+            _expression(code, operation.expected, slot_base, refs)
+            code.extend(_SPILL)
+            _expression(code, operation.address, slot_base, refs)
+            code.extend(b"\x48\x89\xc1")      # mov rcx, rax
+            code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp] (what is expected)
+            code.extend(_DROP)
+            code.extend(b"\x48\x8b\x14\x24")  # mov rdx, [rsp] (the value)
+            code.extend(_DROP)
+            code.extend(_LOCK_CMPXCHGS[operation.size])
+            code.extend(
+                b"\x48\x89\x85"
+                + struct.pack("<i", slot_base + operation.dest_slot * 8)
+            )
         elif isinstance(operation, AtomicSwap):
             _expression(code, operation.value, slot_base, refs)
             code.extend(_SPILL)
@@ -971,7 +1010,7 @@ def _emit_x86_operations(
             code.extend(b"\x48\x89\xc1")      # mov rcx, rax
             code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp] (value)
             code.extend(_DROP)
-            code.extend(_XCHG)
+            code.extend(_XCHGS[operation.size])
             code.extend(
                 b"\x48\x89\x85"
                 + struct.pack("<i", slot_base + operation.dest_slot * 8)
@@ -985,7 +1024,7 @@ def _emit_x86_operations(
             code.extend(b"\x48\x89\xc1")      # mov rcx, rax
             code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp]  (the value)
             code.extend(_DROP)
-            code.extend(_LOCK_XADD)
+            code.extend(_LOCK_XADDS[operation.size])
             code.extend(
                 b"\x48\x89\x85"
                 + struct.pack("<i", slot_base + operation.dest_slot * 8)
@@ -1456,6 +1495,23 @@ def encode_windows(
                 indirect_call("WriteFile")
                 code.extend(b"\x48\x83\xc4\x30")  # add rsp, 48
                 continue
+            if isinstance(operation, AtomicCompare):
+                _expression(code, operation.value, slot_base, refs)
+                code.extend(_SPILL)
+                _expression(code, operation.expected, slot_base, refs)
+                code.extend(_SPILL)
+                _expression(code, operation.address, slot_base, refs)
+                code.extend(b"\x48\x89\xc1")      # mov rcx, rax
+                code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp] (what is expected)
+                code.extend(_DROP)
+                code.extend(b"\x48\x8b\x14\x24")  # mov rdx, [rsp] (the value)
+                code.extend(_DROP)
+                code.extend(_LOCK_CMPXCHGS[operation.size])
+                code.extend(
+                    b"\x48\x89\x85"
+                    + struct.pack("<i", slot_base + operation.dest_slot * 8)
+                )
+                continue
             if isinstance(operation, AtomicSwap):
                 _expression(code, operation.value, slot_base, refs)
                 code.extend(_SPILL)
@@ -1463,7 +1519,7 @@ def encode_windows(
                 code.extend(b"\x48\x89\xc1")      # mov rcx, rax
                 code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp] (value)
                 code.extend(_DROP)
-                code.extend(_XCHG)
+                code.extend(_XCHGS[operation.size])
                 code.extend(
                     b"\x48\x89\x85"
                     + struct.pack("<i", slot_base + operation.dest_slot * 8)
@@ -1478,7 +1534,7 @@ def encode_windows(
                 code.extend(b"\x48\x89\xc1")      # mov rcx, rax
                 code.extend(b"\x48\x8b\x04\x24")  # mov rax, [rsp] (value)
                 code.extend(_DROP)
-                code.extend(_LOCK_XADD)
+                code.extend(_LOCK_XADDS[operation.size])
                 code.extend(
                     b"\x48\x89\x85"
                     + struct.pack("<i", slot_base + operation.dest_slot * 8)

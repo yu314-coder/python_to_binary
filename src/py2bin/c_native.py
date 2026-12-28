@@ -1511,6 +1511,46 @@ def compile_c_native(
     linker is consulted. ``include_dirs`` is the ``-I`` search path and
     ``defines`` the ``-D`` macros the preprocessor starts with.
     """
+    asked = {
+        "target": target, "clean": clean, "include_dirs": include_dirs,
+        "defines": defines, "app": app, "app_name": app_name, "icon": icon,
+        "python_dylib": python_dylib, "extra_sources": extra_sources,
+        "libraries": libraries,
+    }
+    try:
+        return _compile_c_native_read(entry, output, every_operator=False, **asked)
+    except (CppTranslationError, CCompileError) as refused:
+        if not is_cpp(entry) and not any(is_cpp(path) for path in extra_sources):
+            raise
+        # The passes that write an operator on objects read its operands by
+        # name, and turn away what they cannot. Asked again with every
+        # operator a call, each operand is an expression with a type. Only a
+        # program that was refused is read so, and one refused both ways is
+        # told what it was told first.
+        try:
+            return _compile_c_native_read(entry, output, every_operator=True, **asked)
+        except (CppTranslationError, CCompileError):
+            raise refused from None
+
+
+def _compile_c_native_read(
+    entry: Path,
+    output: Path,
+    *,
+    target: "str | None",
+    clean: bool,
+    include_dirs: "tuple[str, ...]",
+    defines: "tuple[str, ...]",
+    app: bool,
+    app_name: "str | None",
+    icon: "Path | None",
+    python_dylib: "str | None",
+    extra_sources: "tuple[Path, ...]",
+    libraries: "tuple[str, ...]",
+    every_operator: bool,
+) -> NativeResult:
+    """`compile_c_native`, reading C++ one of the two ways there are."""
+
     entry = entry.expanduser().resolve()
     output = output.expanduser().resolve()
     if not entry.is_file():
@@ -1525,7 +1565,7 @@ def compile_c_native(
         # frontend was asked to compile `darwin-universal2`, which is not a
         # machine and has none of the rules a machine has.
         translated = translate_unity(
-            (entry, *extra_sources), include_dirs, resolved
+            (entry, *extra_sources), include_dirs, resolved, every_operator
         )
     windowed = False
     if translated is not None:

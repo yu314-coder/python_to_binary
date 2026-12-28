@@ -80,6 +80,7 @@ import re
 import sys
 from pathlib import Path
 
+from . import c_files
 from .c_frontend import ARENA_BYTES, CCompileError, Lexer, Token
 
 __all__ = ["preprocess"]
@@ -691,6 +692,8 @@ class Preprocessor:
         #: carries it with the struct, so a pack it could not read there is
         #: one the classes have already been laid out without.
         self.translated_cplusplus = False
+        #: The names that ask for a fuller form of a header; see `preprocess`.
+        self.asked_for: "frozenset[str]" = frozenset()
         self.output: list[PPToken] = []
         self.depth = 0
         self.once: set[str] = set()
@@ -1417,7 +1420,7 @@ class Preprocessor:
         if not angled and directory is not None:
             candidates.append(directory / name)
         candidates.extend(item / name for item in self.include_dirs)
-        builtin = _BUILTIN_HEADERS.get(name)
+        builtin = _header_as_asked_for(name, self.asked_for)
         for candidate in candidates:
             if not candidate.is_file():
                 continue
@@ -2362,6 +2365,127 @@ double pow(double x, double y)
     t = __py2bin_real_power(-x, y);
     return odd ? -t : t;
 }
+
+/* The nearest whole number as an integer: halves away from zero, and with
+ * `rint` to the even one. */
+long lround(double x) { return (long)round(x); }
+long long llround(double x) { return (long long)round(x); }
+long lrint(double x) { return (long)rint(x); }
+long long llrint(double x) { return (long long)rint(x); }
+long lroundf(float x) { return (long)round((double)x); }
+long long llroundf(float x) { return (long long)round((double)x); }
+long lrintf(float x) { return (long)rint((double)x); }
+long long llrintf(float x) { return (long long)rint((double)x); }
+#define lroundl(x) lround((double)(x))
+#define llroundl(x) llround((double)(x))
+#define lrintl(x) lrint((double)(x))
+#define llrintl(x) llrint((double)(x))
+
+/* A value taken apart: the fraction in [0.5, 1) and the power of two. */
+double frexp(double x, int *power)
+{
+    union __PY2BIN_BITS u;
+    int more = 0;
+    *power = 0;
+    if (x == 0.0 || x - x != 0.0) { return x; }
+    u.d = x;
+    if (((u.i >> 52) & 2047) == 0) { u.d = x * 18014398509481984.0; more = -54; }
+    *power = (int)((u.i >> 52) & 2047) - 1022 + more;
+    u.i = (u.i & ~(2047LL << 52)) | (1022LL << 52);
+    return u.d;
+}
+float frexpf(float x, int *power) { return (float)frexp((double)x, power); }
+#define frexpl(x, power) ((long double)frexp((double)(x), power))
+
+/* The whole part and what is left, both with the sign of the value. */
+double modf(double x, double *whole)
+{
+    if (x != x) { *whole = x; return x; }
+    *whole = trunc(x);
+    if (x - x != 0.0) { return copysign(0.0, x); }
+    return copysign(x - *whole, x);
+}
+float modff(float x, float *whole)
+{
+    double kept;
+    double left = modf((double)x, &kept);
+    *whole = (float)kept;
+    return (float)left;
+}
+
+double scalbn(double x, int power) { return __py2bin_scalbn(x, (long long)power); }
+double scalbln(double x, long power) { return __py2bin_scalbn(x, (long long)power); }
+float scalbnf(float x, int power) { return (float)__py2bin_scalbn((double)x, (long long)power); }
+float ldexpf(float x, int power) { return (float)__py2bin_scalbn((double)x, (long long)power); }
+
+#define FP_NAN 1
+#define FP_INFINITE 2
+#define FP_ZERO 3
+#define FP_NORMAL 4
+#define FP_SUBNORMAL 5
+#define FP_ILOGB0 (-2147483647 - 1)
+#define FP_ILOGBNAN (-2147483647 - 1)
+int ilogb(double x)
+{
+    int power;
+    if (x == 0.0 || x != x) { return FP_ILOGB0; }
+    if (x - x != 0.0) { return 2147483647; }
+    frexp(x, &power);
+    return power - 1;
+}
+int ilogbf(float x) { return ilogb((double)x); }
+int __py2bin_kind_of_number(double x, double least)
+{
+    if (x != x) { return FP_NAN; }
+    if (x - x != 0.0) { return FP_INFINITE; }
+    if (x == 0.0) { return FP_ZERO; }
+    return (x < 0.0 ? -x : x) < least ? FP_SUBNORMAL : FP_NORMAL;
+}
+#define fpclassify(x) __py2bin_kind_of_number((double)(x), sizeof(x) == 4 ? 1.1754943508222875e-38 : 2.2250738585072014e-308)
+#define isnormal(x) (fpclassify(x) == FP_NORMAL)
+#define isunordered(x, y) ((x) != (x) || (y) != (y))
+#define isgreater(x, y) ((x) > (y))
+#define isgreaterequal(x, y) ((x) >= (y))
+#define isless(x, y) ((x) < (y))
+#define islessequal(x, y) ((x) <= (y))
+#define islessgreater(x, y) ((x) < (y) || (x) > (y))
+
+/* x * y + z rounded once. The product and each sum are kept with what their
+ * rounding dropped, and the last of it is rounded to odd, which leaves the
+ * final addition to round as if it had seen every digit. */
+double fma(double x, double y, double z)
+{
+    union __PY2BIN_BITS u;
+    double product, below, a, b, c, d, sum, less, high, low, part, last;
+    product = x * y;
+    if (product - product != 0.0 || z - z != 0.0) { return product + z; }
+    if (product == 0.0) { return product + z; }
+    if (product > 6.7e299 || product < -6.7e299 || x > 6.7e299 || x < -6.7e299
+        || y > 6.7e299 || y < -6.7e299) {
+        return 1.8014398509481984e16 * fma(x * 7.450580596923828e-09, y * 7.450580596923828e-09,
+            z * 5.551115123125783e-17);
+    }
+    a = x * 134217729.0; a = a - (a - x); b = x - a;
+    c = y * 134217729.0; c = c - (c - y); d = y - c;
+    below = ((a * c - product) + a * d + b * c) + b * d;
+    sum = z + below;
+    part = sum - z;
+    less = (z - (sum - part)) + (below - part);
+    high = product + sum;
+    part = high - product;
+    low = (product - (high - part)) + (sum - part);
+    last = less + low;
+    part = last - less;
+    b = (less - (last - part)) + (low - part);
+    if (b != 0.0) {
+        u.d = last;
+        if ((u.i & 1) == 0) { u.i = u.i + ((b > 0.0) == (last > 0.0) ? 1 : -1); last = u.d; }
+    }
+    return high + last;
+}
+float fmaf(float x, float y, float z) { return (float)fma((double)x, (double)y, (double)z); }
+double nan(const char *tag) { return (double)NAN; }
+float nanf(const char *tag) { return NAN; }
 """
 
 #: program that has no library behind it: the macros.
@@ -4709,6 +4833,69 @@ static double __py2bin_digits_near(struct __py2bin_digits *__a) {
     for (__i = 0; __i < 8; __i++) { ((unsigned char *)&__answer)[__i] = ((unsigned char *)&__bits)[__i]; }
     return __answer;
 }
+static int __py2bin_strtod_word(const char *__at, const char *__word) {
+    int __i = 0;
+    while (__word[__i]) { if ((__at[__i] | 32) != __word[__i]) { return 0; } __i++; }
+    return __i;
+}
+/* `inf`, `nan` and `0x1.8p3`: past the end of one, or zero where there is
+   none. */
+static const char *__py2bin_strtod_other(const char *__at, double *__value) {
+    unsigned long long __bits = 0;
+    int __i;
+    int __n = __py2bin_strtod_word(__at, "infinity");
+    int __power = 0;
+    int __any = 0;
+    int __pointed = 0;
+    int __more = 0;
+    double __two = 2.0;
+    if (__n == 0) { __n = __py2bin_strtod_word(__at, "inf"); }
+    if (__n > 0) { __bits = (unsigned long long)2047 << 52; }
+    else {
+        __n = __py2bin_strtod_word(__at, "nan");
+        if (__n > 0) {
+            __bits = (unsigned long long)4095 << 51;
+            if (__at[__n] == '(') {
+                __i = __n + 1;
+                while (__at[__i] == '_' || (__at[__i] >= '0' && __at[__i] <= '9') || ((__at[__i] | 32) >= 'a' && (__at[__i] | 32) <= 'z')) { __i++; }
+                if (__at[__i] == ')') { __n = __i + 1; }
+            }
+        }
+    }
+    if (__n > 0) {
+        for (__i = 0; __i < 8; __i++) { ((unsigned char *)__value)[__i] = ((unsigned char *)&__bits)[__i]; }
+        return __at + __n;
+    }
+    if (__at[0] != '0' || (__at[1] | 32) != 'x') { return (const char *)0; }
+    __at = __at + 2;
+    for (;;) {
+        int __c = *__at;
+        int __d = __c >= '0' && __c <= '9' ? __c - '0' : ((__c | 32) >= 'a' && (__c | 32) <= 'f' ? (__c | 32) - 'a' + 10 : -1);
+        if (__c == '.' && !__pointed) { __pointed = 1; __at++; continue; }
+        if (__d < 0) { break; }
+        __any = 1;
+        if ((__bits >> 60) == 0) { __bits = __bits * 16 + (unsigned long long)__d; if (__pointed) { __power = __power - 4; } }
+        else { if (__d) { __more = 1; } if (!__pointed) { __power = __power + 4; } }
+        __at++;
+    }
+    if (!__any) { return (const char *)0; }
+    if ((*__at | 32) == 'p') {
+        int __down = __at[1] == '-';
+        int __step = 0;
+        __i = 1 + (__at[1] == '-' || __at[1] == '+');
+        if (__at[__i] >= '0' && __at[__i] <= '9') {
+            while (__at[__i] >= '0' && __at[__i] <= '9') { if (__step < 100000) { __step = __step * 10 + (__at[__i] - '0'); } __i++; }
+            __power = __power + (__down ? -__step : __step);
+            __at = __at + __i;
+        }
+    }
+    *__value = (double)(__bits | (unsigned long long)__more);
+    if (__power < -1200) { __power = -1200; }
+    if (__power > 1200) { __power = 1200; }
+    if (__power < 0) { __two = 0.5; __power = -__power; }
+    while (__power > 0) { *__value = *__value * __two; __power--; }
+    return __at;
+}
 double __py2bin_strtod(const char *__text, char **__end) {
     struct __py2bin_digits __held;
     const char *__at;
@@ -4731,6 +4918,13 @@ double __py2bin_strtod(const char *__text, char **__end) {
     if (*__at == '+' || *__at == '-') {
         __negative = *__at == '-';
         __at++;
+    }
+    if ((*__at | 32) == 'i' || (*__at | 32) == 'n' || (*__at == '0' && (__at[1] | 32) == 'x')) {
+        __back = __py2bin_strtod_other(__at, &__value);
+        if (__back != 0) {
+            if (__end != 0) { *__end = (char *)__back; }
+            return __negative ? -__value : __value;
+        }
     }
     while ((*__at >= '0' && *__at <= '9') || (*__at == '.' && !__pointed)) {
         if (*__at == '.') {
@@ -4950,7 +5144,7 @@ int vsprintf(char *__py2bin_to, const char *__f, va_list __ap) { return __py2bin
 int vfprintf(FILE *__stream, const char *__f, va_list __ap) {
     /* A piece at a time, so the text needs no room of its own size: each
        conversion is formatted alone and written. */
-    char __piece[1024];
+    char __piece[4200];
     char __one[64];
     int __total = 0;
     while (*__f) {
@@ -4995,12 +5189,17 @@ int vfprintf(FILE *__stream, const char *__f, va_list __ap) {
                value, and one for each `*`. */
             va_list __mine; int __stars = 0; int __j; int __wrote;
             va_copy(__mine, __ap);
-            __wrote = __py2bin_vformat(__piece, 1024, __one, __mine);
+            __wrote = __py2bin_vformat(__piece, 4200, __one, __mine);
             va_end(__mine);
             for (__j = 0; __one[__j]; __j = __j + 1) { if (__one[__j] == 42) { __stars = __stars + 1; } }
             if (__one[__k - 1] != 37) { __stars = __stars + 1; }
             while (__stars > 0) { (void)va_arg(__ap, long long); __stars = __stars - 1; }
-            fprintf(__stream, "%s", __piece); __total = __total + (__wrote < 1023 ? __wrote : 1023);
+            if (__wrote > 4199) { __wrote = 4199; }
+            __total = __total + __wrote;
+            if (__one[__k - 1] == 99) {
+                /* A character, which may be the zero that ends a string. */
+                for (__j = 0; __j < __wrote; __j = __j + 1) { fprintf(__stream, "%c", __piece[__j]); }
+            } else { fprintf(__stream, "%s", __piece); }
         }
     }
     return __total;
@@ -5020,13 +5219,16 @@ static int __py2bin_scan_peek(const char **__s) {
     if (__s != 0) { return **__s ? (int)(unsigned char)**__s : -1; }
     return __py2bin_in_peek();
 }
+/* How many characters the reading under way has taken, which `%n` asks. */
+static int __py2bin_scan_count;
 static int __py2bin_scan_take(const char **__s) {
     int __c;
     if (__s != 0) {
         __c = **__s ? (int)(unsigned char)**__s : -1;
-        if (__c >= 0) { *__s = *__s + 1; }
+        if (__c >= 0) { *__s = *__s + 1; __py2bin_scan_count = __py2bin_scan_count + 1; }
         return __c;
     }
+    __py2bin_scan_count = __py2bin_scan_count + 1;
     return __py2bin_in_take();
 }
 static int __py2bin_scan_space(int __c) { return __c == 32 || (__c >= 9 && __c <= 13); }
@@ -5116,7 +5318,6 @@ static int __py2bin_scan_floating(const char **__s, int __width, double *__py2bi
 int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
     int __assigned = 0;
     int __converted = 0;
-    int __consumed = 0;
     int __skip;
     int __width;
     int __size;
@@ -5129,22 +5330,22 @@ int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
     double __d;
     char *__to;
     char __set[256];
+    __py2bin_scan_count = 0;
     while (*__f) {
         if (__py2bin_scan_space((unsigned char)*__f)) {
-            while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); __consumed = __consumed + 1; }
+            while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); }
             __f = __f + 1;
             continue;
         }
         if (*__f != 37 || __f[1] == 37) {
             if (*__f == 37) {
                 __f = __f + 1;
-                while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); __consumed = __consumed + 1; }
+                while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); }
             }
             __c = __py2bin_scan_peek(__s);
             if (__c < 0) { return __converted ? __assigned : -1; }
             if (__c != (unsigned char)*__f) { return __assigned; }
             __py2bin_scan_take(__s);
-            __consumed = __consumed + 1;
             __f = __f + 1;
             continue;
         }
@@ -5163,16 +5364,16 @@ int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
         __f = __f + 1;
         if (__conv == 110) {
             if (!__skip) {
-                if (__size == -2) { *va_arg(__ap, char *) = (char)__consumed; }
-                else if (__size == -1) { *va_arg(__ap, short *) = (short)__consumed; }
-                else if (__size == 1) { *va_arg(__ap, long *) = (long)__consumed; }
-                else if (__size == 2) { *va_arg(__ap, long long *) = (long long)__consumed; }
-                else { *va_arg(__ap, int *) = __consumed; }
+                if (__size == -2) { *va_arg(__ap, char *) = (char)__py2bin_scan_count; }
+                else if (__size == -1) { *va_arg(__ap, short *) = (short)__py2bin_scan_count; }
+                else if (__size == 1) { *va_arg(__ap, long *) = (long)__py2bin_scan_count; }
+                else if (__size == 2) { *va_arg(__ap, long long *) = (long long)__py2bin_scan_count; }
+                else { *va_arg(__ap, int *) = __py2bin_scan_count; }
             }
             continue;
         }
         if (__conv != 99 && __conv != 91) {
-            while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); __consumed = __consumed + 1; }
+            while (__py2bin_scan_space(__py2bin_scan_peek(__s))) { __py2bin_scan_take(__s); }
         }
         if (__py2bin_scan_peek(__s) < 0) { return __converted ? __assigned : -1; }
         if (__conv == 100 || __conv == 105 || __conv == 117 || __conv == 120 || __conv == 88 || __conv == 111) {
@@ -5210,7 +5411,6 @@ int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
                 if (__to != 0) { __to[__i] = (char)__c; }
                 __i = __i + 1;
                 __py2bin_scan_take(__s);
-                __consumed = __consumed + 1;
                 __c = __py2bin_scan_peek(__s);
             }
             if (__to != 0) { __to[__i] = 0; __assigned = __assigned + 1; }
@@ -5226,7 +5426,6 @@ int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
                 if (__c < 0) { break; }
                 if (__to != 0) { __to[__i] = (char)__c; }
                 __i = __i + 1;
-                __consumed = __consumed + 1;
             }
             if (__i == 0) { return __converted ? __assigned : -1; }
             if (__to != 0) { __assigned = __assigned + 1; }
@@ -5255,7 +5454,6 @@ int __py2bin_vscan(const char **__s, const char *__f, va_list __ap) {
                 if (__to != 0) { __to[__i] = (char)__c; }
                 __i = __i + 1;
                 __py2bin_scan_take(__s);
-                __consumed = __consumed + 1;
                 __c = __py2bin_scan_peek(__s);
             }
             if (__i == 0) { return __assigned; }
@@ -6741,7 +6939,7 @@ _FETCHED_INTO = ".py2bin-headers"
 #: `typedef struct tagRECT { ... } RECT;` and `} RECT, *LPRECT;` - the name a
 #: platform header gives a struct, which is the name a program writes.
 _A_STRUCT_TYPEDEF = re.compile(
-    r"\}\s*((?:\s*\*?\s*[A-Za-z_]\w*\s*,?)+)\s*;"
+    r"\}\s*((?:\*?\s*[A-Za-z_]\w*(?!\w)\s*,?\s*)+);"
 )
 
 
@@ -6838,6 +7036,7 @@ _BUILTIN_HEADERS = {
     "combaseapi.h": _OBJBASE_H,
     "ole2.h": _OBJBASE_H,
     "stdio.h": _STDIO_H,
+    "errno.h": c_files.ERRNO_H,
     # <stdlib.h> brings the heap, and brings it as C source for the same
     # reason <math.h> does: an allocator you can read is one you can check.
     # The compiler itself supplies exactly one thing, __py2bin_arena(), which
@@ -6868,6 +7067,23 @@ _BUILTIN_HEADERS = {
     "winuser.h": _PART_OF_WINDOWS_H,
     "basetsd.h": _PART_OF_WINDOWS_H,
     "py2bin_fs.h": _PY2BIN_FS_H,
+    # C's `remove` and `rename`, for a C++ program: <filesystem>'s take a
+    # path, and one text has both.
+    "py2bin_files.h": """#include <py2bin_fs.h>
+#include <errno.h>
+static int __py2bin_c_remove(const char *__p) {
+    if (!__py2bin_fs_exists(__p)) { errno = ENOENT; return -1; }
+    if (__py2bin_fs_is_directory(__p) ? __py2bin_fs_rmdir(__p) : __py2bin_fs_unlink(__p)) { return 0; }
+    errno = __py2bin_fs_is_directory(__p) ? ENOTEMPTY : EACCES;
+    return -1;
+}
+static int __py2bin_c_rename(const char *__a, const char *__b) {
+    if (!__py2bin_fs_exists(__a)) { errno = ENOENT; return -1; }
+    if (__py2bin_fs_rename(__a, __b)) { return 0; }
+    errno = EACCES;
+    return -1;
+}
+""",
     "py2bin_stdin.h": _PY2BIN_STDIN_H,
     "py2bin_strtod.h": _PY2BIN_STRTOD_H,
     "assert.h": _ASSERT_H,
@@ -7441,7 +7657,85 @@ def preprocess(
 ) -> list[Token]:
     """Preprocess C source text and return the tokens the C parser reads."""
 
+    read = _preprocessed(
+        source, filename, target, include_dirs, defines, cplusplus, frozenset()
+    )
+    tokens = read.tokens()
+    asked = _asks_for_more(tokens, read._builtins_read, cplusplus)
+    if not asked:
+        return tokens
+    return _preprocessed(
+        source, filename, target, include_dirs, defines, cplusplus, asked
+    ).tokens()
+
+
+def _asks_for_more(
+    tokens: "list[Token]", headers: "set[str]", cplusplus: bool
+) -> "frozenset[str]":
+    """The names a program uses that only a header's fuller form has.
+
+    Read off what the program came to and not off its text, where a name may
+    be in a comment or behind an `#if`. One the program defines is its own.
+    """
+
+    used: "set[str]" = set()
+    own: "set[str]" = set()
+    for index, token in enumerate(tokens):
+        if token.kind != "identifier" or token.origin.startswith("<"):
+            continue
+        name = token.value
+        if name not in c_files.FILE_NAMES and name not in ("errno", "strerror"):
+            continue
+        used.add(name)
+        if index + 1 < len(tokens) and tokens[index + 1].value == "(":
+            depth, at = 0, index + 1
+            while at < len(tokens):
+                depth += (tokens[at].value == "(") - (tokens[at].value == ")")
+                at += 1
+                if depth == 0:
+                    break
+            if at < len(tokens) and tokens[at].kind != "string" and tokens[at].value == "{":
+                own.add(name)
+    used -= own
+    if cplusplus:
+        # <filesystem> has a function of each name, and what C's own two
+        # are called there is settled before this.
+        used -= {"remove", "rename"}
+    if "stdio.h" not in headers:
+        used -= c_files.FILE_NAMES
+    if used & c_files.FILE_NAMES:
+        used |= {"strerror", "files"}
+    if "errno.h" in headers:
+        used.add("errno")
+    return frozenset(used)
+
+
+def _header_as_asked_for(name: str, asked: "frozenset[str]") -> "str | None":
+    """One of py2bin's own headers, in the form this program needs."""
+
+    text = _BUILTIN_HEADERS.get(name)
+    if text is None or not asked:
+        return text
+    if name == "stdio.h" and "files" in asked:
+        return c_files.stdio_with_files(text, asked)
+    if name == "string.h" and "strerror" in asked:
+        return text + c_files.STRERROR
+    if name == "stdlib.h" and asked & {"errno", "files"}:
+        return c_files.stdlib_with_errno(text)
+    return text
+
+
+def _preprocessed(
+    source: str,
+    filename: str,
+    target: "str | None",
+    include_dirs: "tuple[str, ...]",
+    defines: "tuple[str, ...]",
+    cplusplus: bool,
+    asked: "frozenset[str]",
+) -> Preprocessor:
     engine = Preprocessor(include_dirs, target)
+    engine.asked_for = asked
     engine.translated_cplusplus = cplusplus
     if cplusplus:
         # This text was C++ and its conditionals were written for a C++
@@ -7465,4 +7759,4 @@ def preprocess(
     if builtins:
         engine.run(builtins, "<py2bin builtins>", None)
     engine.run(source, filename, Path(filename).parent)
-    return engine.tokens()
+    return engine
