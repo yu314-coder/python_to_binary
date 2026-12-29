@@ -100,6 +100,25 @@ public:
 };
 """
 
+#: Reads as it is made and as it is stepped; done where a read has failed.
+_ISTREAM_ITERATOR = r"""
+template<typename __T>
+class istream_iterator {
+public:
+    istream *__in;
+    __T __read;
+    istream_iterator() { __in = 0; }
+    istream_iterator(istream &__i) { __in = &__i; ++*this; }
+    const __T &operator*() const { return __read; }
+    istream_iterator<__T> &operator++() {
+        if (__in != 0) { *__in >> __read; if (__in->fail()) { __in = 0; } }
+        return *this;
+    }
+    bool operator==(const istream_iterator<__T> &__o) const { return __in == __o.__in; }
+    bool operator!=(const istream_iterator<__T> &__o) const { return __in != __o.__in; }
+};
+"""
+
 #: name: what defines it. `@LT(a, b)@` is `a < b`, or `__less(a, b)`.
 _ALGORITHMS = {
     "set_intersection": r"""
@@ -223,6 +242,15 @@ pair<__A, __A> minmax_element(__A __a, __A __ea@P@) {
     return pair<__A, __A>(__lo, __hi);
 }
 """,
+    "__span_of": r"""
+template<typename __A, typename __T@C@>
+pair<__A, __A> __span_of(__A __a, __A __ea, __T __v@P@) {
+    while (__a != __ea) { if (!(@LT(*__a, __v)@)) { break; } ++__a; }
+    __A __past = __a;
+    while (__past != __ea) { if (@LT(__v, *__past)@) { break; } ++__past; }
+    return pair<__A, __A>(__a, __past);
+}
+""",
     "minmax": r"""
 template<typename __T@C@>
 pair<__T, __T> minmax(__T __a, __T __b@P@) {
@@ -251,6 +279,15 @@ __T *partial_sort_copy(__A __a, __A __ea, __T *__b, __T *__eb@P@) {
 }
 
 _WITHOUT_ORDER = {
+    # Into what writes as it is assigned to: said as the call that is, since
+    # what is copied may be an object as much as what it is written through.
+    "__copy_out": r"""
+template<typename __A, typename __O>
+__O __copy_out(__A __a, __A __ea, __O __o) {
+    while (__a != __ea) { __o.operator=(*__a); ++__a; }
+    return __o;
+}
+""",
     "is_permutation": r"""
 template<typename __A, typename __B>
 bool __is_permutation(__A __a, __A __ea, __B __b, __B __eb) {
@@ -526,6 +563,7 @@ void __swap_rows(__T *__a, __T *__b, long __n) {
     "__inserter": _INSERTERS,
     "front_inserter": _FRONT_INSERTER,
     "ostream_iterator": _OSTREAM_ITERATOR,
+    "istream_iterator": _ISTREAM_ITERATOR,
 }
 
 
@@ -576,6 +614,12 @@ def supplied(text: str, F) -> str:
     text = _paths_printed(text, F)
     text = _over_anything(_sums_from_zero(text, F), F)
     text = _walked_back(text, F)
+    # The free one; each tree has a member of that name.
+    text = _named_apart(text, "equal_range", "__span_of", F)
+    text = _put_at_the_end(text, F)
+    text = _characters_erased(text, F)
+    text = _written_out(text, F)
+    text = _read_in(text)
     text = re.sub(r"(?<![\w.>])inserter\s*\(\s*([A-Za-z_][\w.]*)\s*,[^;,()]*\([^;()]*\)\s*\)", r"__inserter(\1)", text)
     for _again in range(3):  # one of them may name another
         bare = F._without_literals(text)
@@ -589,6 +633,107 @@ def supplied(text: str, F) -> str:
             return text
         at = _outside_everything(bare, min(where for where, _written in wanted))
         text = f"{text[:at]}{''.join(written for _where, written in wanted)}{text[at:]}"
+    return text
+
+
+def _named_apart(text: str, name: str, now: str, F) -> str:
+    """Calls of the library's free function `name`, called `now`."""
+
+    bare = F._without_literals(text)
+    calls = []
+    for one in re.finditer(rf"(?<![\w.>~]){name}\s*(\()", bare):
+        shut = F._closing_paren(bare, one.start(1))
+        if shut < 0:
+            continue
+        if re.match(r"\s*(?:const\s*)?(?:noexcept\s*)?\{", bare[shut + 1: shut + 40]):
+            if F._depth_at(bare, one.start()) == 0:
+                return text  # the program's own
+            continue
+        if F._depth_at(bare, one.start()) and len(F._split_arguments(text[one.end(): shut])) in (3, 4):
+            calls.append(one)
+    for one in reversed(calls):
+        text = f"{text[:one.start()]}{now}{text[one.start(1):]}"
+    return text
+
+
+def _put_at_the_end(text: str, F) -> str:
+    """`inserter(v, v.end())` of a row of elements is `back_inserter(v)`."""
+
+    bare = F._without_literals(text)
+    for one in reversed(list(re.finditer(
+        r"(?<![\w.>])inserter\s*\(\s*([A-Za-z_][\w.]*)\s*,\s*([A-Za-z_][\w.]*)\s*\.\s*c?end\s*\(\s*\)\s*\)", bare
+    ))):
+        held = re.sub(r"\b(?:const|struct|class)\b", " ", F._deduced_type(one.group(1), text, one.start()) or "")
+        if one.group(1) == one.group(2) and re.match(r"\s*(?:vector|deque|list|string)\b|\s*(?:vector|deque|list)__", held):
+            text = f"{text[:one.start()]}back_inserter({one.group(1)}){text[one.end():]}"
+    return text
+
+
+def _characters_erased(text: str, F) -> str:
+    """`s.erase(remove(s.begin(), s.end(), ' '), s.end());` of a string.
+
+    A string's own `erase` counts: what goes to the end is a shorter string,
+    and one character is one from where it stands.
+    """
+
+    bare = F._without_literals(text)
+    for one in reversed(list(re.finditer(
+        r"(?<=[;{}])(\s*)([A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)\s*(\.|->)\s*erase\s*(\()", bare
+    ))):
+        shut = F._closing_paren(bare, one.start(4))
+        if shut < 0 or not re.match(r"\s*;", bare[shut + 1: shut + 40]):
+            continue
+        given = [part.strip() for part in F._split_arguments(text[one.end(): shut])]
+        held, step = one.group(2), one.group(3)
+        begins, ends = (
+            re.compile(rf"{re.escape(held)}\s*{re.escape(step)}\s*c?{end}\s*\(\s*\)") for end in ("begin", "end")
+        )
+        if not given or not (
+            len(given) == 2 and ends.fullmatch(given[1])
+            and re.match(r"(?:remove|remove_if|unique|find|find_if)\s*\(", given[0]) or begins.match(given[0])
+        ):
+            continue
+        kind = F._deduced_type(held, text, one.start(2)) or ""
+        if re.sub(r"\b(?:const|struct|class)\b|[&*]", " ", kind).strip() != "string":
+            continue
+        place = f"(unsigned long)(({given[0]}) - {held}{step}begin())"
+        if len(given) == 1:
+            made = f"erase({place}, 1)"
+        elif len(given) == 2 and ends.fullmatch(given[1]):
+            made = f"resize({place})"
+        else:
+            continue
+        text = f"{text[:one.end(3)]}{made}{text[shut + 1:]}"
+    return text
+
+
+def _read_in(text: str) -> str:
+    """`vector<int> v{istream_iterator<int>(in), istream_iterator<int>()};`"""
+
+    if "istream_iterator" not in text:
+        return text
+    begun = r"istream_iterator\s*<[^;{}()]*>\s*[({]\s*[A-Za-z_][\w.]*\s*[)}]"
+    ended = r"istream_iterator\s*<[^;{}()]*>\s*(?:\(\s*\)|\{\s*\})"
+    kind = r"(?:vector|deque|list)\s*<[^;{}()]*>"
+    return re.sub(
+        rf"(?<![\w.>])({kind})\s+([A-Za-z_]\w*)\s*[({{]\s*(\(\s*)?({begun})\s*(?(3)\))\s*,\s*({ended})\s*[)}}]\s*;",
+        r"\1 \2 = __collected((\1 *)0, \4, \5);", text,
+    )
+
+
+def _written_out(text: str, F) -> str:
+    """`copy(s.begin(), s.end(), ostream_iterator<string>(cout, ","))`."""
+
+    bare = F._without_literals(text)
+    if re.search(r"\bO copy\(", bare) is None:
+        return text
+    for one in reversed(list(re.finditer(r"(?<![\w.>~])copy\s*(\()", bare))):
+        shut = F._closing_paren(bare, one.start(1))
+        given = F._split_arguments(text[one.end(): shut]) if shut > 0 else []
+        if len(given) == 3 and re.match(
+            r"\s*(?:ostream_iterator\s*<|(?:back_|front_|__)?inserter\s*\()", given[2]
+        ):
+            text = f"{text[:one.start()]}__copy_out{text[one.start(1):]}"
     return text
 
 

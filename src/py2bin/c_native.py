@@ -1527,10 +1527,18 @@ def compile_c_native(
         # operator a call, each operand is an expression with a type. Only a
         # program that was refused is read so, and one refused both ways is
         # told what it was told first.
-        try:
-            return _compile_c_native_read(entry, output, every_operator=True, **asked)
-        except (CppTranslationError, CCompileError):
-            raise refused from None
+        #
+        # And a last time with the program said the same other way and its
+        # operators read as they were at first, which is what an operator
+        # between two calls or two literals may need.
+        for every_operator in (True, False):
+            try:
+                return _compile_c_native_read(
+                    entry, output, every_operator=every_operator, said_anew=True, **asked
+                )
+            except (CppTranslationError, CCompileError):
+                continue
+        raise refused
 
 
 def _compile_c_native_read(
@@ -1548,8 +1556,9 @@ def _compile_c_native_read(
     extra_sources: "tuple[Path, ...]",
     libraries: "tuple[str, ...]",
     every_operator: bool,
+    said_anew: "bool | None" = None,
 ) -> NativeResult:
-    """`compile_c_native`, reading C++ one of the two ways there are."""
+    """`compile_c_native`, reading C++ one of the three ways there are."""
 
     entry = entry.expanduser().resolve()
     output = output.expanduser().resolve()
@@ -1565,7 +1574,7 @@ def _compile_c_native_read(
         # frontend was asked to compile `darwin-universal2`, which is not a
         # machine and has none of the rules a machine has.
         translated = translate_unity(
-            (entry, *extra_sources), include_dirs, resolved, every_operator
+            (entry, *extra_sources), include_dirs, resolved, every_operator, said_anew
         )
     windowed = False
     if translated is not None:

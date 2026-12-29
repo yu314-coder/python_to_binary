@@ -208,7 +208,8 @@ def read_by_kind(text: str, frontend) -> str:
             held = inside if F._steps_only(inside) else f"({inside})"
             written = f"{held}.__get_{where}()"
         elif inside.startswith("&"):
-            written = f"({reached}).__if_{where}()"
+            held = reached if F._steps_only(reached) else f"({reached})"
+            written = f"{held}.__if_{where}()"
         else:
             written = f"({inside})->__if_{where}()"
         text = text[:found.start()] + written + text[closing + 1:]
@@ -431,7 +432,9 @@ def write_visits(text: str, frontend) -> str:
         if declared is not None:
             kind, name = declared.group(1).strip(), declared.group(2)
             if re.search(r"\bauto\b", kind):
-                answered = _what_it_answers(visitor, listed, text, F)
+                answered = _what_it_answers(visitor, listed, text, F) or _what_it_returns(
+                    visitor, listed, alternatives, text, found.start(), F
+                )
                 if answered is None:
                     continue
                 kind = answered
@@ -618,6 +621,94 @@ def listed_as_variants(text: str, F) -> str:
             one if re.match(rf"{re.escape(kind)}\s*[({{]", one) else f"{kind}({one})" for one in given
         )
         text = text[: opens.end()] + each + text[ends:]
+
+
+def declared_apart(text: str, F) -> str:
+    """`int n = visit(f, v) + 1;` as `int n; n = visit(f, v) + 1;`."""
+
+    bare = F._without_literals(text)
+    edits = []
+    for found in _VISIT.finditer(bare):
+        begins = F._statement_holding(bare, found.start())
+        closing = F._closing_paren(bare, found.end() - 1)
+        if begins is None or closing < 0:
+            continue
+        declared = re.match(
+            r"\s*(?:const\s+)?([a-z_][\w\s]*?)\s+([A-Za-z_]\w*)\s*(=)(?!=)",
+            bare[begins: found.start()],
+        )
+        if declared is None or not all(
+            word in F._TYPE_WORDS and word not in ("auto", "static", "const", "constexpr")
+            for word in declared.group(1).split()
+        ):
+            continue
+        ends = F._statement_end(text, closing + 1)
+        alone = not bare[begins + declared.end(): found.start()].strip()
+        if ends < 0 or bare[ends] != ";" or alone and not bare[closing + 1: ends].strip():
+            continue
+        if re.search(
+            rf"(?<![\w.]){declared.group(2)}\b", bare[begins + declared.end(): ends]
+        ) or "," in F._outside_brackets(bare[begins + declared.end(): ends]):
+            continue
+        edits.append((begins + declared.start(1), begins + declared.end(), begins,
+                      f"{declared.group(1)} {declared.group(2)}; {declared.group(2)} ="))
+    done = len(text) + 1
+    for _start, ends, begins, written in reversed(edits):
+        if ends > done:
+            continue  # two in one statement: said once
+        text = text[:begins] + " " + written + text[ends:]
+        done = begins
+    return text
+
+
+def _what_it_returns(visitor, listed, alternatives, text: str, at: int, F) -> "str | None":
+    """What an `auto` visitor answers, read off its one `return`.
+
+    Asked with each alternative in the place of what it takes, and told only
+    where every one of them says the same.
+    """
+
+    calls: "list[tuple[str, str, str]]" = []
+    if visitor.startswith("["):
+        opened = visitor.find("(", visitor.find("]"))
+        shut = F._closing_paren(visitor, opened) if opened >= 0 else -1
+        body = visitor.find("{", shut) if shut >= 0 else -1
+        if body < 0:
+            return None
+        calls = [(visitor[opened + 1: shut], visitor[body + 1: visitor.rfind("}")], one)
+                 for one in alternatives]
+    else:
+        owner = listed.group(1) if listed is not None else None
+        head = F._class_body_of(text, owner) if owner else None
+        if head is None:
+            return None
+        ends = F._matching(text, head.end() - 1)
+        for one in re.finditer(r"\boperator\s*\(\s*\)\s*\(", text[head.end(): ends]):
+            opened = head.end() + one.end() - 1
+            shut = F._closing_paren(text, opened)
+            body = text.find("{", shut)
+            if shut < 0 or body < 0 or body >= ends:
+                return None
+            taken = text[opened + 1: shut]
+            spelled = re.sub(r"[A-Za-z_]\w*\s*$", "", taken)
+            within = text[body + 1: F._matching(text, body) - 1]
+            each = alternatives if re.search(r"\bauto\b", spelled) else [_bare(spelled)]
+            calls += [(taken, within, held) for held in each]
+    answers = set()
+    for taken, body, held in calls:
+        name = re.search(r"([A-Za-z_]\w*|&)\s*$", taken)
+        given = re.fullmatch(r"\s*return\b([^;]*);\s*", F._without_literals(body))
+        if name is None or given is None or "," in F._outside_brackets(taken):
+            return None
+        value = body[given.start(1): given.end(1)].strip()
+        placed = "" if name.group(1) == "&" else f"; {held} {name.group(1)}; "
+        read = F._deduced_type(value, text[:at] + placed + text[at:], at + len(placed))
+        if not read or "*" in read:
+            return None
+        spelled = _bare(str(read))
+        answers.add("unsigned long" if spelled == "size_t" and not F._UNIT_TARGET.startswith("windows")
+                    else spelled)
+    return answers.pop() if len(answers) == 1 else None
 
 
 def _what_it_answers(visitor: str, listed, text: str, frontend) -> "str | None":

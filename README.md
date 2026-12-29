@@ -226,9 +226,9 @@ several library headers.
 
 - No linker, so object files and static libraries cannot be used.
 - `pthread_create` is refused on Windows targets; `std::thread` works there.
-- Some C++ is refused with a message, such as a function that takes `...`,
-  `ATOMIC_FLAG_INIT`, a static variable template in a class, and conversions
-  between your own `duration` types.
+- Some C++ is refused with a message, such as `<any>`, `std::exception_ptr`,
+  copying a `pair` or `tuple` that holds references, and two function
+  templates that differ only in a `const` parameter.
 - `freopen` and `tmpfile` are not provided.
 - `printf` does not have `%a`.
 - A parameter passed by value is destroyed when the function returns. The
@@ -283,8 +283,8 @@ More detail:
 
 ## Status
 
-The version is 0.10.1. Its latest check passed 2,924 tests, and the output of
-2,067 C and C++ programs matched clang's on macOS arm64. One more prints how
+The version is 0.10.1. Its latest check passed 2,992 tests, and the output of
+2,342 C and C++ programs matched clang's on macOS arm64. One more prints how
 far apart two heap blocks are, which is the allocator's own choice, and ten
 have no reference answer. All of them were built for all six targets; the only
 refusals were the two that call `pthread_create`, on Windows. All 152 Python

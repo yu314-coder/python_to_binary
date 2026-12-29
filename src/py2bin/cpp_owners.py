@@ -13,7 +13,7 @@ _OWNS = r"(unique_ptr|shared_ptr)\s*<\s*([A-Za-z_]\w*)\s*>"
 
 
 def owners_of_bases(text: str, F) -> str:
-    text = _enumerators_typed(text, F)
+    text = _members_sharing_bases(_enumerators_typed(text, F), F)
     takes = _constructors_taking_owners(text, F)
     if not takes:
         return text
@@ -65,6 +65,55 @@ def owners_of_bases(text: str, F) -> str:
             text = text[: opening + 1] + holds + text[shut:]
 
 
+_A_WORD = r"[A-Za-z_]\w*"
+_SHARED_IN_A_LIST = re.compile(r"[:,]\s*([A-Za-z_]\w*)\s*([({])\s*(make_(shared|unique)\s*<)")
+_A_CONSTRUCTOR_OUTSIDE = re.compile(r"(?<![\w.>~])([A-Za-z_]\w*)\s*::\s*\1\s*\(")
+
+
+def _members_sharing_bases(text: str, F) -> str:
+    """`: part(make_shared<Wheel>(4))`, where `part` is a `shared_ptr<Part>`.
+
+    The share of the derived object becomes one of its base, which is what
+    the member's constructor does with it: `part(shared_ptr<Part>(...))`. A
+    sole owner is one of the base from the start.
+    """
+
+    bare = F._without_literals(text)
+    for found in reversed(list(_SHARED_IN_A_LIST.finditer(bare))):
+        at, depth = found.start(), F._depth_at(bare, found.start())
+        owner = F._enclosing_class(text, at)
+        if owner is None and depth == 0:
+            outside = None
+            for outside in _A_CONSTRUCTOR_OUTSIDE.finditer(bare, 0, at):
+                pass
+            if outside is None or ";" in F._at_its_own_level(bare[outside.end(): at]):
+                continue
+            owner = outside.group(1)
+        head = F._class_body_of(text, owner) if owner else None
+        if head is None or depth != 0 and depth != F._depth_at(bare, head.end()):
+            continue
+        body = bare[head.end(): F._matching(bare, head.end() - 1) - 1]
+        member = re.search(
+            rf"\b{found.group(4)}_ptr\s*<\s*((?:const\s+)?[A-Za-z_]\w*)\s*>\s*(?:{_A_WORD}\s*,\s*)*{found.group(1)}\s*[;,={{]", body
+        )
+        angle = F._closing_angle(bare, found.end() - 1)
+        opening = re.compile(r"\s*\(").match(bare, angle + 1) if angle > 0 else None
+        shut = F._closing_paren(bare, opening.end() - 1) if opening is not None else -1
+        if member is None or shut < 0 or not re.compile(r"\s*[)}]").match(bare, shut + 1):
+            continue
+        base = " ".join(member.group(1).split())
+        if " ".join(bare[found.end(): angle].split()) == base:
+            continue
+        begins = found.start(3)
+        if found.group(4) == "shared":
+            made = f"shared_ptr<{base}>({text[begins: shut + 1]})"
+        else:
+            # The sole owner of a base deletes through the base either way.
+            made = f"unique_ptr<{base}>(new {text[found.end(): angle].strip()}{text[opening.end() - 1: shut + 1]})"
+        text = f"{text[:begins]}{made}{text[shut + 1:]}"
+    return text
+
+
 def _constructors_taking_owners(
     text: str, F
 ) -> "dict[str, dict[int, dict[int, tuple[str, str]]]]":
@@ -108,18 +157,27 @@ def _as_its_base(given: str, kind: str, base: str, text: str, at: int, F) -> str
     built = re.match(r"unique_ptr\s*<\s*([A-Za-z_]\w*)\s*>\s*(?=\(\s*new\s+\1\s*[({])", spelled)
     if built is not None and F._closing_paren(spelled, built.end()) == len(spelled) - 1:
         return given if built.group(1) == base else f"{kind}<{base}>{spelled[built.end():]}"
+    if kind == "shared_ptr" and spelled.isidentifier():
+        held = _owner_declared(spelled, "shared", text, at)
+        return given if held in (None, base) else f"shared_ptr<{base}>({spelled})"
     moved = re.fullmatch(rf"(?:move|{F._TAKEN})\s*\(\s*([A-Za-z_]\w*)\s*\)", spelled)
     if moved is None or kind != "unique_ptr":
         return given
-    declared = None
-    for declared in re.finditer(
-        rf"(?<![\w.>:])(?:auto\s+{moved.group(1)}\s*=\s*make_unique\s*<\s*([A-Za-z_]\w*)\s*>"
-        rf"|unique_ptr\s*<\s*([A-Za-z_]\w*)\s*>\s*{moved.group(1)}\s*[;=({{,)])", text[:at],
-    ):
-        pass
-    if declared is None or (declared.group(1) or declared.group(2)) == base:
+    if _owner_declared(moved.group(1), "unique", text, at) in (None, base):
         return given
     return f"unique_ptr<{base}>({moved.group(1)}.release())"
+
+
+def _owner_declared(name: str, kind: str, text: str, at: int) -> "str | None":
+    """What the owner `name`, declared nearest above `at`, holds."""
+
+    declared = None
+    for declared in re.finditer(
+        rf"(?<![\w.>:])(?:auto\s+{name}\s*=\s*make_{kind}\s*<\s*([A-Za-z_]\w*)\s*>"
+        rf"|{kind}_ptr\s*<\s*([A-Za-z_]\w*)\s*>\s*{name}\s*[;=({{,)])", text[:at],
+    ):
+        pass
+    return None if declared is None else declared.group(1) or declared.group(2)
 
 
 def _enumerators_typed(text: str, F) -> str:

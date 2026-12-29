@@ -498,6 +498,18 @@ class _Builder:
             )
         values = [one.strip() for one in self.front._split_arguments(inside) if one.strip()]
         many = self.front._folded_integer(member.bounds[0], self.text)
+        inner = [self.front._folded_integer(one, self.text) for one in member.bounds[1:]]
+        if inner and many is not None and None not in inner:
+            rows = self.front._rows_of_a_list(values, inner)
+            if rows is not None and len(rows) <= many <= 64:
+                below = _Member(member.kind, 0, member.bounds[1:], False)
+                return " ".join(
+                    self.array_at(
+                        f"{place}[{index}]", below,
+                        rows[index][1:-1] if index < len(rows) else "",
+                    )
+                    for index in range(many)
+                )
         if len(member.bounds) != 1 or many is None or many < len(values) or many > 64 and len(values) < many:
             raise _refused(
                 self.owner, f"{place}{{{inside}}}",

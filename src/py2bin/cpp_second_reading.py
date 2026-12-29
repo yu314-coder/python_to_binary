@@ -18,8 +18,13 @@ from .cpp_composed import composed
 from .cpp_constant_values import Reader
 from .cpp_owners import owners_of_bases
 from .cpp_more_library import supplied
+from .cpp_member_kinds import placed
+from .cpp_member_values import in_constructors
+from .cpp_library_uses import uses_said_plainly
 from .cpp_logs import written_to_by_name
 from .cpp_plainer import _no_statements, said_plainer
+from .cpp_shapes import reshaped
+from .cpp_text_joined import joined_as_text
 from .cpp_variants import compared, listed_as_variants
 
 _A_WORD = re.compile(r"[A-Za-z_]\w*")
@@ -37,7 +42,12 @@ _A_STATIC_TEMPLATE = re.compile(
 
 
 def rewritten(text: str, frontend) -> str:
+    text = joined_as_text(text, frontend)
+    text = in_constructors(placed(text, frontend), frontend)
+    text = uses_said_plainly(text, frontend)
+    text = reshaped(text, frontend)
     text = _operators_of_anything(text, frontend)
+    text = _operators_held(text, frontend)
     text = _characters_as_text(text, frontend)
     text = frontend._map_code(text, lambda part: re.sub(
         r"(\bif\s+constexpr\s*\([^;{}]*?\bsizeof\s*)\(\s*([A-Za-z_]\w*)\s*\)",
@@ -142,6 +152,54 @@ def _operators_of_anything(text: str, frontend) -> str:
         lambda one: "[](const auto &__a, const auto &__b) { return __a "
         f"{_NAMED_OPERATORS[one.group(1)]} __b; }}", part,
     ))
+
+
+_OF_NUMBERS = re.compile(
+    rf"(?:(?<=[={{(,])\s*)(?<![\w.>:])({'|'.join(_NAMED_OPERATORS)})\s*<\s*([a-z][a-z ]*)>\s*(?:\(\s*\)|\{{\s*\}})"
+)
+
+
+def _operators_held(text: str, F) -> str:
+    """`function<int(int, int)> f = plus<int>();`, as the lambda that says it.
+
+    Only where a `function` is what it goes into: named by the declaration
+    whose value or list it stands in.
+    """
+
+    if not re.search(r"\bfunction\s*<", text):
+        return text
+    bare = F._without_literals(text)
+    for one in reversed(list(_OF_NUMBERS.finditer(bare))):
+        kind = " ".join(one.group(2).split())
+        if not all(word in F._TYPE_WORDS for word in kind.split()):
+            continue
+        begins = _where_its_statement_begins(bare, one.start(1))
+        ahead = bare[begins: one.start(1)]
+        if re.match(r"\s*(?:(?:static|const)\s+)*[\w:]*\s*(?:<.*)?\bfunction\s*<", ahead, re.S) is None \
+                or re.search(r"\bfunction\s*<[^;=]*>\s*&?\s*[A-Za-z_]\w*\s*[={(]", ahead) is None:
+            continue
+        sign = _NAMED_OPERATORS[one.group(1)]
+        text = (
+            f"{text[:one.start(1)]}[]({kind} __a, {kind} __b) "
+            f"{{ return __a {sign} __b; }}{text[one.end():]}"
+        )
+    return text
+
+
+def _where_its_statement_begins(bare: str, at: int) -> int:
+    """Back over whole groups, and out of the braces of a list, to the `;`."""
+
+    depth = 0
+    for index in range(at - 1, max(-1, at - 4000), -1):
+        if bare[index] in ")}]":
+            depth += 1
+        elif bare[index] in "([{":
+            depth -= 1
+            if depth < 0 and bare[index] == "{" and re.search(r"[)]\s*(?:const\s*)?$|\belse\s*$", bare[max(0, index - 40): index]):
+                return index + 1
+        elif bare[index] == ";" and depth <= 0:
+            return index + 1
+    return max(0, at - 4000)
 
 
 def _answers_as_spelled(text: str, frontend) -> str:

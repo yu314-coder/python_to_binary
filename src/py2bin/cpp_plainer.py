@@ -22,7 +22,7 @@ _ASSIGNS = r"(?:[-+*/%&|^]|<<|>>)?=(?!=)"
 def said_plainer(text: str, F) -> str:
     text = _references_spaced(text, F)
     text = _rows_owned(text, F)
-    text = _exchanged(text)
+    text = _exchanged(text, F)
     text = _named_by_their_parts(text, F)
     text = _casts_to_references(text, F)
     text = _news_apart(text, F)
@@ -123,6 +123,76 @@ def _reference_members_as_pointers(text: str, F) -> str:
         text = _one_class_with_pointers(text, found[0], found[1], F)
 
 
+def references_read_as_pointers(source: str, made: str, F) -> "tuple[str, str] | None":
+    """A member that is a reference in the program and read in the C as the
+    pointer it is held as: `if (q->c)` asks whether there is a pointer.
+
+    The class and the member of the first one found. A reference to an object
+    of a class is left out: its pointer is what a call on it is given.
+    """
+
+    bare_source = F._without_literals(source)
+    shipped = F._classes_shipped()
+    members: "dict[str, set[str]]" = {}
+    for head in F._CLASS_HEAD.finditer(bare_source):
+        if head.group(2) in shipped or head.group(2).startswith("__"):
+            continue
+        inside = bare_source[head.end(): F._matching(bare_source, head.end() - 1) - 1]
+        if "&" not in inside:
+            continue
+        for one in _A_REFERENCE_MEMBER.finditer(F._at_its_own_level(inside)):
+            members.setdefault(one.group(2), set()).add(head.group(2))
+    if not members:
+        return None
+    bare = F._without_literals(made)
+    fields: "dict[str, dict[str, str]]" = {name: {} for name in members}
+    for head in re.finditer(r"\bstruct\s+([A-Za-z_]\w*)\s*\{([^{}]*)\}", bare):
+        for one in head.group(2).split(";"):
+            named = re.fullmatch(r"\s*(.*?)([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*", one, re.S)
+            if named is not None and named.group(2) in fields and head.group(1) not in shipped:
+                fields[named.group(2)][head.group(1)] = named.group(1)
+    classes = {name for owned in fields.values() for name in owned}
+    classes |= {head.group(1) for head in re.finditer(r"\bstruct\s+([A-Za-z_]\w*)\s*\{", bare)}
+    for name, owners in members.items():
+        held = {
+            owner for owner, spelled in fields[name].items()
+            if (owner in owners or any(owner.startswith(f"{one}__") for one in owners))
+            and "*" in spelled
+            and F._class_named(spelled) not in classes
+        }
+        if not held:
+            continue
+        for used in re.finditer(rf"(?:\.|->)\s*{name}\b(?!\s*\()", bare):
+            receiver = F._receiver_before(bare, used.start()).strip()
+            begins = bare.rfind(receiver, 0, used.start()) if receiver else used.start()
+            before = bare[max(0, begins - 200): begins].rstrip(" (\t\n")
+            if before.endswith("*"):
+                continue
+            given = re.compile(r"\s*=(?!=)").match(bare, used.end()) is not None
+            if receiver == "this" and given:
+                continue
+            if re.search(rf"(?:\.|->)\s*{name}\s*=$", before):
+                continue  # one object's copied from another's
+            if set(fields[name]) <= held:
+                return sorted(held)[0], name
+            kind = None
+            if receiver.isidentifier():
+                for one in re.finditer(
+                    rf"\b([A-Za-z_]\w*)\s*\**\s*\b{receiver}\s*(?=[;=,)\[])", bare[: used.start()]
+                ):
+                    if one.group(1) not in ("return", "else"):
+                        kind = one.group(1)
+            elif receiver.endswith(")"):
+                called = re.match(r"[(*&\s]*([A-Za-z_]\w*)\s*\(", receiver)
+                answers = called and re.search(
+                    rf"\b([A-Za-z_]\w*)\s*\*\s*{called.group(1)}\s*\([^;{{}}]*\)\s*\{{", bare
+                )
+                kind = answers.group(1) if answers else None
+            if kind in held:
+                return kind, name
+    return None
+
+
 def _parameter_names(parameters: str, F) -> "set[str]":
     names = set()
     for one in F._split_arguments(parameters):
@@ -178,6 +248,171 @@ def _methods_of(text: str, bare: str, owner: str, members: "list[str]", F):
     return spans
 
 
+def _family_and_arguments(held: str, bare: str, F) -> "tuple[str, list[str]]":
+    """`list<P>`, or the `list__P` a copy of it will be called, taken apart."""
+
+    held = held.strip()
+    if "<" in held:
+        opened = held.index("<")
+        inside = held[opened + 1: held.rfind(">")]
+        return held[:opened].strip(), [one.strip() for one in F._split_template_arguments(inside)]
+    if next(F._heads_of(bare, held), None) is None:
+        for cut in re.finditer(r"__", held):
+            family, rest = held[: cut.start()], held[cut.end():]
+            if family and all(
+                next(F._heads_of(bare, one), None) is not None for one in (family, rest)
+            ):
+                return family, [rest]
+        # `map__int_P` says where one argument ends only beside the spelling
+        # it was made from. The longest that fits: a default adds to a name.
+        best: "tuple[str, list[str]]" = (held, [])
+        longest = 0
+        for one in re.finditer(r"(?<![\w.])([A-Za-z_]\w*)\s*<", bare):
+            family = one.group(1)
+            if not held.startswith(f"{family}__"):
+                continue
+            shut = F._closing_angle(bare, one.end() - 1)
+            if shut < 0:
+                continue
+            given = [each.strip() for each in F._split_template_arguments(bare[one.end(): shut])]
+            named = F._instantiated_name(family, given)
+            if (held == named or held.startswith(f"{named}_")) and len(named) > longest:
+                best, longest = (family, given), len(named)
+        return best
+    return held, []
+
+
+def _parameters_of_the_template(bare: str, head: int, F) -> "list[str]":
+    """The names in `template <typename T, typename C = deque<T> >` before a class."""
+
+    begins = bare.rfind("template", 0, head)
+    opened = bare.find("<", begins) if begins >= 0 else -1
+    shut = F._closing_angle(bare, opened) if 0 <= opened < head else -1
+    if shut < 0 or bare[shut + 1: head].strip():
+        return []
+    return [
+        one.partition("=")[0].split()[-1]
+        for one in F._split_template_arguments(bare[opened + 1: shut]) if one.partition("=")[0].strip()
+    ]
+
+
+def _given_to(name: str, bare: str, at: int) -> "str | None":
+    """What an `auto` of the name was made from, the nearest one above."""
+
+    nearest = None
+    for one in re.finditer(
+        rf"\bauto\b\s*(?:const\s*)?&{{0,2}}\s*(?:{re.escape(name)}|\[([\w\s,]*\b{re.escape(name)}\b[\w\s,]*)\])"
+        r"\s*(=(?!=)|:(?!:))\s*", bare[:at]
+    ):
+        nearest = one
+    if nearest is None:
+        return None
+    depth = 0
+    for index in range(nearest.end(), len(bare)):
+        letter = bare[index]
+        if letter in "([{":
+            depth += 1
+        elif letter in ")]}":
+            depth -= 1
+        if depth < 0 or letter in ";," and not depth:
+            given = f"({bare[nearest.end(): index].strip()})"
+            if nearest.group(2) == ":":
+                given = f"(*{given}.begin())"
+            if nearest.group(1) is None:
+                return given
+            # One of the names of a pair's two members.
+            listed = [one.strip() for one in nearest.group(1).split(",")]
+            return f"{given}.{('first', 'second')[listed.index(name)]}" if len(listed) == 2 else None
+    return None
+
+
+def _member_answers(held: str, name: str, called: bool, bare: str, F) -> "str | None":
+    """The type `name` has in the class `held`, a template not written out yet."""
+
+    family, given = _family_and_arguments(held, bare, F)
+    for head in F._heads_of(bare, family):
+        level = F._at_its_own_level(bare[head.end(): F._matching(bare, head.end() - 1) - 1])
+        ends = r"\s*\(" if called else r"\s*[;=\[{]"
+        declared = re.search(
+            rf"(?:(?<=[;{{}}:])|(?<=\A))\s*((?:[\w]|::|<[^;{{}}()]*>|[\s*&])+?)(?<!\w)"
+            rf"{re.escape(name)}{ends}", level,
+        )
+        if declared is None:
+            continue
+        spelled = " ".join(
+            word for word in declared.group(1).replace("&", " ").split()
+            if word not in ("const", "static", "inline", "virtual", "typename", "mutable")
+        )
+        if not re.search(r"[A-Za-z_]", spelled):
+            continue
+        aliased = re.search(rf"\btypedef\s+([^;{{}}]+?)\s+{re.escape(spelled)}\s*;", level)
+        if aliased is not None:
+            spelled = aliased.group(1)
+        names = _parameters_of_the_template(bare, head.start(), F)
+        named = dict(zip(names, given))
+        if any(one in names[len(given):] for one in re.findall(r"[A-Za-z_]\w*", spelled)):
+            return None
+        return re.sub(r"[A-Za-z_]\w*", lambda one: named.get(one.group(), one.group()), spelled)
+    return None
+
+
+def _reached(expression: str, text: str, bare: str, at: int, F) -> "str | None":
+    """What a chain names, read step by step through templates not written yet.
+
+    `li.front()` with `list<P> li`, `found->second` with an iterator.
+    """
+
+    spelled = expression.strip()
+    while spelled.startswith("(") and F._closing_paren(spelled, 0) == len(spelled) - 1:
+        spelled = spelled[1:-1].strip()
+    if spelled.startswith("*"):
+        held = _reached(spelled[1:], text, bare, at, F)
+        if held is None:
+            return None
+        if held.rstrip().endswith("*"):
+            return held.rstrip()[:-1].strip()
+        return _member_answers(held, "operator*", True, bare, F)
+    called = spelled.endswith(")")
+    chain = spelled
+    if called:
+        opened = F._opening_paren(spelled, len(spelled) - 1)
+        chain = spelled[: max(opened, 0)].rstrip()
+    elif spelled.endswith("]"):
+        depth, opened = 0, len(spelled) - 1
+        while opened >= 0:
+            depth += {"]": 1, "[": -1}.get(spelled[opened], 0)
+            if not depth:
+                break
+            opened -= 1
+        held = _reached(spelled[: max(opened, 0)], text, bare, at, F)
+        if held is None:
+            return None
+        if held.rstrip().endswith("*"):
+            return held.rstrip()[:-1].strip()
+        return _member_answers(held, "operator[]", True, bare, F)
+    step = re.search(r"(\.|->)\s*([A-Za-z_]\w*)$", chain)
+    if step is None:
+        read = F._deduced_type(spelled, text, at)
+        if read is not None and re.search(
+            rf"\b(?:typename|class)\s+{re.escape(F._class_named(read))}\b(?!\s*[:{{;])", bare
+        ):
+            # A template's parameter: another function's name, read for this.
+            read = None
+        if read is None and spelled.isidentifier():
+            given = _given_to(spelled, bare, at)
+            if given is not None and re.search(rf"(?<!\w){spelled}(?!\w)", given) is None:
+                read = _reached(given, text, bare, at, F)
+        return read
+    held = _reached(chain[: step.start()], text, bare, at, F)
+    if held is not None and step.group(1) == "->":
+        if held.rstrip().endswith("*"):
+            held = held.rstrip()[:-1].strip()
+        else:
+            held = _member_answers(held, "operator->", True, bare, F)
+            held = held and held.replace("*", "", 1).strip()
+    return held and _member_answers(held, step.group(2), called, bare, F)
+
+
 def _one_class_with_pointers(text: str, owner: str, members: "list[str]", F) -> str:
     built = any(F._has_a_constructor(text, head) for head in F._heads_of(text, owner))
     order: "list[str]" = []
@@ -201,6 +436,25 @@ def _one_class_with_pointers(text: str, owner: str, members: "list[str]", F) -> 
             )
         ) == 1
     }
+    # The one class of the program's own with a member of the name, wherever
+    # the program could mean no other: a pair's are the only ones it names of
+    # the classes that come with the headers.
+    theirs = F._classes_shipped()
+    shipped = [
+        (head.start(), F._matching(bare, head.end() - 1))
+        for head in F._CLASS_HEAD.finditer(bare)
+        if head.group(2) in theirs or head.group(2).startswith("__")
+    ]
+    nearly_alone = {
+        name for name in members
+        if name not in ("first", "second") and sum(
+            1 for head in F._CLASS_HEAD.finditer(bare)
+            if head.group(2) not in theirs and re.search(
+                rf"[\w>*&]\s*[\s*&]{name}\s*[;=,\[{{]",
+                F._at_its_own_level(bare[head.end(): F._matching(bare, head.end() - 1) - 1]),
+            )
+        ) == 1
+    }
     for used in re.finditer(rf"(?:\.|->)\s*({word})\b(?!\s*\()", bare):
         receiver = F._receiver_before(bare, used.start())
         if not receiver:
@@ -213,7 +467,27 @@ def _one_class_with_pointers(text: str, owner: str, members: "list[str]", F) -> 
         else:
             read = F._deduced_type(text[begins: used.start()].strip(), text, used.start())
             held = F._class_named((read or "").split("<")[0].replace("&", " "))
-            if read is None and used.group(1) in alone:
+            if held not in (owner, *inherits):
+                chain = text[begins: used.start()].strip()
+                if bare[used.start(): used.end()].lstrip().startswith("->"):
+                    chain = f"*({chain})"
+                read = _reached(chain, text, bare, used.start(), F)
+                held = "" if read is None else F._class_named(read.split("<")[0])
+            if read is None and used.group(1) in nearly_alone and not any(
+                begins < used.start() < ends for begins, ends in shipped
+            ):
+                held = owner
+            elif read is None and used.group(1) not in alone and not any(
+                begins < used.start() < ends for begins, ends in shipped
+            ):
+                raise F.CppTranslationError(
+                    "<c++>", F._line_of(text, used.start()),
+                    f"py2bin cannot read what `{text[begins: used.start()].strip()}` is, and "
+                    f"`{used.group(1)}` is a reference in {owner} and no reference in another class",
+                )
+            if held not in (owner, *inherits) and used.group(1) in alone:
+                # No other class has a member of the name, so whatever the
+                # receiver reads as, this is the one it reaches.
                 held = owner
         if held == owner or used.group(1) in inherits.get(held or "", ()) or receiver.strip() == "this" and held is None and used.group(1) in alone:
             edits.append((begins, used.end(), f"(*{text[begins: used.end()].strip()})"))
@@ -360,6 +634,10 @@ def _inside_a_method(text, bare, opened, shut, body, members, owner, F):
                 inside_plain[: one.start()],
             ) is None:
                 continue
+            if not one.group().startswith(",") and not _begins_a_declaration(
+                inside_plain, at, one.group()[-1], F
+            ):
+                continue
             opened = inside_plain.rfind("(", 0, at)
             shut = F._closing_paren(inside_plain, opened) if opened >= 0 else -1
             ends_at = (
@@ -376,13 +654,38 @@ def _inside_a_method(text, bare, opened, shut, body, members, owner, F):
     return edits
 
 
+_A_TYPE_IN_FRONT = re.compile(
+    r"\s*(?:(?:const|volatile|static|constexpr|struct|class|unsigned|signed|long|short)\s+)*"
+    r"[A-Za-z_][\w:]*(?:\s*<[^;{}]*>)?(?:\s*const\b)?[\s*&]+"
+)
+
+
+def _begins_a_declaration(plain: str, at: int, after: str, F) -> bool:
+    """Whether what stands in front of the name at `at` is its type.
+
+    `int &c = n;` and `[](int c)`, and not `v > c;` or `f(k * c)`.
+    """
+
+    start = max(plain.rfind(one, 0, at) for one in ";{}(")
+    head = plain[start + 1: at]
+    if start >= 0 and plain[start] == "(":
+        before = plain[:start].rstrip()
+        if before.endswith("]"):
+            head = F._split_template_arguments(head)[-1]
+        elif re.search(r"\bcatch$", before) is None and (
+            after == ")" or re.search(r"\b(?:for|if|while|switch)$", before) is None
+        ):
+            return False
+    return _A_TYPE_IN_FRONT.fullmatch(head) is not None
+
+
 def _no_statements(inside: str) -> str:
-    """With `return a;` and the like taken out, which declare nothing."""
+    """With `return` and the like marked: what follows declares nothing."""
 
     # As long as it was, so that a place in the one is that place in the other.
     return re.sub(
         r"\b(?:return|else|delete|throw|case|new|do|goto|co_return)\b",
-        lambda one: ";".ljust(len(one.group())), inside,
+        lambda one: (";" if one.group() in ("else", "do") else "+").ljust(len(one.group())), inside,
     )
 
 
@@ -676,16 +979,27 @@ def _the_one_chosen(text: str, F) -> str:
 # -- one thing said in other words ---------------------------------------------
 
 
-def _exchanged(text: str) -> str:
+def _exchanged(text: str, F) -> str:
     """`exchange(i, 50)` from `<utility>`, where the program has none itself."""
 
     if not re.search(r"(?<![\w.>])exchange\s*\(", text) or re.search(
         r"[\w>&*]\s+&?\s*exchange\s*\([^()]*\)\s*\{", text
     ):
         return text
+    # `exchange(o.p, nullptr)`: of a pointer, whose type the null has not.
+    emptied = ""
+    for found in reversed(list(re.finditer(r"(?<![\w.>])exchange\s*\(", bare := F._without_literals(text)))):
+        shut = F._closing_paren(bare, found.end() - 1)
+        given = F._split_arguments(text[found.end(): shut]) if shut > 0 else []
+        if len(given) == 2 and given[1].strip() == "nullptr":
+            text = f"{text[:found.start()]}__py2bin_let_go({given[0].strip()}){text[shut + 1:]}"
+            emptied = (
+                "template<typename __T> __T *__py2bin_let_go(__T *&__held) "
+                "{ __T *__was = __held; __held = 0; return __was; } "
+            )
     first = re.search(r"(?m)^", text).start()
     return (
-        f"{text[:first]}template<typename __T, typename __U> __T exchange(__T &__held, __U __now) "
+        f"{text[:first]}{emptied}template<typename __T, typename __U> __T exchange(__T &__held, __U __now) "
         f"{{ __T __was = __held; __held = __now; return __was; }}\n{text[first:]}"
     )
 

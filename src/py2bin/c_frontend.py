@@ -6409,7 +6409,10 @@ class Lowerer:
                 "first",
                 node.token,
             )
+        self.packed = None
         ctype, address = self.lvalue(node.operand)
+        if self.packed is not None:
+            return self.increment_bitfield(node, self.packed, address)
         if isinstance(ctype, ArrayType):
             self.error("an array cannot be incremented", node.token)
         address = self.stabilize(address)
@@ -7215,6 +7218,29 @@ class Lowerer:
             stored = self.assign_convert(
                 combined, held, node.token, "this compound assignment"
             )
+        return self.store_bitfield(stored, member, address)
+
+    def increment_bitfield(
+        self, node: IncDec, member: Member, address: IntExpression
+    ) -> Value:
+        """`++g.lo`, in the member's own bits and none of its neighbour's."""
+
+        address = self.stabilize(address)
+        before = self.load_bitfield(member, address)
+        old_slot = self.new_temp()
+        self.emit(Store(old_slot, before.expr))
+        old = Value(before.ctype, IntLoad(old_slot))
+        stepped = self.apply(
+            node.operator[0], old, Value(INT, IntConstant(1)), node.token
+        )
+        stored = self.assign_convert(stepped, member.ctype, node.token, "this increment")
+        after = self.store_bitfield(stored, member, address)
+        return after if node.prefix else old
+
+    def store_bitfield(
+        self, stored: IntExpression, member: Member, address: IntExpression
+    ) -> Value:
+        held = member.ctype
         mask = (1 << member.width) - 1
         bits = self.materialize(self.stored_bits(stored, held))
         unit = self.load(held, address).expr
@@ -9791,10 +9817,13 @@ class Lowerer:
         """
 
         offset = members[position].offset
+        size = size_of(members[position].ctype)
         combined: IntExpression = IntConstant(0)
         while position < len(members) and index < len(items):
             member = members[position]
-            if member.width is None or member.offset != offset:
+            if member.width is None or member.offset != offset or (
+                size_of(member.ctype) != size
+            ):
                 break
             if member.name.startswith(_UNNAMED_BITFIELD):
                 position += 1
@@ -10127,16 +10156,18 @@ class Lowerer:
         #: and wrote the whole unit over - `{1, 5, 17, 9}` into two bitfields
         #: between two ints stored 0 and 9 in the bitfields and nothing in
         #: the last int.
-        packed_at: "int | None" = None
+        packed_at: "tuple[int, int | None] | None" = None
         written_to = 0
         for position, member in enumerate(members):
             if member.name.startswith(_UNNAMED_BITFIELD):
                 # Padding: C gives it no value, so it takes none of the list.
                 continue
-            if member.width is not None and member.offset == packed_at:
+            unit = (member.offset, size_of(member.ctype))
+            if member.width is not None and unit == packed_at:
                 continue
             if index >= len(items):
                 break
+            written_before = written_to
             written_to = max(written_to, member.offset + (size_of(member.ctype) or 0))
             where = (
                 base
@@ -10150,9 +10181,21 @@ class Lowerer:
                 taken = self.packed_unit(
                     members, position, items, index, token, static
                 )
-                self.emit(HeapStore(where, taken[0], size_of(member.ctype)))
+                holds = taken[0]
+                if member.offset < written_before:
+                    # `char c; unsigned b : 5;` - the unit begins in bytes that
+                    # hold members written already, which stay as they are.
+                    holds = self.materialize(holds)
+                    if not static and written_to > written_before:
+                        self.emit_bytes(
+                            base, written_before, b"\0" * (written_to - written_before)
+                        )
+                    holds = _binary(
+                        "or", self.load(member.ctype, where).expr, holds
+                    )
+                self.emit(HeapStore(where, holds, size_of(member.ctype)))
                 index = taken[1]
-                packed_at = member.offset
+                packed_at = unit
                 continue
             packed_at = None
             self.aggregate_initializer(

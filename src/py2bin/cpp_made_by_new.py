@@ -314,6 +314,13 @@ class _Maker:
         held, a_class = self.read(value)
         if a_class:
             return self.object(value, held)
+        # One the constructor keeps hold of is the program's own, and not
+        # the copy of it this function is handed.
+        types = [held if one == index else "" for one in range(len(values))]
+        held = self.front._handed_by_reference(
+            values, types, self.unit.text, kind,
+            self.at if self.within is None else self.within,
+        )[index]
         return self.handing(self.declared(held), value)
 
     @staticmethod

@@ -171,6 +171,69 @@ def _closed_inside(code: str, start: int, end: int) -> "list[tuple[int, int]]":
     return found
 
 
+_AN_ELSE = re.compile(r"\s*(else)\b")
+
+
+def _closer_of(code: str, opened: int) -> int:
+    """Where the bracket opened at `opened` is closed, or the text's end."""
+
+    depth = 0
+    for one in _BRACKET.finditer(code, opened):
+        depth += 1 if one.group() in "([{" else -1
+        if depth == 0:
+            return one.start()
+    return len(code)
+
+
+def _the_if_of(code: str, other: int) -> "tuple[int, int]":
+    """The `if` an `else` at `other` belongs to: (its parenthesis, its start).
+
+    Read back over the one statement between them, whatever that is: a
+    block, a line, a loop with either, another `if` with an `else` of its
+    own. (-1, -1) where that is not to be read.
+    """
+
+    at = other
+    first = True
+    while True:
+        last = _back_to_text(code, at)
+        if last < 0:
+            return -1, -1
+        char = code[last]
+        if char in ")]}":
+            if char == "}" and not first:
+                # The end of the statement ahead of this one.
+                return -1, -1
+            opened = _opener_of(code, last)
+            if opened < 0:
+                return -1, -1
+            word = _word_before(code, opened)
+            starts = _back_to_text(code, opened) - len(word) + 1
+            if char == ")" and word in ("if", "constexpr"):
+                if word == "constexpr":
+                    starts = code.rfind("if", 0, starts)
+                return opened, starts
+            if char == "}" and word == "else":
+                _within, starts = _the_if_of(code, starts)
+                if starts < 0:
+                    return -1, -1
+                at, first = starts, False
+                continue
+            at, first = opened, False
+            continue
+        if char in "{:" or char == ";" and not first:
+            return -1, -1
+        word = _word_before(code, at)
+        if word == "else":
+            # `if (a) if (b) x; else y; else z;`
+            _within, starts = _the_if_of(code, last - 3)
+            if starts < 0:
+                return -1, -1
+            at, first = starts, False
+            continue
+        at, first = last - len(word) + 1 if word else last, False
+
+
 def regions(code: str, before: int):
     """What is in sight from `before`, nearest first.
 
@@ -229,6 +292,17 @@ def regions(code: str, before: int):
                 word = _word_before(code, opened)
                 if word in _CONTROLS:
                     yield _Region("head:" + word, opened + 1, shut, _closed_inside(code, opened + 1, shut))
+        other = _AN_ELSE.match(code, begun, edge)
+        while other is not None:
+            opened, starts = _the_if_of(code, other.start(1))
+            if opened < 0:
+                break
+            shut = _closer_of(code, opened)
+            yield _Region("head:if", opened + 1, shut, _closed_inside(code, opened + 1, shut))
+            # `if (a) ... else if (b) ... else`: the first one's as well.
+            ahead = _back_to_text(code, starts)
+            word = _word_before(code, starts)
+            other = _AN_ELSE.match(code, ahead - 3) if word == "else" else None
         yield block
         for one in heads:
             yield one
@@ -363,7 +437,9 @@ def _what_opens(code: str, brace: int):
                     return [], at, None
                 continue
             if word in ("else", "do"):
-                return [], last - len(word) + 1, None
+                # An `else` stays in what is read next: the heads of the
+                # `if` it belongs to are in sight as well.
+                return [], last + 1 if word == "else" else last - len(word) + 1, None
             result = _TRAILING_RESULT.search(code, max(0, at - 300), at)
             if result is not None:
                 at = result.start() + 1
@@ -506,8 +582,9 @@ def _in_region(code: str, region: _Region, name: str) -> "Seen | None":
     # A structured binding: declared, as what only its initialiser says.
     for one in re.finditer(r"\bauto\b\s*(?:const\b\s*)?&{0,2}\s*\[", flat):
         shut = code.find("]", region.start + one.end())
-        if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", code[region.start + one.end(): shut]):
-            return Seen("auto", at=region.start + one.end())
+        named = re.search(rf"(?<!\w){re.escape(name)}(?!\w)", code[region.start + one.end(): shut])
+        if named is not None:
+            return Seen("auto", at=region.start + one.end() + named.start())
     if region.kind == "parameters":
         start = 0
         depth = 0
@@ -621,3 +698,366 @@ def in_sight(name: str, code: str, before: int):
         if seen is not None:
             return seen, None
     return None, ended
+
+
+def _bodies_of(code: str, owner: str, F):
+    """(where the parameters open, where they close, the body's braces) of each
+    method of a class, written in it or outside."""
+
+    from .cpp_plainer import _where_the_body_opens
+    from .cpp_shapes import _members_of
+
+    opened = []
+    for head in F._heads_of(code, owner):
+        for begins, ends in _members_of(code, head.end(), F._matching(code, head.end() - 1) - 1, F):
+            paren = code.find("(", begins, ends)
+            if paren >= 0 and re.compile(r"\boperator\s*$").search(code, begins, paren):
+                paren = code.find("(", paren + 1, ends)
+            if paren >= 0:
+                opened.append(paren)
+    for method in re.finditer(
+        rf"(?<![\w>]){re.escape(owner)}\s*(?:<[^;{{}}()<>]*>\s*)?::\s*~?(?:operator\s*\(\s*\)|operator[^;{{}}()\w]+|\w+)\s*\(",
+        code,
+    ):
+        opened.append(method.end() - 1)
+    for paren in opened:
+        shut = F._closing_paren(code, paren)
+        body = _where_the_body_opens(code, shut + 1, F) if shut > 0 else -1
+        if body < 0 or ";" in code[shut: body]:
+            continue
+        yield paren, shut, body, F._matching(code, body)
+
+
+def names_reached(text: str, owner: str, F, but=None) -> "set[str]":
+    """The members and methods of a class and of what it is derived from.
+
+    Less what `but` answers of each class, where the class itself has it.
+    """
+
+    found: "set[str]" = set()
+    waiting, seen = [owner], set()
+    while waiting:
+        one = waiting.pop()
+        head = F._class_body_of(text, one)
+        if one in seen or head is None:
+            continue
+        seen.add(one)
+        without = (but(text, one) if but else set()) - found
+        found |= F._names_of_class(text, one) or {
+            name for name, _kind in F._members_declared(
+                text[head.end(): F._matching(text, head.end() - 1) - 1]
+            )
+        }
+        found -= without
+        waiting += [base.split("<")[0].strip() for base in F._bases_of(head)]
+    return found
+
+
+def _references_of(code: str, owner: str, F) -> "list[str]":
+    """The members of a class that are references."""
+
+    head = F._class_body_of(code, owner)
+    if head is None:
+        return []
+    inside = F._at_its_own_level(code[head.end(): F._matching(code, head.end() - 1) - 1])
+    return re.findall(r"[\w>*]\s*&\s*([A-Za-z_]\w*)\s*;", inside)
+
+
+def _where_a_parameter_is(
+    name: str, code: str, paren: int, shut: int, body: int, ends: int
+) -> "list[int]":
+    """Each place a method says the name of its parameter `name`."""
+
+    from .cpp_braced_members import entries
+
+    alone = re.compile(rf"(?<![\w.])(?<!->)(?<!::){name}\b(?!\s*::)")
+    given = re.compile(rf"[\w>*&\s]{name}\s*(?=[,=)\[])").search(code, paren, shut + 1)
+    if given is None:
+        return []
+    found = [given.start() + 1]
+    colon = re.compile(r"[^:{]*:(?!:)").match(code, shut + 1, body)
+    if colon is not None:
+        listed = entries(code, colon.end())
+        if listed is None:
+            return []
+        members = {one[0] for one in listed[0]}
+        found += [one.start() for one in alone.finditer(code, colon.end(), body) if one.start() not in members]
+    for use in alone.finditer(code, body, ends):
+        seen, _ended = in_sight(name, code, use.start())
+        if seen is not None and paren < seen.at < shut:
+            found.append(use.start())
+    return found
+
+
+#: The type's last word, with only space between it and the name.
+_A_WORD_AHEAD = re.compile(r"(\w+|(?<=\S)>)\s+$")
+
+
+def locals_apart(text: str, F, every: bool = False) -> str:
+    """A local that hides a member for part of a method, under its own name.
+
+        int sum(int n) { for (int width = 0; width < n; width++) n += width;
+                         return n + width; }
+
+    The last `width` is the member. Below, a name is one or the other for the
+    whole of a method; so where a method has both, the local is renamed in the
+    block it lasts for, by what each use of it refers to. With `every`, each
+    such local is, and a parameter called as a member that is a reference is.
+    """
+
+    code = F._without_literals(text)
+    shipped = F._classes_shipped()
+    places: "dict[int, str]" = {}
+    for owner in dict.fromkeys(name for name, *_rest in F._class_definitions(code)):
+        if owner in shipped or owner.startswith("__"):
+            continue
+        names = None
+        for paren, shut, body, ends in _bodies_of(code, owner, F):
+            if every:
+                for name in _references_of(code, owner, F):
+                    places.update(dict.fromkeys(
+                        _where_a_parameter_is(name, code, paren, shut, body, ends), name
+                    ))
+            words = set(re.findall(r"[A-Za-z_]\w*", code[body: ends]))
+            if names is None:
+                names = names_reached(code, owner, F)
+            for name in sorted(words & names):
+                if not any(
+                    one.group(1) not in _NOT_DECLARING for one in re.compile(
+                        rf"(\w+|>|[,\[])[\s*&]*(?<!\w){name}\b(?!\s*[.(]|\s*->)"
+                    ).finditer(code, body, ends)
+                ):
+                    continue
+                local: "list[int]" = []
+                declared: "set[int]" = set()
+                left: "list[int]" = []
+                for use in re.compile(rf"(?<![\w.])(?<!->)(?<!::){name}\b(?!\s*::)").finditer(code, body, ends):
+                    seen, _ended = in_sight(name, code, use.start())
+                    if seen is None or not body < seen.at < ends:
+                        if seen is None:
+                            left.append(use.start())
+                        continue
+                    local.append(use.start())
+                    # A capture filled where it is written is found by the
+                    # comma or bracket ahead of its name.
+                    said = re.compile(rf"[\s,\[&*]*{name}\b").match(code, seen.at)
+                    declared.add(said.end() - len(name) if said else seen.at)
+                left = [at for at in left if at not in declared]
+                # One that is declared and never used again.
+                unused = [
+                    at for at in left
+                    for before in [_A_WORD_AHEAD.search(code, max(body, at - 80), at)]
+                    if before is not None and before.group(1) not in _NOT_DECLARING
+                    and re.compile(rf"{name}\s*(?:[;:{{\[]|=(?!=))").match(code, at)
+                ]
+                if (local or unused) and (every or len(left) > len(unused)):
+                    places.update(dict.fromkeys([*local, *declared, *unused], name))
+    for at in sorted(places, reverse=True):
+        ends = at + len(places[at])
+        if code[at: ends] != places[at]:
+            raise F.CppTranslationError(
+                "<c++>", code.count("\n", 0, at) + 1,
+                f"`{places[at]}` is a member and a local here, and where the "
+                f"local is declared is not read; give one of them another name",
+            )
+        text = f"{text[:ends]}__in_block{text[ends:]}"
+    return text
+
+
+_NAMED_WITH_A_SCOPE = re.compile(
+    r"(?<![\w>:.])(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*(?<=::)\s*([A-Za-z_]\w*)(?!\w|\s*(?:::|<)|\s+[A-Za-z_])"
+    r"|(?<![\w>:.])::\s*([A-Za-z_]\w*)(?!\w|\s*(?:::|<)|\s+[A-Za-z_])"
+)
+
+
+def _function_around(code: str, at: int, F):
+    """(class or None, its parameters' parenthesis, where they close, the
+    body's braces) of the function `at` is in; None where it is in none."""
+
+    from .cpp_plainer import _where_the_body_opens
+
+    ended = None
+    for region in regions(code, at):
+        if isinstance(region, tuple):
+            ended = region
+    if ended is None or ended[0] != "function":
+        return None
+    paren = ended[1]
+    shut = _closer_of(code, paren)
+    body = _where_the_body_opens(code, shut + 1, F)
+    if body < 0:
+        return None
+    owner = F._class_holding(code, paren)
+    if owner is None:
+        written = re.search(
+            r"([A-Za-z_]\w*)\s*(?:<[^;{}()]*>\s*)?::\s*(?:~?[A-Za-z_]\w*|operator[^;{}()]*)\s*$",
+            code[max(0, paren - 300): paren],
+        )
+        owner = written.group(1) if written else None
+    return owner, paren, shut, body, _closer_of(code, body)
+
+
+#: What a lambda takes with it, and where its body opens.
+_A_LAMBDA = re.compile(
+    r"(?<![\w\])\s])\s*\[([^\[\];{}]*)\]\s*(?=[({])|\breturn\s*\[([^\[\];{}]*)\]\s*(?=[({])"
+)
+
+
+def locals_of_lambdas_apart(text: str, F) -> str:
+    """A local of a lambda's that hides what the lambda took with it.
+
+        [x](int y) { { int x = 9; y += x; } return y + x; }
+
+    Below, what is taken is a member of the lambda's own, and a name is one
+    or the other for the whole of its body; so the local is renamed.
+    """
+
+    from .cpp_plainer import _where_the_body_opens
+
+    code = F._without_literals(text)
+    places: "dict[int, str]" = {}
+    for one in _A_LAMBDA.finditer(code):
+        took = one.group(1) if one.group(1) is not None else one.group(2)
+        if not took.strip():
+            continue
+        body = one.end()
+        if code[body] == "(":
+            body = _where_the_body_opens(code, _closer_of(code, body) + 1, F)
+            if body < 0 or ";" in code[_closer_of(code, one.end()): body]:
+                continue
+        ends = _closer_of(code, body)
+        words = set(re.findall(r"[A-Za-z_]\w*", code[body: ends]))
+        if not re.match(r"\s*(?:=|&\s*(?:,|$))", took):
+            words &= set(re.findall(r"[A-Za-z_]\w*", took))
+        for name in sorted(words - _NOT_DECLARING):
+            if not re.compile(
+                rf"(?:[\w>][\s*&]*(?<!\w)|\bauto\b[\s&]*\[[^\]]*(?<!\w)){name}\s*[=;:,({{\[\])]"
+            ).search(code, body, ends):
+                continue
+            inner: "set[int]" = set()
+            taken: "set[int]" = set()
+            for use in re.compile(rf"(?<![\w.])(?<!->)(?<!::){name}\b(?!\s*::)").finditer(code, body, ends):
+                seen, _ended = in_sight(name, code, use.start())
+                if seen is None:
+                    continue
+                if body < seen.at < ends:
+                    inner |= {seen.at, use.start()}
+                elif seen.at < one.end():
+                    taken.add(use.start())
+            # Where a local is declared, the name still reads as the outer.
+            if taken - inner:
+                places.update(dict.fromkeys(inner, name))
+    for at in sorted(places, reverse=True):
+        ends = at + len(places[at])
+        text = f"{text[:ends]}__in_lambda{text[ends:]}"
+    return text
+
+
+def _end_of_the_block(code: str, at: int) -> int:
+    """Where the block that holds `at` ends."""
+
+    depth = 0
+    for one in _BRACKET.finditer(code, at):
+        depth += 1 if one.group() in "([{" else -1
+        if depth < 0:
+            return one.start()
+    return len(code)
+
+
+def meant_from_outside(text: str, F) -> str:
+    """`::count` where something nearer is called `count` as well.
+
+        int count = 7;
+        int f(int count) { ::count += count; return count; }
+
+    The `::` is taken off below, and so is `red::` of a namespace, and what
+    is left would mean the nearer one. So a local or a parameter that hides
+    what is named so is given a name of its own; and where it is a member
+    that does, the file's variable is.
+    """
+
+    code = F._without_literals(text)
+    scopes = set(re.findall(r"\bnamespace\s+([A-Za-z_]\w*)", code)) - {"std"}
+    places: "dict[int, tuple[str, str]]" = {}
+    outside: "set[str]" = set()
+    level = None
+    for use in _NAMED_WITH_A_SCOPE.finditer(code):
+        name = use.group(1) or use.group(2)
+        ahead = re.findall(r"[A-Za-z_]\w*", use.group()[: -len(name)])
+        if ahead and ahead[-1] not in scopes:
+            continue
+        at = use.end() - len(name)
+        seen, _ended = in_sight(name, code, at)
+        around = _function_around(code, at, F)
+        if around is None:
+            continue
+        owner, paren, shut, body, ends = around
+        if seen is not None and paren < seen.at < ends:
+            alone = re.compile(rf"(?<![\w.])(?<!->)(?<!::){name}\b(?!\s*::)")
+            if seen.at < shut:
+                hiding = _where_a_parameter_is(name, code, paren, shut, body, ends)
+            else:
+                hiding = [seen.at]
+                #: From a `using red::level;` on, a bare one is that.
+                brought = [
+                    (one.end(), _end_of_the_block(code, one.end()))
+                    for one in re.compile(
+                        rf"\busing\s+[\w\s:]*::\s*{name}\s*;"
+                    ).finditer(code, body, ends)
+                ]
+                for one in alone.finditer(code, body, ends):
+                    if any(
+                        seen.at < begins < one.start() < shuts for begins, shuts in brought
+                    ):
+                        continue
+                    other, _ended = in_sight(name, code, one.start())
+                    if other is not None and other.at == seen.at:
+                        hiding.append(one.start())
+            hiding = [one for one in hiding if not re.search(r"::\s*$", code[max(0, one - 20): one])]
+            if not hiding:
+                raise F.CppTranslationError(
+                    "<c++>", 0,
+                    f"`{use.group().strip()}` is hidden by a `{name}` nearer to it, and "
+                    f"py2bin cannot tell the two apart here; give one of them "
+                    f"another name",
+                )
+            places.update(dict.fromkeys(hiding, (name, "__in_block")))
+        elif not ahead and owner is not None and name in names_reached(code, owner, F):
+            if level is None:
+                level = file_level(code)
+            if at_file_level(name, code, level, at) is not None:
+                outside.add(name)
+    for name in outside:
+        if re.search(rf"^[ \t]*#[^\n]*\b{name}\b", code, re.M):
+            raise F.CppTranslationError(
+                "<c++>", 0,
+                f"`::{name}` is the file's where a member is called {name} as "
+                f"well, and a directive names it too; give one of them another name",
+            )
+        for one in re.finditer(rf"(?<![\w.])(?<!->){name}(?!\w|\s*::)", code):
+            at = one.start()
+            if at in places:
+                continue
+            qualified = re.search(r"([\w>]?)\s*::\s*$", code[max(0, at - 40): at])
+            if qualified is not None and qualified.group(1):
+                continue
+            if qualified is None:
+                seen, _ended = in_sight(name, code, at)
+                owner = F._class_holding(code, at)
+                around = _function_around(code, at, F)
+                if seen is not None and around is not None:
+                    continue
+                if around is not None:
+                    if around[1] < at < around[2] and re.match(r"\s*(?:[,)=\[])", code[at + len(name):]) and re.search(r"[\w>*&]\s*$", code[max(0, at - 20): at]):
+                        continue
+                    owner = around[0]
+                if owner is not None and name in names_reached(code, owner, F):
+                    continue
+                if around is None and level[at: at + len(name)] != name:
+                    continue
+            places[at] = (name, "__of_the_file")
+    for at in sorted(places, reverse=True):
+        name, added = places[at]
+        ends = at + len(name)
+        text = f"{text[:ends]}{added}{text[ends:]}"
+    return text

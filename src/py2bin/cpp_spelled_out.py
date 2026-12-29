@@ -549,6 +549,8 @@ class _Braces:
                 # What an argument is where none is given.
                 taken = _parameters(spelled)[-1]
                 read = _A_DECLARATION.fullmatch(taken.strip())
+                if read and not inside.strip() and _type_parts(self.known(read.group(1)))[0] in self.classes:
+                    return None  # `const Opt &o = {}` is read as it stands
                 made = self.spell(read.group(1), inside.strip()) if read else None
                 return None if made is None else (index, shut + 1, made)
             read = _A_DECLARATION.fullmatch(spelled)
@@ -618,8 +620,24 @@ class _Braces:
                 return len(named), shut + 1, ""
             if plain in ("string",) or _type_parts(plain)[0] == "function":
                 return None
+            if self.a_member(index):
+                # `Trace a{"a"};` in a class: in parentheses it is a method.
+                if "{" not in inside:
+                    return None
+                return len(named), shut + 1, f"{{{kept[1:-1]}}}"
             return len(named), shut + 1, kept
         return index, shut + 1, kept
+
+    def a_member(self, at: int) -> bool:
+        """Whether what stands at `at` is written in a class and in no method."""
+
+        code, depth = self.F._without_literals(self.text[:at]), 0
+        for index in range(len(code) - 1, -1, -1):
+            depth += (code[index] == "}") - (code[index] == "{")
+            if depth < 0:
+                since = max(code.rfind(one, 0, index) for one in ";{}") + 1
+                return re.search(r"\b(?:class|struct)\s+\w[^()]*$", code[since:index]) is not None
+        return False
 
     def rows_declared(self, plain: str, inside: str, within: "list[str]", index: int, shut: int):
         """`T name[2][2] = {...}`: a value in braces is a row and not an element.

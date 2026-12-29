@@ -26,19 +26,19 @@ _HOW_IT_IS = """    virtual int __failed() const { return 0; }
     bool eof() const { return false; }
     void clear() { __no_longer_failed(); }
     explicit operator bool() const { return __failed() == 0; }
-    int operator!() const { return __failed() != 0; }
+    bool operator!() const { return __failed() != 0; }
 """
 
 #: Where a class is both sides, the names both have.
-_OF_BOTH = """    int good() { return istream::good(); }
-    int fail() { return istream::fail(); }
-    int bad() { return istream::bad(); }
-    int eof() { return istream::eof(); }
+_OF_BOTH = """    bool good() { return istream::good(); }
+    bool fail() { return istream::fail(); }
+    bool bad() { return istream::bad(); }
+    bool eof() { return istream::eof(); }
     void clear() { istream::clear(); }
     int __failed() const { return __fail != 0; }
     void __no_longer_failed() { istream::clear(); }
     explicit operator bool() { return __fail == 0; }
-    int operator!() { return __fail != 0; }
+    bool operator!() { return __fail != 0; }
     int flags() { return ostream::flags(); }
     int flags(int __f) { istream::flags(__f); return ostream::flags(__f); }
     int setf(int __f) { istream::setf(__f); return ostream::setf(__f); }
@@ -109,8 +109,8 @@ def _of_files(text: str, F) -> str:
     writing = _once(writing, "class ofstream {", "class ofstream : public ostream {")
     writing = _once(writing, F._writes("ofstream"), "")
     writing = _once(
-        writing, "    int eof() { return 0; }\n",
-        "    int eof() { return 0; }\n    int __failed() const { return __fail != 0; }\n"
+        writing, "    bool eof() { return 0; }\n",
+        "    bool eof() { return 0; }\n    int __failed() const { return __fail != 0; }\n"
         "    void __no_longer_failed() { __fail = 0; }\n",
     )
     walked = walked.replace("ifstream", "istream")
