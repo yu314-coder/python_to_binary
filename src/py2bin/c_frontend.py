@@ -5251,16 +5251,16 @@ def _read_as_it_runs(literal: "StringLiteral", given: int, answered: bool) -> bo
         at = data.find(b"%", found.end())
         if letter == b"%":
             continue
-        if letter not in b"diuxXocspfFeEgG" or length == b"L":
+        if letter not in b"diuxXocspfFeEgGaA" or length == b"L":
             return False
         if length == b"l" and letter in b"sc":
             return False
         taken += 1 + (width == b"*") + (precision == b"*")
-        floating = letter in b"fFeEgG"
+        floating = letter in b"fFeEgGaA"
         if floating and precision and precision != b"*" and int(precision) > 120:
             return False
         if (
-            letter in b"op"
+            letter in b"opaA"
             or b"#" in flags
             or length in (b"j", b"t")
             or (precision is not None and not floating)

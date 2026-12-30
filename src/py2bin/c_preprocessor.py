@@ -5115,18 +5115,57 @@ static int __py2bin_vformat(char *__py2bin_to, size_t __cap, const char *__f, va
         else if (__conv == 102 || __conv == 70 || __conv == 101 || __conv == 69 || __conv == 103 || __conv == 71 || __conv == 97 || __conv == 65) {
             double __d = va_arg(__ap, double);
             char __num[480]; int __from = 0; int __finite;
+            unsigned long long __bits = *(unsigned long long *)&__d;
+            int __power = (int)((__bits >> 52) & 2047);
+            if ((__conv == 97 || __conv == 65) && __power != 2047) {
+                /* The bits themselves: 0x1.8p+1. */
+                unsigned long long __m = __bits & 4503599627370495ULL;
+                int __letters = __conv == 97 ? 87 : 55; int __digits = 13; int __ten = 1;
+                if (__bits >> 63) { __lead[0] = 45; __llen = 1; }
+                else if (__plus) { __lead[0] = 43; __llen = 1; } else if (__space) { __lead[0] = 32; __llen = 1; }
+                __lead[__llen] = 48; __lead[__llen + 1] = (char)(__conv + 23); __llen = __llen + 2;
+                if (__power != 0) { __m = __m | 4503599627370496ULL; __power = __power - 1023; }
+                else if (__m != 0) {
+                    __power = -1022;
+                    while (!(__m & 4503599627370496ULL)) { __m = __m << 1; __power = __power - 1; }
+                }
+                if (__prec >= 0 && __prec < 13) {
+                    int __cut = (13 - __prec) * 4;
+                    unsigned long long __rest = __m & ((1ULL << __cut) - 1);
+                    unsigned long long __half = 1ULL << (__cut - 1);
+                    __m = __m >> __cut;
+                    if (__rest > __half || (__rest == __half && (__m & 1))) { __m = __m + 1; }
+                    __digits = __prec;
+                } else if (__prec < 0) {
+                    while (__digits > 0 && (__m & 15) == 0) { __m = __m >> 4; __digits = __digits - 1; }
+                }
+                __body[0] = (char)(48 + (int)(__m >> (__digits * 4))); __blen = 1;
+                if (__digits > 0 || __prec > 0) { __body[1] = 46; __blen = 2; }
+                while (__digits > 0) {
+                    int __h;
+                    __digits = __digits - 1; __h = (int)((__m >> (__digits * 4)) & 15);
+                    __body[__blen] = (char)(__h < 10 ? 48 + __h : __letters + __h); __blen = __blen + 1;
+                }
+                while (__prec > 13 && __blen < 400) { __body[__blen] = 48; __blen = __blen + 1; __prec = __prec - 1; }
+                __body[__blen] = (char)(__conv + 15); __body[__blen + 1] = __power < 0 ? 45 : 43; __blen = __blen + 2;
+                if (__power < 0) { __power = -__power; }
+                while (__ten * 10 <= __power) { __ten = __ten * 10; }
+                while (__ten > 0) { __body[__blen] = (char)(48 + __power / __ten % 10); __blen = __blen + 1; __ten = __ten / 10; }
+                if (__zero && !__left && __width > __blen + __llen) { __zeros = __width - __blen - __llen; }
+            } else {
             if (__prec < 0) { __prec = 6; }
             if (__prec > 300) { __prec = 300; }
             if (__conv == 102 || __conv == 70) { snprintf(__num, 480, "%.*f", __prec, __d); }
             else if (__conv == 101) { snprintf(__num, 480, "%.*e", __prec, __d); }
             else if (__conv == 69) { snprintf(__num, 480, "%.*E", __prec, __d); }
-            else if (__conv == 71) { snprintf(__num, 480, "%.*G", __prec, __d); }
+            else if (__conv == 71 || __conv == 65) { snprintf(__num, 480, "%.*G", __prec, __d); }
             else { snprintf(__num, 480, "%.*g", __prec, __d); }
             if (__num[0] == 45) { __lead[0] = 45; __llen = 1; __from = 1; }
             else if (__plus) { __lead[0] = 43; __llen = 1; } else if (__space) { __lead[0] = 32; __llen = 1; }
             while (__num[__from]) { __body[__blen] = __num[__from]; __blen = __blen + 1; __from = __from + 1; }
             __finite = __blen > 0 && __body[0] >= 48 && __body[0] <= 57;
             if (__zero && !__left && __finite && __width > __blen + __llen) { __zeros = __width - __blen - __llen; }
+            }
         }
         else { __py2bin_fmt_put(__py2bin_to, __cap, &__n, 37); __py2bin_fmt_put(__py2bin_to, __cap, &__n, __conv); continue; }
         __pad = __width - __llen - __zeros - __blen;

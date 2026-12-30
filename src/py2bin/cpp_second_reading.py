@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 
+from .cpp_aggregates import with_defaults
 from .cpp_composed import composed
 from .cpp_constant_values import Reader
 from .cpp_owners import owners_of_bases
@@ -43,6 +44,7 @@ _A_STATIC_TEMPLATE = re.compile(
 
 def rewritten(text: str, frontend) -> str:
     text = joined_as_text(text, frontend)
+    text = with_defaults(text, frontend)
     text = in_constructors(placed(text, frontend), frontend)
     text = uses_said_plainly(text, frontend)
     text = reshaped(text, frontend)

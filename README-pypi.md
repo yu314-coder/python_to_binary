@@ -141,9 +141,9 @@ program.
 - Compiled Python functions make no frames of their own, so debuggers cannot
   step into them and a traceback does not show your source lines.
 - There is no linker: object files and static libraries cannot be used.
-- Some C++ is refused with a message, such as an `operator=` that is a template,
-  copying a `pair` or `tuple` that holds references, and two function templates
-  that differ only in a `const` parameter.
+- Some C++ is refused with a message, such as a struct without a
+  constructor that holds both a reference and a member whose copy constructor
+  does something visible.
 - `freopen` and `tmpfile` are not provided.
 - A compiled Linux program uses the Python installed on that machine; use
   `freeze` on Linux to carry one.

@@ -513,7 +513,9 @@ class _Braces:
             self.at = index
             change = None
             before = bare[:index].rstrip()[-400:]
-            if before[-1:] in ("(", ",", "=") or re.search(r"\w$|>$|\]$", before):
+            if _A_DERIVED_CLASS.search(before) is None and (
+                before[-1:] in ("(", ",", "=") or re.search(r"\w$|>$|\]$", before)
+            ):
                 try:
                     shut = F._matching(bare, index) - 1
                 except ValueError:
@@ -902,6 +904,8 @@ class _Braces:
         )
 
 
+#: `struct Sub : Item`, whose brace opens a body and not a value of `Item`.
+_A_DERIVED_CLASS = re.compile(r"\b(?:class|struct)\s+[A-Za-z_]\w*\s*(?:final\s*)?:(?!:)[^;{}()=]*$")
 _STEP = re.compile(r"\s*(\.|->)?\s*(?:([A-Za-z_]\w*)|(\[[^\[\]]*\]))")
 
 _A_DECLARATION = re.compile(
