@@ -254,7 +254,7 @@ def made_there(text: str, frontend) -> str:
         ends = _end_of_the_block(code, found.end())
         after = code[found.end(): ends]
         copied = list(re.finditer(
-            rf"{kind}__(?:new_copy|new__1__{kind}|new)\(\(?&\(?{name}\)*", after
+            rf"(?<!\w){kind}__(?:new_copy|new__1__{kind}|new)\(\(?&\(?{name}\)*", after
         ))
         gone = list(re.finditer(rf"{kind}__dtor\(&{name}\);", after))
         if len(copied) != 1 or len(re.findall(rf"(?<!\w){name}(?!\w)", after)) != 1 + len(gone):

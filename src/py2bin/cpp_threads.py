@@ -23,6 +23,8 @@ from . import cpp_frontend as front
 
 #: What the function a thread starts at is called, and a number.
 ENTRY = "__py2bin_thread_run_"
+#: What one says when it has run, for what was kept for it alone.
+OVER = "__py2bin_thread_over"
 #: What <thread> calls the function that starts one and answers it.
 MADE = "__py2bin_thread_made"
 
@@ -337,7 +339,7 @@ def _written_for(
     passing = [hold(f"a{index}", one) for index, one in enumerate(bound)]
     if not held:
         made.append(
-            f"static long {entry}(void *__py2bin_given) {{ {called}(); return 0; }}"
+            f"static long {entry}(void *__py2bin_given) {{ {called}(); {OVER}(); return 0; }}"
         )
         return entry, "0"
 
@@ -377,7 +379,7 @@ def _written_for(
         f"{pack} *__py2bin_a = new {pack}({names}); return (void *)__py2bin_a; }}\n"
         f"static long {entry}(void *__py2bin_given) {{ "
         f"{pack} *__py2bin_a = ({pack} *)__py2bin_given; {reading} "
-        f"{called}({', '.join(passing)}); delete __py2bin_a; return 0; }}"
+        f"{called}({', '.join(passing)}); delete __py2bin_a; {OVER}(); return 0; }}"
     )
     # A lambda written where the thread is started has nobody else to be for.
     values = [

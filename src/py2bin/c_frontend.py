@@ -917,6 +917,10 @@ _IN_PLACE = "__py2bin_in_place_"
 #: built from according to what that was.
 _HANDED_ON = _HANDED_BY_VALUE + "__args"
 
+#: One by reference that is only handed on: a pack of py2bin's own, or one
+#: the program has in nothing but `std::forward`.
+_FORWARDED = ("__args_", "__forwarded_")
+
 #: And one that is only read, which C++ takes as a `const T &`: written by
 #: value there, so that a number stays one, and never an object of the
 #: function's own either.
@@ -2018,7 +2022,7 @@ class TranslationUnit:
         default_factory=dict
     )
     #: Function -> which argument may be taken from, and the one that takes.
-    taking: "dict[str, tuple[int, str]]" = dataclasses.field(default_factory=dict)
+    taking: "dict[str, list[tuple[tuple[int, ...], int | None, str]]]" = dataclasses.field(default_factory=dict)
     #: Copying function -> the struct it copies, and whether it builds one.
     copiers: "dict[str, tuple[str, bool]]" = dataclasses.field(default_factory=dict)
     #: Functions named somewhere in the form `_ALL_IN_PLACE` ends the name of.
@@ -2187,7 +2191,7 @@ class Parser:
         self.builds: "dict[str, str]" = {}
         #: Struct tag -> what moves one, and what takes where another copies.
         self.moves: "dict[str, tuple[str, str, bool, str]]" = {}
-        self.taking: "dict[str, tuple[int, str]]" = {}
+        self.taking: "dict[str, list[tuple[tuple[int, ...], int | None, str]]]" = {}
         #: Shared libraries the program named, and which symbols each claims.
         self.libraries: "list[tuple[str, frozenset[str]]]" = []
         #: Where each symbol taken from one of them comes from.
@@ -3770,8 +3774,12 @@ class Parser:
             if self.token.kind == "identifier" and self.token.value == _TAKING_MARKER:
                 self.index += 1
                 named = str(self.identifier().value)
-                place = int(str(self.identifier().value)[2:])
-                self.taking[named] = (place, str(self.identifier().value))
+                places, _mark, ahead = str(self.identifier().value)[2:].partition("z")
+                self.taking.setdefault(named, []).append((
+                    tuple(int(one) for one in places.split("_")),
+                    int(ahead) if ahead else None,
+                    str(self.identifier().value),
+                ))
                 self.take(";")
                 continue
             if self.accept("extern"):
@@ -6927,6 +6935,9 @@ class Lowerer:
                 return self.takes_from(node.operand)
             elif isinstance(node, Identifier):
                 held = self.lookup(node.name)
+                if held is not None and isinstance(held.ctype, StructType):
+                    # The object itself, where a reference to it goes.
+                    return self.takes_from(node)
                 return held is not None and (
                     held.taken or held.handed_on in ("m", "t")
                 )
@@ -6973,9 +6984,18 @@ class Lowerer:
         """
 
         beside = self.unit.taking.get(node.name)
-        if beside is not None and beside[0] < len(node.arguments):
-            if self.taken(node.arguments[beside[0]]):
-                return Call(node.token, beside[1], node.arguments)
+        if beside is not None:
+            # The one that takes the most of what may be taken.
+            for places, ahead, named in sorted(
+                beside, key=lambda one: len(one[0]), reverse=True
+            ):
+                if max(places) < len(node.arguments) and all(
+                    self.taken(node.arguments[place]) for place in places
+                ):
+                    given = list(node.arguments)
+                    if ahead is not None:
+                        given.insert(ahead, IntLiteral(node.token, 0, INT))
+                    return Call(node.token, named, given)
             return node
         copier = self.unit.copiers.get(node.name)
         if copier is None or len(node.arguments) != 2:
@@ -7053,6 +7073,11 @@ class Lowerer:
                 name.startswith((_HANDED_ON, _HANDED_TO_READ))
                 or self.a_temporary(argument)
             )
+            # By reference, and what may be taken from still may be there.
+            or name.startswith(_FORWARDED)
+            and isinstance(ctype, PointerType)
+            and isinstance(ctype.target, StructType)
+            and self.taken(argument)
         ]
         if not places:
             return function
@@ -7066,6 +7091,8 @@ class Lowerer:
     def handed_as(self, name: str, argument: Node) -> str:
         """How a parameter in place was handed over, where it is handed on."""
 
+        if name.startswith(_FORWARDED):
+            return "t" if self.a_temporary(argument) else "m"
         if name.startswith(_HANDED_TO_READ):
             return "l"
         if not name.startswith(_HANDED_ON):
@@ -7086,7 +7113,7 @@ class Lowerer:
             index = place.rstrip("lmt")
             held = self.lookup(function.parameters[int(index)][1])
             assert held is not None
-            held.in_place = True
+            held.in_place = not function.parameters[int(index)][1].startswith(_FORWARDED)
             held.handed_on = place[len(index):]
 
     def already_in_place(self, node: Call) -> bool:
@@ -8567,6 +8594,8 @@ class Lowerer:
                 continue
             bound = self.bound_reference(argument, parameter_type)
             if bound is not None:
+                if self.handed_to_take(name, parameter_type, argument):
+                    bound = IntBinary("add", bound, IntConstant(1))
                 prepared.append(bound)
                 continue
             unwrapped = self.header_scalar(argument, parameter_type)

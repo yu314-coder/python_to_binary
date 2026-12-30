@@ -1080,8 +1080,23 @@ def _before_the_first_use(text: str, name: str, F) -> int:
     return last if not re.match(r"\s*;", bare[last:]) else bare.index(";", last) + 1
 
 
+def _made_only_sometimes(ahead: str) -> bool:
+    """Whether what follows this much of a statement may not be reached.
+
+    `b ? new A("x") : new A(s + "y")` makes one of the two, and made in front
+    of the statement both were.
+    """
+
+    return re.search(r"\?|&&|\|\|", ahead) is not None or re.match(
+        r"\s*(?:if|else|for|while|do|switch|case|default)\b", ahead
+    ) is not None
+
+
 def _news_apart(text: str, F) -> str:
-    """`new A(new B(4))` with the inner one made first, and named."""
+    """`new A(new B(4))` with the inner one made first, and named.
+
+    Not one that is an arm of a conditional, or right of an `&&`.
+    """
 
     at = 0
     while True:
@@ -1101,7 +1116,7 @@ def _news_apart(text: str, F) -> str:
         if shut < 0 or outer is None:
             continue
         begins = F._statement_holding(bare, found.start())
-        if begins is None:
+        if begins is None or _made_only_sometimes(bare[begins: found.start()]):
             continue
         name = f"__py2bin_inner_{found.start()}"
         text = (

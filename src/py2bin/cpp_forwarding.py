@@ -117,11 +117,62 @@ def _given_as(F, value: str, text: str, at: int) -> str:
     return "r"
 
 
+#: What begins the name of a pack that is only ever forwarded. The C stage
+#: hands each of these on as it was handed over - see `Lowerer.built_in_place`.
+_ONLY_FORWARDED = "__forwarded_"
+
+
+def _packs_named(text: str, F) -> str:
+    """`A &&...a`, used in nothing but `forward<A>(a)...`, named as that."""
+
+    bare = F._without_literals(text)
+    edits: "list[tuple[int, int, str]]" = []
+    for clause in _A_TEMPLATE.finditer(bare):
+        begins = _angles_after(bare, clause.end() - 1)
+        if begins < 0:
+            continue
+        head = re.compile(r"[^;{}()=]*?([A-Za-z_]\w*)\s*(\()").match(bare, begins)
+        if head is None:
+            continue
+        shut = F._closing_paren(bare, head.start(2))
+        pack = re.search(
+            r"\b([A-Za-z_]\w*)\s*&&\s*\.\.\.\s*([A-Za-z_]\w*)\s*$", bare[head.end(): max(shut, 0)]
+        )
+        if pack is None or not re.search(
+            rf"\b(?:typename|class)\s*\.\.\.\s*{pack.group(1)}\b", bare[clause.end(): begins]
+        ):
+            continue
+        name = pack.group(2)
+        opens = re.compile(r"[^;{}]*(\{)").match(bare, shut + 1)
+        if opens is None or name.startswith("__"):
+            continue
+        try:
+            end = F._matching(bare, opens.start(1))
+        except ValueError:
+            continue
+        body = bare[shut: end]
+        uses = [
+            one.start() for one in re.finditer(
+                # Not `: a(forward<A>(a)...)`, whose first is a member.
+                rf"(?<![\w.]){re.escape(name)}\b(?!\s*[({{])", body
+            )
+        ]
+        handed = list(_handed_on(name).finditer(body))
+        if not handed or len(uses) != len(handed):
+            continue
+        for at in [head.end() + pack.start(2), *(shut + one for one in uses)]:
+            edits.append((at, at + len(name), _ONLY_FORWARDED + name))
+    for start, end, fresh in sorted(set(edits), reverse=True):
+        text = text[:start] + fresh + text[end:]
+    return text
+
+
 def told_apart(text: str, F) -> str:
     """The text with a copy of each forwarding template for each way it is called."""
 
     if re.search(r"\bforward\s*<", text) is None:
         return text
+    text = _packs_named(text, F)
     written: "set[str]" = set()
     at = 0
     while True:
