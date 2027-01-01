@@ -982,12 +982,13 @@ def _the_one_chosen(text: str, F) -> str:
 def _exchanged(text: str, F) -> str:
     """`exchange(i, 50)` from `<utility>`, where the program has none itself."""
 
-    if not re.search(r"(?<![\w.>])exchange\s*\(", text) or re.search(
-        r"[\w>&*]\s+&?\s*exchange\s*\([^()]*\)\s*\{", text
+    if not re.search(r"(?<![\w.>])exchange\s*\(", text) or any(
+        F._of_no_class(text, one.end())
+        for one in re.finditer(r"[\w>&*]\s+&?\s*exchange\s*\([^()]*\)\s*\{", text)
     ):
         return text
     # `exchange(o.p, nullptr)`: of a pointer, whose type the null has not.
-    emptied = ""
+    emptied = started = ""
     for found in reversed(list(re.finditer(r"(?<![\w.>])exchange\s*\(", bare := F._without_literals(text)))):
         shut = F._closing_paren(bare, found.end() - 1)
         given = F._split_arguments(text[found.end(): shut]) if shut > 0 else []
@@ -997,6 +998,13 @@ def _exchanged(text: str, F) -> str:
                 "template<typename __T> __T *__py2bin_let_go(__T *&__held) "
                 "{ __T *__was = __held; __held = 0; return __was; } "
             )
+        elif len(given) == 2 and re.fullmatch(r"\{\s*\}", given[1].strip()):
+            text = f"{text[:found.start()]}__py2bin_emptied({given[0].strip()}){text[shut + 1:]}"
+            started = (
+                "template<typename __T> __T __py2bin_emptied(__T &__held) "
+                "{ __T __was = __held; __held = __T(); return __was; } "
+            )
+    emptied += started
     first = re.search(r"(?m)^", text).start()
     return (
         f"{text[:first]}{emptied}template<typename __T, typename __U> __T exchange(__T &__held, __U __now) "
@@ -1371,6 +1379,8 @@ def _parameters_as_casts(text: str, F) -> str:
         for one in re.compile(rf"(?<![\w.>:~])({'|'.join(map(re.escape, names))})\s*(\()").finditer(bare, opens, ends):
             shut = F._closing_paren(bare, one.start(2))
             inside = text[one.end(): shut].strip()
+            if inside.endswith("...") or "__" in inside:
+                continue  # in py2bin's own headers, of a class as much as a number
             if shut < 0 or not inside or len(F._split_arguments(inside)) != 1 or re.search(
                 r"\bnew\s*$|\boperator\s*$", bare[: one.start()][-20:]
             ) or F._ends_with_a_place(bare[: one.start()].rstrip()):

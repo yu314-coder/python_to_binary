@@ -66,6 +66,14 @@ _FILLED_THEN_TESTED = re.compile(
     r"\s*(if \(__py2bin_thrown\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})\s*\4\s*\}\s*;"
 )
 
+#: The same with the call ahead of the array: `T *call = fill(here, 2);
+#: if (thrown) { leave } T a[2] = {call};`
+_FILLED_AND_TESTED_AHEAD = re.compile(
+    r"(?<![.\w>])\w+\s*\*\s*(__py2bin_call_\d+)\s*=\s*(__py2bin_filled_\d+\s*\([^;]*\))\s*;"
+    r"\s*(if \(__py2bin_thrown\) \{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})"
+    r"\s*(\w+\s+(\w+)\s*\[[^\[\];]*\]\s*=\s*)\{\s*\1\s*\}\s*;"
+)
+
 
 def without_marks(text: str) -> str:
     return _MARKED.sub("", text) if "__py2bin_" in text else text
@@ -81,6 +89,13 @@ def settle(text: str, frontend, filename: str) -> str:
             lambda one: (
                 f"{one.group(3)}{one.group(1)}{{{one.group(5)}}}; {one.group(6)} "
                 f"{frontend._BUILT_MARK}({one.group(2)});"
+            ),
+            text,
+        )
+        text = _FILLED_AND_TESTED_AHEAD.sub(
+            lambda one: (
+                f"{one.group(4)}{{{one.group(2)}}}; {one.group(3)} "
+                f"{frontend._BUILT_MARK}({one.group(5)});"
             ),
             text,
         )

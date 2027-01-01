@@ -113,7 +113,9 @@ class _Kinds:
             found = self.held.get(_bare(str(read or "")).rstrip("*").strip())
             if found is not None:
                 return found
-            if read is None and last is not None:
+            if last is not None and (
+                read is None or self.F._still_in_scope(self.bare, last.start(), at)
+            ):
                 shut = self.F._closing_angle(self.bare, last.end(1) + len(
                     re.match(r"\s*", self.bare[last.end(1):]).group()
                 ))
@@ -369,7 +371,13 @@ def write_visits(text: str, frontend) -> str:
             continue
         root = re.match(r"[A-Za-z_]\w*", visited)
         if root is not None and re.search(
-            rf"(?<![\w.]){re.escape(root.group())}\b", F._without_literals(lead + rest)
+            # But for being asked which it holds, which changes nothing.
+            rf"(?<![\w.]){re.escape(root.group())}\b"
+            rf"(?!\s*\.\s*(?:index\s*\(\s*\)|__tag\b(?!\s*=(?!=))))",
+            re.sub(
+                rf"\bholds_alternative\s*<[^;()]*?>\s*\(\s*{re.escape(root.group())}\s*\)",
+                " ", F._without_literals(lead + rest),
+            ),
         ):
             continue  # it may change while the statement runs
         counter += 1

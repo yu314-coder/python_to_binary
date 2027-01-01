@@ -97,6 +97,7 @@ from .c_frontend import (
     _MOVES_MARKER,
     _OWNING_MARKER,
     _PACK_MARKER,
+    _SPARES_MARKER,
     _TAKING_MARKER,
 )
 
@@ -1260,6 +1261,19 @@ class Preprocessor:
                 )
             )
             output.extend(rest[2:])
+            output.append(
+                dataclasses.replace(name_token, kind="punctuator", spelling=";")
+            )
+            return
+        if len(spelled) == 3 and spelled[:2] == ["py2bin", "spares"]:
+            # A class whose padding another derived from it may use, from the
+            # C++ translator: see `_SPARES_MARKER`.
+            output.append(
+                dataclasses.replace(
+                    name_token, kind="identifier", spelling=_SPARES_MARKER
+                )
+            )
+            output.append(rest[2])
             output.append(
                 dataclasses.replace(name_token, kind="punctuator", spelling=";")
             )

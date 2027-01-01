@@ -304,8 +304,44 @@ _AN_ENUM = re.compile(
 )
 
 
+_BUILTIN = {
+    "auto", "bool", "char", "const", "double", "float", "int", "long", "short",
+    "signed", "unsigned", "void", "wchar_t", "size_t",
+}
+
+
+def _after_a_type(code: str, at: int, types: "set[str]") -> bool:
+    """Whether the `>`, `*` or `&` at `at` ends a type, not `a > b` or `a & b`."""
+
+    ahead = code[max(0, at - 400): at + 1]
+    if ahead[-1] == ">":
+        ahead = ahead.replace("<<", "  ").replace("->", "  ")
+        depth = grouped = 0
+        for index in range(len(ahead) - 1, -1, -1):
+            if ahead[index] in ";{}":
+                return False
+            grouped += (ahead[index] == ")") - (ahead[index] == "(")
+            if grouped < 0:
+                return False
+            depth += (ahead[index] == ">") - (ahead[index] == "<")
+            if depth == 0:
+                return True
+        return False
+    word = re.search(rf"({_A_NAME}|[)\]>])[\s*&]*$", ahead)
+    if word is None:
+        return True
+    if word.group(1) in ("]", ")"):
+        return False
+    # A type from a header, not written here, is what a small `x` is not.
+    return word.group(1) == ">" or word.group(1) in types or word.group(1).endswith("_t")
+
+
 def names_declared(code: str) -> "set[str]":
     """Every name that stands where a declaration has one, literals blanked."""
+
+    types = set(re.findall(
+        rf"\b(?:class|struct|union|enum|typename|using|typedef\b[^;{{}}]*?)\s+({_A_NAME})\s*(?=[{{;:=,>])", code
+    )) | _BUILTIN
 
     found = {
         one.group(2)
@@ -313,6 +349,7 @@ def names_declared(code: str) -> "set[str]":
             rf"(?:(?<![\w])({_A_NAME})\s|[>*&])\s*[*&]*\s*({_A_NAME})\s*(?=[;=,)\[({{:])", code
         )
         if one.group(1) not in _NOT_BEFORE_A_NAME
+        and (one.group(1) is not None or _after_a_type(code, one.start(), types))
     }
     # `int num = 4, id = 1;`, `int a{1}, b{2};` - the ones after the first.
     for piece in re.split(r"[;{}]", code):
@@ -642,6 +679,13 @@ def _answers_with(bare: str, text: str, at: int, F) -> "str | None":
             return re.sub(r"^const\s+", "", found.group(1))
 
 
+def _answers_named(bare: str, name: str) -> str:
+    """The class a function of this name says it answers, or nothing."""
+
+    said = re.search(rf"(?<![\w.>])({_A_NAME})\s+{re.escape(name)}\s*\([^;{{}}]*\)\s*(?:const\s*)?[{{;]", bare)
+    return said.group(1) if said is not None and said.group(1) not in ("return", "new", "else") else ""
+
+
 def _arms_apart(text: str, F) -> str:
     """`return p ? p->path() + "/" + name : name;` as the `if` it is.
 
@@ -679,9 +723,22 @@ def _arms_apart(text: str, F) -> str:
         if holds != "string" and F._class_body_of(text, holds) is None:
             continue
         inside = text[found.end(): ends]
+        if any(
+            F._class_body_of(text, one) is not None
+            for word in re.findall(r"([A-Za-z_]\w*)\s*[({]", bare[found.end(): found.end() + asked])
+            for one in (word, _answers_named(bare, word))
+        ):
+            # An object made to ask it lasts until the whole of it is over.
+            continue
+        arms = [
+            # A local named by a `return` is moved from; one a choice names is
+            # copied, and so it is said to be.
+            f"{answers.strip()}({arm})" if re.fullmatch(_A_NAME, arm)
+            and arm not in ("nullptr", "nullopt", "true", "false", "this", "NULL") else arm
+            for arm in (inside[asked + 1: parted].strip(), inside[parted + 1:].strip())
+        ]
         made = (
-            f"if ({inside[:asked].strip()}) {{ return {inside[asked + 1: parted].strip()}; }} "
-            f"else {{ return {inside[parted + 1:].strip()}; }}"
+            f"if ({inside[:asked].strip()}) {{ return {arms[0]}; }} else {{ return {arms[1]}; }}"
         )
         made += "\n" * (text.count("\n", found.start(), ends) - made.count("\n"))
         text = text[: found.start()] + made + text[ends + 1:]
@@ -1000,6 +1057,10 @@ def _aggregates_in_rows(text: str, F) -> str:
         members = F._members_declared(inside)
         if not members or any(not _one_value(held, text, F) for _name, held in members):
             continue
+        if any(
+            re.search(rf"\b{re.escape(one)}\s*\[", F._without_literals(inside)) for one, _held in members
+        ):
+            continue  # an array takes as many values as it has places
         closing = F._matching(bare, found.end() - 1)
         ended = re.compile(r"\s*;").match(bare, closing)
         if ended is None:

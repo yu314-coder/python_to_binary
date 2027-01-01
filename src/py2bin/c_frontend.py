@@ -871,6 +871,11 @@ _OWNING_MARKER = "__py2bin_pragma_owning"
 #: Written by the C++ translator for `__py2bin_default_into`.
 _BUILDS_MARKER = "__py2bin_pragma_builds"
 
+#: What `#pragma py2bin spares NAME` reaches the parser as: a class derived
+#: from `struct NAME` may stand in the padding at its end, as C++ has it for
+#: a class C could not have written. See `StructType.kept`.
+_SPARES_MARKER = "__py2bin_pragma_spares"
+
 #: What `#pragma py2bin moves NAME MOVE ASSIGN SURE PARAMETER` reaches the
 #: parser as: an object of `struct NAME` can be taken from rather than copied.
 #: MOVE builds one out of another and ASSIGN moves one over another, each
@@ -1003,6 +1008,23 @@ class StructType:
     members: tuple[Member, ...] | None = None
     size: int = 0
     alignment: int = 1
+    #: How far its members reach, before the padding at its end.
+    reach: int = 0
+    #: Whether a class derived from it may stand in that padding.
+    spares: bool = False
+
+    @property
+    def kept(self) -> int:
+        """How many bytes are this object's own wherever it stands.
+
+        All of them, but where it is the base of another object whose members
+        start in its padding, or where it is empty and has no room at all: a
+        copy taking more would write over those members.
+        """
+
+        if is_empty_class(self):
+            return 0
+        return self.reach if self.spares else self.size
 
     def member(self, name: str) -> Member | None:
         for item in self.members or ():
@@ -1075,6 +1097,40 @@ def align_of(ctype: "CType") -> int:
     return 1
 
 
+def is_empty_class(ctype: object) -> bool:
+    """Whether a struct is a C++ class with nothing in it.
+
+    The translator gives one a byte called `__empty`, since C has no struct
+    without members; one that only derives from such classes is empty too.
+    """
+
+    return isinstance(ctype, StructType) and bool(ctype.members) and not ctype.is_union and all(
+        one.name == "__empty"
+        or re.fullmatch(r"__base\d*", one.name) is not None and is_empty_class(one.ctype)
+        for one in ctype.members
+    )
+
+
+def _empties_inside(ctype: object, at: int = 0) -> "set[tuple[str, int]]":
+    """Each empty class an object holds, and where: no two alike share a place."""
+
+    if isinstance(ctype, ArrayType):
+        element = ctype.element
+        inside = _empties_inside(element)
+        if not inside:
+            return set()
+        return {
+            (name, at + place + index * (size_of(element) or 1))
+            for index in range(ctype.count or 0) for name, place in inside
+        }
+    if not isinstance(ctype, StructType) or not ctype.members:
+        return set()
+    found = {(ctype.name, at)} if is_empty_class(ctype) else set()
+    for one in ctype.members:
+        found |= _empties_inside(one.ctype, at + one.offset)
+    return found
+
+
 def lay_out(
     struct: StructType,
     members: "list[tuple[str, CType] | tuple[str, CType, int]]",
@@ -1106,6 +1162,9 @@ def lay_out(
     bit_at = -1
     #: Bitfields no single load can read; see the returned value.
     too_wide: "list[tuple[str, int, int]]" = []
+    #: The empty classes placed so far, and how far the empty bases reach.
+    empties: "set[tuple[str, int]]" = set()
+    reaches = 0
     for entry in members:
         name, ctype = entry[0], entry[1]
         width = entry[2] if len(entry) > 2 else None
@@ -1161,9 +1220,26 @@ def lay_out(
             placed.append(Member(name, ctype, 0, width, 0))
             offset = max(offset, member_size)
             continue
+        inside = _empties_inside(ctype)
+        if re.fullmatch(r"__base\d*", name) is not None and is_empty_class(ctype):
+            # C++ gives an empty base no room of its own: it stands where the
+            # object begins, unless one of the same class stands there already.
+            place = 0
+            while any((one, place + where) in empties for one, where in inside):
+                place = max(offset, place + member_alignment)
+            placed.append(Member(name, ctype, place))
+            reaches = max(reaches, place + member_size)
+            empties |= {(one, place + where) for one, where in inside}
+            continue
         # Pad forward to this member's own alignment.
         offset = (offset + member_alignment - 1) & ~(member_alignment - 1)
+        while empties and any((one, offset + where) in empties for one, where in inside):
+            offset += member_alignment
+        empties |= {(one, offset + where) for one, where in inside}
         placed.append(Member(name, ctype, offset))
+        if re.fullmatch(r"__base\d*", name) is not None and isinstance(ctype, StructType):
+            reaches = max(reaches, offset + member_size)
+            member_size = ctype.kept
         offset += member_size
     # Tail padding keeps an array of this type aligned.
     struct.members = tuple(placed)
@@ -1171,6 +1247,8 @@ def lay_out(
     # T`: the whole object is at least that aligned, and padded to it.
     alignment = max(alignment, at_least)
     struct.alignment = alignment
+    struct.reach = offset
+    offset = max(offset, reaches)
     struct.size = (offset + alignment - 1) & ~(alignment - 1)
     return too_wide
 
@@ -1493,6 +1571,15 @@ def is_arithmetic(ctype: CType) -> bool:
 
 def is_scalar(ctype: CType) -> bool:
     return isinstance(ctype, (IntegerType, FloatingType, PointerType))
+
+
+class _KeptAs(int):
+    """An enumerator of `enum Size : long long`, which is of that type."""
+
+    def __new__(cls, value: int, kept: CType) -> "_KeptAs":
+        made = super().__new__(cls, value)
+        made.kept = kept
+        return made
 
 
 def promote(ctype: CType) -> CType:
@@ -1832,6 +1919,18 @@ class TypeArgument(Node):
 @dataclasses.dataclass(slots=True)
 class SizeofType(Node):
     ctype: CType
+
+
+@dataclasses.dataclass(slots=True)
+class BytesOf(Node):
+    """`__py2bin_bytes_of(T)`: the bytes that are such an object's own.
+
+    `sizeof` it, but for a class that may be the base of another whose
+    members stand in its padding. See `StructType.kept`.
+    """
+
+    ctype: "CType | None"
+    operand: "Node | None"
 
 
 @dataclasses.dataclass(slots=True)
@@ -2189,6 +2288,7 @@ class Parser:
         self.owning: "dict[str, tuple[str, str]]" = {}
         #: Struct tag -> the constructor that builds one from nothing.
         self.builds: "dict[str, str]" = {}
+        self.spares: "set[str]" = set()
         #: Struct tag -> what moves one, and what takes where another copies.
         self.moves: "dict[str, tuple[str, str, bool, str]]" = {}
         self.taking: "dict[str, list[tuple[tuple[int, ...], int | None, str]]]" = {}
@@ -2349,6 +2449,14 @@ class Parser:
         tag: str | None = None
         if self.token.kind == "identifier" and self.token.value not in _RESERVED:
             tag = str(self.take().value)
+        # `enum Color : unsigned char {`, which C23 took from C++: the type one
+        # is kept as, and with it what a value put in one is cut to.
+        kept: "CType | None" = None
+        if self.at(":") and self.tokens[self.index + 1].kind == "identifier":
+            self.take(":")
+            kept = self.type_specifier()
+            if not isinstance(kept, IntegerType):
+                self.error(f"an enum is kept as an integer type, not {kept}", keyword)
         if not self.at("{"):
             if tag is None:
                 self.error("an anonymous enum needs a body", keyword)
@@ -2375,23 +2483,29 @@ class Parser:
                 # it anyway. Kept as the int of the same bits, because what a
                 # value like this is for is masking, and the bits are what
                 # masking reads.
-                if not -(1 << 31) <= next_value < (1 << 32):
+                if kept is None and not -(1 << 31) <= next_value < (1 << 32):
                     self.error(
                         "an enumerator must fit in an int, signed or unsigned",
                         value_token,
                     )
-                if next_value >= (1 << 31):
+                if kept is None and next_value >= (1 << 31):
                     next_value -= 1 << 32
-            self.enumerators[name] = next_value
+            if kept is not None:
+                bits = kept.size * 8 if kept is not BOOL else 1
+                low = -(1 << (bits - 1)) if kept.signed else 0
+                if not low <= next_value < low + (1 << bits):
+                    self.error(f"enumerator {name!r} does not fit in {kept}", name_token)
+            held = next_value if kept is None else _KeptAs(next_value, kept)
+            self.enumerators[name] = held
             if any(name in layer for layer in self.settled):
-                self.settled[-1][name] = next_value
+                self.settled[-1][name] = held
             next_value += 1
             if not self.accept(","):
                 self.take("}")
                 break
         if tag is not None:
-            self.enum_tags[tag] = INT
-        return INT
+            self.enum_tags[tag] = kept or INT
+        return kept or INT
 
     def typedef_declaration(self) -> None:
         """Record ``typedef <type> <name>;`` for the rest of this unit."""
@@ -2636,6 +2750,8 @@ class Parser:
                 f"order the members so it does not straddle one.",
                 keyword,
             )
+        if struct.name in self.spares:
+            struct.spares = True
         if again is not None:
             if again.members != struct.members:
                 self.error(
@@ -3285,6 +3401,16 @@ class Parser:
             ctype = self.type_name()
             self.take(")")
             return AlignofType(token, ctype)
+        if token.kind == "identifier" and token.value == "__py2bin_bytes_of":
+            # Written by the C++ translator, for a loop over an object's bytes.
+            self.take()
+            self.take("(")
+            if self.at_type():
+                asked = BytesOf(token, self.type_name(), None)
+            else:
+                asked = BytesOf(token, None, self.expression())
+            self.take(")")
+            return asked
         if token.kind == "identifier" and token.value == "sizeof":
             self.take()
             if self.at("(") and self.at_type_after_parenthesis():
@@ -3757,6 +3883,11 @@ class Parser:
                 self.owning[named] = (copies, assigns)
                 self.take(";")
                 continue
+            if self.token.kind == "identifier" and self.token.value == _SPARES_MARKER:
+                self.index += 1
+                self.spares.add(str(self.identifier().value))
+                self.take(";")
+                continue
             if self.token.kind == "identifier" and self.token.value == _BUILDS_MARKER:
                 self.index += 1
                 named = str(self.identifier().value)
@@ -4011,6 +4142,15 @@ class Parser:
             and self.tokens[index].value not in _RESERVED
         ):
             index += 1
+        if (
+            # The type an enum is kept as: `enum Color : unsigned char {`.
+            self.token.value == "enum"
+            and index < len(self.tokens)
+            and self.tokens[index].value == ":"
+        ):
+            index += 1
+            while index < len(self.tokens) and self.tokens[index].kind == "identifier":
+                index += 1
         if index < len(self.tokens) and self.tokens[index].value == "{":
             depth = 0
             while index < len(self.tokens):
@@ -5369,6 +5509,22 @@ def _reaches_an_answer(node: Node, type_of) -> bool:
     return not any(isinstance(type_of(base), PointerType) for base in inside)
 
 
+def _does_something(node: object) -> bool:
+    """Whether working this out may change what something else reads."""
+
+    if isinstance(node, (Call, CallThrough, IncDec, Assignment)):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_does_something(one) for one in node)
+    if not isinstance(node, Node):
+        return False
+    return any(
+        _does_something(getattr(node, field.name))
+        for field in dataclasses.fields(node)
+        if field.name != "token"
+    )
+
+
 def _by_value_parameter(name: str) -> str:
     """The hidden pointer standing in for an aggregate parameter.
 
@@ -6067,6 +6223,18 @@ class Lowerer:
         self.emit(FloatStore(slot, expression))
         return FloatLoad(slot)
 
+    def held_now(self, value: Value) -> Value:
+        """What this is at this point, whatever is done after it."""
+
+        if isinstance(value.expr, (IntConstant, FloatConstant)):
+            return value
+        slot = self.new_temp()
+        if is_floating(value.ctype):
+            self.emit(FloatStore(slot, value.expr))
+            return Value(value.ctype, FloatLoad(slot), value.null)
+        self.emit(Store(slot, value.expr))
+        return Value(value.ctype, IntLoad(slot), value.null)
+
     def pin(self, value: Value) -> Value:
         """Pin either flavour of value in a slot, keeping its C type."""
 
@@ -6104,7 +6272,15 @@ class Lowerer:
                 if node.name == "NULL":
                     return Value(PointerType(VOID), IntConstant(0), null=True)
                 if node.name in self.enumerators:
-                    return Value(INT, IntConstant(self.enumerators[node.name]))
+                    held = self.enumerators[node.name]
+                    if isinstance(held, _KeptAs):
+                        return Value(held.kept, IntConstant(int(held)))
+                    # One of an enum kept as something wider than an int.
+                    wide = next(
+                        one for one in (INT, UINT, LLONG, ULLONG)
+                        if one is ULLONG or held < 1 << (one.size * 8 - one.signed)
+                    ) if held >= -(1 << 31) else LLONG
+                    return Value(wide, IntConstant(held))
                 if node.name in self.unit.functions:
                     ctype, address = self.function_designator(node.name, node.token)
                     return self.load(ctype, address)
@@ -6149,6 +6325,11 @@ class Lowerer:
                     f"sizeof({node.ctype}) needs a complete type", node.token
                 )
             return Value(ULONG, IntConstant(size))
+        if isinstance(node, BytesOf):
+            held = node.ctype or self.type_unevaluated(node.operand)
+            return Value(ULONG, IntConstant(
+                held.kept if isinstance(held, StructType) else size_of(held) or 0
+            ))
         if isinstance(node, SizeofExpression):
             held = (
                 None
@@ -6750,6 +6931,9 @@ class Lowerer:
             return Value(VOID, IntConstant(0))
         if isinstance(target, ArrayType):
             self.error("a cast cannot name an array type", node.token)
+        if isinstance(target, StructType):
+            # The number was taken for the address of one, and read there.
+            self.error(f"a cast cannot make a {target}; C casts to numbers and pointers", node.token)
         if isinstance(target, OpaqueType):
             self.error(f"a cast cannot name the incomplete type {target}", node.token)
         if (
@@ -6833,7 +7017,11 @@ class Lowerer:
         return IntLoad(slot)
 
     def copy_struct(
-        self, ctype: "StructType", address: IntExpression, node: Assignment
+        self,
+        ctype: "StructType",
+        address: IntExpression,
+        node: Assignment,
+        given: "Value | None" = None,
     ) -> Value:
         """Copy a whole struct or union, one aligned word at a time.
 
@@ -6844,7 +7032,7 @@ class Lowerer:
         alignment allows and finishes any remainder with narrower stores.
         """
 
-        source = self.rvalue(node.value)
+        source = self.rvalue(node.value) if given is None else given
         if not isinstance(source.ctype, StructType) or source.ctype is not ctype:
             self.error(
                 f"this assignment needs {ctype}, but this is {source.ctype}",
@@ -7031,9 +7219,15 @@ class Lowerer:
         if isinstance(node, Identifier):
             if node.name.startswith(_OWNED):
                 return True
-            if not node.name.startswith(_HANDED_BY_VALUE):
-                return False
             held = self.lookup(node.name)
+            if not node.name.startswith(_HANDED_BY_VALUE):
+                # The object itself, where its address is what goes.
+                return (
+                    held is not None
+                    and isinstance(held.ctype, StructType)
+                    and held.handed_on in ("", "t")
+                    and self.takes_from(node)
+                )
             return held is not None and held.in_place and held.handed_on in ("", "t")
         if not (
             isinstance(node, Unary)
@@ -7174,7 +7368,9 @@ class Lowerer:
 
         destination = self.stabilize(address)
         origin = self.stabilize(source)
-        remaining = ctype.size
+        # An empty class has a size and nothing to copy, and what stands at
+        # its one byte may be a member of the object it is the base of.
+        remaining = ctype.kept
         offset = 0
         while remaining:
             unit = 8 if remaining >= 8 and ctype.alignment >= 8 else (
@@ -7221,10 +7417,17 @@ class Lowerer:
             value = _binary(
                 "sub", _binary("xor", value, IntConstant(sign)), IntConstant(sign)
             )
-        return Value(held, self.from_bits(value, held))
+        # What it holds fits an int, and so it is one in arithmetic whatever
+        # it was declared: `g.lo - 6` on an `unsigned lo : 3` is negative.
+        as_read = INT if member.width < INT.size * 8 else held
+        return Value(as_read, self.from_bits(value, held))
 
     def assign_bitfield(
-        self, node: Assignment, member: Member, address: IntExpression
+        self,
+        node: Assignment,
+        member: Member,
+        address: IntExpression,
+        given: "Value | None" = None,
     ) -> Value:
         """Write this member's bits, leaving the rest of the unit alone.
 
@@ -7236,11 +7439,11 @@ class Lowerer:
         held = member.ctype
         address = self.stabilize(address)
         if node.operator == "=":
-            value = self.rvalue(node.value)
+            value = self.rvalue(node.value) if given is None else given
             stored = self.assign_convert(value, held, node.token, "this assignment")
         else:
             current = self.load_bitfield(member, address)
-            operand = self.rvalue(node.value)
+            operand = self.rvalue(node.value) if given is None else given
             combined = self.apply(node.operator[:-1], current, operand, node.token)
             stored = self.assign_convert(
                 combined, held, node.token, "this compound assignment"
@@ -7291,9 +7494,18 @@ class Lowerer:
                 "assigned through it; keep the answer in an object first",
                 node.token,
             )
+        # What is assigned is worked out ahead of where it goes: C++ says so
+        # and C allows it. `ids[name] = ids.size()` puts `name` in the map to
+        # find the place, and the size is the one before it did.
+        given: "Value | None" = None
+        if not isinstance(
+            node.value, (IntLiteral, FloatLiteral, StringLiteral)
+        ) and _does_something(node.target):
+            given = self.held_now(self.rvalue(node.value))
+            self.packed = None
         ctype, address = self.lvalue(node.target)
         if self.packed is not None:
-            return self.assign_bitfield(node, self.packed, address)
+            return self.assign_bitfield(node, self.packed, address, given)
         if isinstance(ctype, ArrayType):
             self.error("an array is not assignable", node.token)
         address = self.stabilize(address)
@@ -7302,15 +7514,15 @@ class Lowerer:
                 self.error(
                     f"{node.operator} is not defined for {ctype}", node.token
                 )
-            return self.copy_struct(ctype, address, node)
+            return self.copy_struct(ctype, address, node, given)
         if node.operator == "=":
-            value = self.rvalue(node.value)
+            value = self.rvalue(node.value) if given is None else given
             stored = self.assign_convert(
                 value, ctype, node.token, "this assignment"
             )
         else:
             current = self.load(ctype, address)
-            operand = self.rvalue(node.value)
+            operand = self.rvalue(node.value) if given is None else given
             combined = self.apply(node.operator[:-1], current, operand, node.token)
             stored = self.assign_convert(
                 combined, ctype, node.token, "this compound assignment"

@@ -208,6 +208,7 @@ class _Unit:
         self.by_class: "dict[tuple[str, str, str], list[_Operator]]" = {}
         #: (class or None, name) -> [(result, parameters)], every definition.
         self.functions: "dict[tuple[str | None, str], list[tuple[str, str]]]" = {}
+        self.takes_its_bases: "dict[str, bool]" = {}
         self.named: "set[str]" = set()
         self.free: "set[str]" = set()
         self.chained: "set[str]" = set()
@@ -394,7 +395,51 @@ class _Unit:
             held = self.by_class.get((one, symbol, kind))
             if held:
                 return held
+            if symbol == "=" and not self.assigned_as_its_base(one):
+                # A class that writes none has one all the same, which
+                # assigns each of its parts and hides its base's.
+                return []
         return []
+
+    def assigned_by_parts_that_throw(self, name: str, seen: "tuple[str, ...]" = ()) -> bool:
+        """Whether the assignment C++ writes for a class can throw: a part's can."""
+
+        if name in seen:
+            return False
+        parts = [one.strip() for one in self.bases.get(name) or ()] + [
+            _strip(spelled) for _held, spelled in self.F._CLASS_MEMBERS.get(name, ())
+            if "*" not in spelled and "&" not in spelled
+        ]
+        for part in parts:
+            owner = self.class_of(part)
+            if owner is None:
+                continue
+            own = [
+                one for one in self.by_class.get((owner, "=", "binary")) or ()
+                if self.class_of(_taken_as(one.parameters)) == owner
+            ]
+            if any(one.throws for one in own) or not own and self.assigned_by_parts_that_throw(
+                owner, (*seen, name)
+            ):
+                return True
+        return False
+
+    def assigned_as_its_base(self, name: str) -> bool:
+        """Whether a class says `using Base::operator=;`."""
+
+        if name not in self.takes_its_bases:
+            head = next(self.F._heads_of(self.text, name), None)
+            body = ""
+            if head is not None:
+                opens = self.text.find("{", head.start())
+                try:
+                    body = self.text[opens: self.F._matching(self.text, opens)]
+                except ValueError:
+                    pass
+            self.takes_its_bases[name] = bool(re.search(
+                r"\busing\b[^;{}]*::\s*(?:operator\s*=(?!=)|op_assign\b)", body
+            ))
+        return self.takes_its_bases[name]
 
     def told_apart(self, found: "list[_Operator]", given: "str | None"):
         """The one of a class's operators that takes what is on its right.
@@ -2023,6 +2068,24 @@ class _Body:
         if kind == "binary" and node.symbol == "!=" and ("==", "binary") in symbols:
             if self.use(node, node.kids[0], "==", "binary", "unequal"):
                 return
+        if kind == "assign" and node.symbol == "=" and ("=", "binary") in symbols:
+            owner = unit.class_of(self.type_of(node.kids[0]))
+            if (
+                owner is not None
+                and not unit.operator_of(owner, "=", "binary")
+                and not self.F._is_a_shipped_class(
+                    (unit.owner_at(node.start) or "").split("__")[0]
+                )
+                and unit.class_of(self.type_of(node.kids[1])) in (owner, None)
+                and unit.assigned_by_parts_that_throw(owner)
+            ):
+                raise _Refused(
+                    node.start,
+                    f"`{' '.join(self.source(node).split())}` assigns each part of {owner} "
+                    f"in turn, and the operator= of one of them can throw; py2bin tests for "
+                    f"that after a call. Give {owner} an operator= of its own that assigns "
+                    f"its members",
+                )
         if kind == "assign" and (node.symbol, "binary") in symbols:
             if self.use(node, node.kids[0], node.symbol, "binary", "binary"):
                 return

@@ -140,6 +140,8 @@ def _member(text: str, bare: str, begins: int, ends: int, hidden: bool, F):
             mark = index
             break
     declared = said[:mark]
+    if re.search(r"\boperator\s*$", declared):
+        return None  # `bool operator==(...) const { ... }`, and no member called that
     if ")" in _angles_out(declared):
         # A method, declared or defined - or `int (*of)(int) = twice;`.
         return None if mark == len(said) or said[mark] == "{" or re.fullmatch(

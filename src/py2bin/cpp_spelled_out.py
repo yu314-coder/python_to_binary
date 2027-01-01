@@ -211,6 +211,10 @@ class _Braces:
             ]
             if not needs or any(kind.endswith("[]") or "&" in kind for kind, _one in held.members):
                 continue
+            if any(self.ends_what_it_holds(self.known(kind)) for kind, _one in held.members):
+                # Handed to a constructor there would be two of it, and what
+                # it holds let go of twice.
+                continue
             head = self.F._class_body_of(self.text, name)
             if head is None:
                 continue
@@ -231,6 +235,23 @@ class _Braces:
                 f"{self.text[head.end():]}"
             )
             held.builds.append(written)
+
+    def ends_what_it_holds(self, kind: str, inside_of: "tuple[str, ...]" = ()) -> bool:
+        """A class with a destructor, a copy or a move of its own, or holding
+        one: each made besides the member itself the program can see."""
+
+        head = self.F._class_body_of(self.text, kind) if kind in self.classes else None
+        if head is None:
+            return False
+        inside = self.text[head.end(): self.F._matching(self.text, head.end() - 1) - 1]
+        if kind not in inside_of and any(
+            self.ends_what_it_holds(self.known(held.removesuffix("[]")), (*inside_of, kind))
+            for held, _one in self.classes[kind].members if not held.endswith("*")
+        ):
+            return True
+        return bool(re.search(rf"~\s*{kind}\b", inside)) or bool(re.search(
+            rf"(?<![\w~]){kind}\s*\(\s*(?:const\s+)?{kind}\s*(?:const\s*)?&", inside
+        ))
 
     # -- what is declared ------------------------------------------------------
 
@@ -325,7 +346,7 @@ class _Braces:
             held = self.known(given[0])
             if (
                 parts and name in ("vector", "deque", "list")
-                and not self.number(held) and len(parts) <= 2
+                and self.no_number(held) and len(parts) <= 2
                 and re.fullmatch(r"\d+[uUlL]*", parts[0])
                 and not self.from_a_number(held)
             ):
@@ -422,6 +443,19 @@ class _Braces:
 
     def number(self, kind: str) -> bool:
         return bool(kind) and all(word in self.F._ARITHMETIC_WORDS for word in kind.split())
+
+    def no_number(self, kind: str) -> bool:
+        """Whether this is known to be something a number does not become.
+
+        A name nothing here declares is a header's: `uint8_t` is a number,
+        and `vector<uint8_t> v{1, 255}` holds the two of them.
+        """
+
+        name, given = _type_parts(kind)
+        return bool(
+            given or kind.endswith("*") or name == "string" or name in self.classes
+            or re.search(rf"\benum\s+(?:class\s+|struct\s+)?{re.escape(name)}\b", self.text)
+        )
 
     def from_a_number(self, kind: str) -> bool:
         held = self.classes.get(_type_parts(kind)[0])
@@ -619,6 +653,10 @@ class _Braces:
             named = self.text[:index].rstrip()
             named = named[:-1].rstrip() if named.endswith("=") else named
             if kept == "()":
+                if re.search(rf"\b(?:class|typename)\s+{re.escape(plain)}\b", self.text):
+                    # What a template is given may be a number, which `T v{};`
+                    # sets to zero and `T v;` leaves as it was.
+                    return None
                 return len(named), shut + 1, ""
             if plain in ("string",) or _type_parts(plain)[0] == "function":
                 return None

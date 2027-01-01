@@ -146,9 +146,93 @@ def _asked_first(statement: str, throws, counter: "list[int]", F) -> "str | None
     return None
 
 
+def _kind_of_a_choice(arms: "list[str]", declared: "str | None", F) -> "str | None":
+    """What `c ? a : b` answers, where that is a number or a pointer."""
+
+    scope = F._LIFT_SCOPE[0]
+    kind = F._a_conditionals_type(arms, scope, len(scope)) or declared
+    if kind is None:
+        return None
+    kind = " ".join(re.sub(r"\bstatic\b|&", " ", str(kind)).split())
+    if "*" in kind:
+        return kind
+    kind = F._the_number_it_is(kind, scope)
+    return kind if F._usual_arithmetic(kind, kind) is not None else None
+
+
+def _value_first(statement: str, throws, counter: "list[int]", F) -> "str | None":
+    """`id(1, k > 0 ? f(k) : 5);` with the value of the choice said first.
+
+    What it is an operand or an argument of may be worked out before it or
+    after it, as C++ leaves open; what it stands to the right of `&&`, `||`
+    or `?` of is asked first, by the choice around it.
+    """
+
+    bare = F._without_literals(statement)
+    if re.match(r"\s*(?:else|do|while|for|case|default|goto)\b|\s*\w+\s*:(?!:)", bare):
+        return None
+    ended = re.search(r"[;{]\s*$", bare)
+    if ended is None or bare.rstrip().endswith("{") and re.match(r"\s*(?:if|switch)\s*\(", bare) is None:
+        return None
+    lead = re.match(r"\s*(?:return\b|throw\b)?", bare).end()
+    # Every place a value stands whole: between brackets, commas, an `=`, a `<<`.
+    slots: "list[tuple[int, int]]" = []
+    begins = [lead]
+    for index in range(lead, ended.start() + 1):
+        one = bare[index]
+        two = bare[index: index + 2]
+        if one in "([{":
+            begins.append(index + 1)
+        elif one in ")]}" or index == ended.start():
+            slots.append((begins[-1], index))
+            if len(begins) > 1:
+                begins.pop()
+        elif one == "," or one == "=" and bare[index + 1] != "=" and bare[index - 1] not in "=!<>" or (
+            two == "<<" and bare[index + 2: index + 3] != "="
+        ):
+            slots.append((begins[-1], index))
+            begins[-1] = index + (2 if two == "<<" else 1)
+        elif two == ">>":
+            return None
+    for start, end in sorted(slots):
+        value = statement[start:end]
+        if not throws(value) or not value.strip():
+            continue
+        before = bare[lead:start]
+        if re.search(r"&&|\|\||\?", before) or before.count("<<") > 1:
+            return None
+        chosen = _choice_apart(value, F)
+        if chosen is None and max(len(_apart_at(value, sign, F)) for sign in ("||", "&&")) < 2:
+            continue
+        name = f"__py2bin_test_{counter[0] + 1}"
+        if chosen is None:
+            counter[0] += 1
+            return (
+                f" int {name}; {_settled(value, name, throws, F)} "
+                f"{statement[:start]} {name} {statement[end:]}"
+            )
+        said = re.match(r"\s*((?:(?:const|unsigned|signed|long|short)\s+)*[A-Za-z_]\w*[\s*]+)[A-Za-z_]\w*\s*=\s*$", statement[:start])
+        kind = _kind_of_a_choice(chosen[1:], said and said.group(1), F)
+        if kind is None:
+            return None
+        counter[0] += 1
+        # Nothing it points at is written through it, and it is filled below.
+        kind = re.sub(r"\*\s*const\s*$", "*", kind)
+        return (
+            f" {kind} {name}; if ({chosen[0].strip()}) {{ {name} = {chosen[1].strip()}; }} "
+            f"else {{ {name} = {chosen[2].strip()}; }} {statement[:start]} {name} {statement[end:]}"
+        )
+    return None
+
+
 def test_apart(statement: str, throws, counter: "list[int]", F) -> "str | None":
     """The statement with its test said in front of it, or None."""
 
+    said = _test_apart(statement, throws, counter, F)
+    return said if said is not None else _value_first(statement, throws, counter, F)
+
+
+def _test_apart(statement: str, throws, counter: "list[int]", F) -> "str | None":
     bare = F._without_literals(statement)
     head = _HEADED.match(bare)
     if head is None:

@@ -134,11 +134,30 @@ def _answered_as_objects(text: str, F) -> str:
         ):
             if one.group(1) not in ("auto", "return", "using", "typedef"):
                 held[one.group(2)] = one.group(1)
+                # `int c = a, b = a + 1;`: and each of the others it declares.
+                first = opens.end() - 1 + one.start(2)
+                ends = F._statement_end(bare, first)
+                for more in F._split_arguments(bare[first: ends])[1:] if ends > 0 else []:
+                    again = re.match(r"\s*([A-Za-z_]\w*)\s*(?:[=({]|$)", more)
+                    if again is not None:
+                        held[again.group(1)] = one.group(1)
         body = text[starts.end() - 1: inner]
         words = set(re.findall(r"(?<![\w.>])[A-Za-z_]\w*", F._without_literals(body)))
         own = {
             one.strip().split()[-1].strip("*&") for one in F._split_arguments(taken) if one.strip()
         }
+        if any(
+            # Declared here in a way not read above, `auto y = a * 2;`: left
+            # out of what is captured, a global of that name was read.
+            re.search(
+                rf"(?:[\w>\]][\s*&]+|[,*&\[]\s*)(?<![\w.>]){re.escape(one)}\s*[=;,({{\[\])]",
+                re.sub(
+                    r"\b(?:return|else|case|throw)\b", ";", bare[opens.end() - 1: answers.start()]
+                ),
+            )
+            for one in words - own - set(held)
+        ):
+            continue
         captured = _what_is_captured(
             text[answers.start(1): answers.end(1)], (set(held) & words) - own, F
         )
@@ -166,10 +185,16 @@ def _answered_as_objects(text: str, F) -> str:
         takes = re.sub(r"\bauto\b", kind, taken)
         clause = f"template<{', '.join('typename ' + one for one in kinds)}> " if kinds else ""
         made = f"template<{found.group(1)}> class {named} {{ public: "
+        # What is copied into it is copied once, from where it stands.
+        given = [
+            f"const {spelled} &__given_{name}" if value.isidentifier() and not re.search(r"[*&]|^const\b", spelled)
+            else f"{spelled} __given_{name}"
+            for name, spelled, value in members
+        ]
         made += "".join(f"{spelled} {name}; " for name, spelled, _value in members)
         if members:
             made += (
-                f"{named}({', '.join(f'{spelled} __given_{name}' for name, spelled, _v in members)}) : "
+                f"{named}({', '.join(given)}) : "
                 + ", ".join(f"{name}(__given_{name})" for name, _s, _v in members) + " { } "
             )
         made += (

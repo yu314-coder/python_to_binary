@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import re
 
+from . import cpp_built_from_anything
 from .cpp_shapes import _family_of
 
 _A_NAME = r"[A-Za-z_]\w*"
@@ -668,6 +669,22 @@ def _held_by_any(text: str, F) -> str:
         ):
             # Copied from what the constructor makes, which C++17 makes in place.
             edits.append((found.start(2), found.end(3), f"({value})"))
+    for found in re.finditer(rf"(?<=[;{{}}])\s*(?:const\s+)?({kinds})\s+{_A_NAME}\s*\[[^\[\];]*\]\s*=?\s*\{{", bare):
+        each(found.end(), F._matching(bare, found.end() - 1) - 1, found.group(1))
+    for name, where in cpp_built_from_anything.takes_one(bare, set(makers), F).items():
+        for called in re.finditer(rf"(?<![\w:~]){re.escape(name)}\s*\(", bare):
+            shut = F._closing_paren(bare, called.end() - 1)
+            if shut < 0:
+                continue
+            at = called.end()
+            for index, part in enumerate(F._split_arguments(text[called.end(): shut])):
+                value = part.strip()
+                if value and index in where and (
+                    of_another(value, where[index], at) or a_number(value, at)
+                ):
+                    first = at + len(part) - len(part.lstrip())
+                    edits.append((first, first + len(value), f"{where[index]}({value})"))
+                at += len(part) + 1
     for found in re.finditer(rf"\bvector\s*<\s*({kinds})\s*>\s*{_A_NAME}\s*=?\s*\{{", bare):
         each(found.end(), F._matching(bare, found.end() - 1) - 1, found.group(1))
     for found in re.finditer(

@@ -424,7 +424,11 @@ class _Builder:
             return f"new ((void *)&{place}) {held}({given});"
         if len(values) == 1 and self.type_of(values[0]) == held:
             return f"__py2bin_copy_into(&{place}, &({values[0]}));"
-        if self.plain(held) and not self.holds_an_object(values):
+        if self.plain(held) and not self.holds_an_object(values) and re.search(
+            r"~\s*\w", self.text[
+                self.heads[held].end(): self.front._matching(self.text, self.heads[held].end() - 1)
+            ]
+        ) is None:
             return (
                 f"{{ {held} __py2bin_given = {{{', '.join(values) or '0'}}}; "
                 f"{place} = __py2bin_given; }}"
@@ -435,6 +439,9 @@ class _Builder:
         members = [one for one, _kind in self.front._members_declared(body) if one not in shared]
         bare = self.front._without_literals(self.text)
         declared = [member_of(bare, held, one) for one in members]
+        if head.group(3) and not values and self.tells_of_copies(held):
+            # Built from nothing where it stands: no copy for it to tell of.
+            return f"new ((void *)&{place}) {held}();"
         if head.group(3) or any(one is None or one.referenced for one in declared) or (
             len(values) > len(members)
         ):

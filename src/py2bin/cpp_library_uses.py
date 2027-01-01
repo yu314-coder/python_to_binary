@@ -163,6 +163,10 @@ def _types_of_copies(text: str, F) -> str:
         }
         if types and one.group(2) not in held:
             held[one.group(2)] = (_names_of(one.group(1), F), types)
+    for name in set(re.findall(rf"\b(?:class|struct)\s+({_A_NAME})\s*<", bare)):
+        # One with a form of its own for some types: which of them it is
+        # decides what it answers, and that is not read here.
+        held.pop(name, None)
     if not held:
         return text
     at = len(text) + 1

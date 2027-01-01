@@ -103,7 +103,7 @@ class _Reading:
     def raising(self, throwing: "set[str]") -> "dict[str, set[str]]":
         """For each class, which of its `copy`, `move` and `default` may throw."""
 
-        called = re.compile(r"(?<![\w>~])([A-Za-z_]\w*)\s*\(")
+        called = re.compile(r"(?:(?<![\w>~])|(?<=->))([A-Za-z_]\w*)\s*\(")
         found: "dict[str, set[str]]" = {name: set() for name in self.written}
 
         def parts(name: str) -> "list[str]":

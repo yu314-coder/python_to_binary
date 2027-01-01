@@ -105,7 +105,7 @@ def _structs(F, text: str):
             not head.group(0).lstrip().startswith("struct")
             or ":" in head.group(0).replace("::", "")
             or re.search(r"\btemplate\s*<[^{};]*>\s*$", bare[: head.start()][-300:])
-            or re.search(rf"(?<!\w){name}\s*\(", inside)
+            or re.search(rf"(?<![\w~]){name}\s*\(", re.sub(r"~\s+", "~", inside))
             or re.search(r"\b(?:private|protected|public|virtual)\b", inside)
         ):
             continue
@@ -295,7 +295,7 @@ def _answers(F, bare: str, at: int) -> str:
     """The class the function around `at` says it answers."""
 
     best = ""
-    for one in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s+[A-Za-z_][\w:]*\s*(\()", bare[: at]):
+    for one in re.finditer(r"(?<![\w.>])([A-Za-z_]\w*)\s+(?:(?:\w+\s*::\s*)*operator\s*(?:\(\s*\)|\[\s*\]|[^\w\s(]+)|[A-Za-z_][\w:]*)\s*(\()", bare[: at]):
         shut = F._closing_paren(bare, one.start(2))
         body = re.compile(r"\s*(?:const\s*)?(?:noexcept\s*)?\{").match(bare, shut + 1) if shut > 0 else None
         if body is not None and body.end() <= at < F._matching(bare, body.end() - 1):

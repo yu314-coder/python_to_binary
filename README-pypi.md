@@ -16,16 +16,18 @@ py2bin make                            # answer three questions instead
 
 What goes in, what each kind of file passes through, and what comes out:
 
-![What py2bin does with each kind of file: Python, C and C++ source are translated to C and compiled to machine code by py2bin's own compiler; headers are read where an include names them; packages, web files and other data are carried into the bundle unchanged.](https://raw.githubusercontent.com/yu314-coder/python_to_binary/v0.10.1/docs/file-kinds.svg)
+![What py2bin does with each kind of file: Python, C and C++ source are translated to C and compiled to machine code by py2bin's own compiler; headers are read where an include names them; packages, web files and other data are carried into the bundle unchanged.](https://raw.githubusercontent.com/yu314-coder/python_to_binary/v0.10.2/docs/file-kinds.svg)
 
 ## New in 0.10
 
-- **Fixed in 0.10.1.** In 0.10.0 a C++ thread started with a lambda did not keep
-  its own copy of it, and could read freed memory once the function that
-  started it had returned; and `total += x + n` on a `std::atomic`, or on a
-  class whose operator answers a number, added only `x`. In C,
-  `struct P a[] = {1, 2, 3, 4}` was given too many elements. If you
-  built C or C++ with 0.10.0, rebuild with 0.10.1.
+- **Fixed in 0.10.2.** 0.10.1 could build C++ that printed wrong values or read
+  freed memory: a method returning something held by one of its own locals
+  (`return it->second;`), a structure with a destructor and no copy constructor
+  (destroyed twice), a class built from a `{1, 2}` list (wrong constructor, or
+  its elements never destroyed), members left out of `Cache c{2};` (never
+  built), an `enum` with a stated type (wrong size), and a narrow bit-field in
+  arithmetic, in C as well. If you built C or C++ with an
+  earlier 0.10 release, rebuild with 0.10.2.
 - **C++.** `py2bin cc main.cpp` builds C++ with no C++ compiler installed:
   classes and multiple inheritance, templates, lambdas, exceptions, copies and
   moves, and py2bin's own standard library, with strings, containers, smart
@@ -141,9 +143,9 @@ program.
 - Compiled Python functions make no frames of their own, so debuggers cannot
   step into them and a traceback does not show your source lines.
 - There is no linker: object files and static libraries cannot be used.
-- Some C++ is refused with a message, such as a struct without a
-  constructor that holds both a reference and a member whose copy constructor
-  does something visible.
+- C++ is a subset. Programs that lean on templates and the standard library are
+  often refused with a message, as are a class's own `operator new`, methods
+  overloaded on `&` and `&&`, and the iterators of `std::deque`.
 - `freopen` and `tmpfile` are not provided.
 - A compiled Linux program uses the Python installed on that machine; use
   `freeze` on Linux to carry one.

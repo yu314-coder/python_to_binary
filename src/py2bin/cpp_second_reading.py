@@ -875,6 +875,10 @@ def _static_templates_outside(text: str, frontend) -> str:
             )
         }
         name = found.group(3)
+        if re.search(
+            rf"(?<![\w.:>]){re.escape(name)}\s*[(<]", others + bare[shut: closing]
+        ):
+            continue  # its class calls it by its name alone, so it stays there
         own = set(_A_WORD.findall(bare[found.start(): shut]))
         used = (declared | {"this"}) & (set(_A_WORD.findall(bare[shut: closing])) - own)
         # What is static too is `S::base` from outside; of a class template,
