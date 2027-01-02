@@ -93,6 +93,7 @@ from .native.frontend import _CABI_RESULT_WIDTH
 # could not have one anywhere else. See `C_EXTERN_SYMBOLS`.
 from .native.frontend import C_EXTERN_RESULTS as _CABI_RESULTS
 from .native.frontend import C_EXTERN_SYMBOLS as _CABI_SYMBOLS
+from .cabi_tables import of_the_system
 from .native.compiler import CALL_CAPABLE_TARGETS
 from .native.ir import (
     MAXIMUM_STACK_SLOTS,
@@ -4017,7 +4018,7 @@ class Parser:
         for name, function in self.functions.items():
             if function.body is not None or name in self.externs:
                 continue
-            library = self.library_for(name)
+            library = self.library_for(name, function)
             if library is None:
                 continue
             unloadable = _not_loadable_on(library, self.target)
@@ -4097,13 +4098,45 @@ class Parser:
             )
             self.symbol_libraries[name] = library
 
-    def library_for(self, name: str) -> "str | None":
-        """Which named library claims that symbol, if any."""
+    def library_for(self, name: str, function) -> "str | None":
+        """Which named library claims that symbol, if any.
 
+        One that says it has the function does. One that says nothing may
+        have any function at all, so it is only asked for what the system
+        itself does not have: `--library libcrypto-3-x64.dll` on a program
+        with sockets is not a claim that libcrypto holds `WSAStartup`. And
+        two that say nothing leave no way to tell, which is for the program
+        to settle and not for the order they were written in.
+        """
+
+        silent = []
         for library, claimed in self.libraries:
-            if not claimed or name in claimed:
+            if name in claimed:
                 return library
-        return None
+            if not claimed:
+                silent.append(library)
+        if not silent or self.is_the_systems(name, function):
+            return None
+        if len(silent) > 1 and name in self.names_called():
+            self.error(
+                f"{name}() may be in {' or in '.join(silent)}, and none could "
+                f"be asked; say which with --library {silent[0]}:{name}",
+                function.token,
+            )
+        return silent[0]
+
+    def is_the_systems(self, name: str, function) -> bool:
+        """Whether this is a function the system has, declared as it is there."""
+
+        if name not in _CABI_SYMBOLS or not of_the_system(name, self.target):
+            return False
+        signature = _CABI_SYMBOLS[name][1]
+        declared = [held for held, _spelled in function.parameters]
+        return (
+            len(declared) == len(signature)
+            and all(map(_matches_abi, declared, signature))
+            and _matches_abi(function.result, _CABI_RESULTS[name], result=True)
+        )
 
     def declares_type_only(self) -> bool:
         """Whether a struct/union specifier is followed straight by ``;``.

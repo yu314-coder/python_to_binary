@@ -33,7 +33,8 @@ What goes in, what each kind of file passes through, and what comes out:
   moves, and py2bin's own standard library, with strings, containers, smart
   pointers, streams, files and threads.
 - **More of C.** Programs in several files, variadic functions, bit-fields,
-  more standard headers, and shared libraries with `--library`.
+  more standard headers, and shared libraries with `--library NAME`
+  or `--library NAME:f,g`.
 - **Faster compiled Python.** Loops with integer or float arithmetic, and calls
   between your own functions, run about 3 to 5 times as fast as in 0.9.13.
 - **Python, C and web files in one application.** `--native` compiles C or C++

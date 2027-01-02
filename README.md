@@ -107,7 +107,7 @@ you.
 |---|---|
 | `-I DIR` | another directory to search for headers |
 | `-D NAME[=VALUE]` | define a macro |
-| `-l NAME` | a shared library whose functions the program calls |
+| `-l NAME` | a shared library the program calls; `NAME:f,g` names its functions, where two libraries could hold one |
 | `--onefile` | fold carried libraries into the executable |
 
 **Headers.** py2bin ships its own C and C++ standard headers and never reads

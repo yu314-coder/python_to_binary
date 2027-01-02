@@ -299,6 +299,17 @@ def windows_spelling(symbol: str) -> str:
     return _WINDOWS_SPELLS.get(symbol, symbol)
 
 
+def of_the_system(symbol: str, target: str) -> bool:
+    """Whether a target's own system has a vetted symbol, and not CPython."""
+
+    windows = symbol in _windows_api()
+    if target.startswith("windows-"):
+        return windows or symbol in _C99_MATH or symbol in _LIBC_SYMBOLS and symbol not in _POSIX_ONLY
+    if symbol in _OBJC_SYMBOLS:
+        return target.startswith("darwin-")
+    return not windows and symbol in _C99_MATH | _LIBC_SYMBOLS | _POSIX_ONLY
+
+
 def windows_symbol_library(symbol: str, python_dll: str) -> str:
     """Which DLL a vetted symbol is imported from.
 

@@ -1322,7 +1322,26 @@ def _build_c(
         # A header py2bin cannot find here can be fetched, if the author said
         # so. Each round brings one down and asks again: a header includes its
         # neighbours, and the next name is only known once this one is here.
+        from .header_fetch import CACHE_DIRECTORY, components_fetched
+
+        carried: "set[str]" = set()
+        asked = None
         for _round in range(_FETCH_ROUNDS if auto_fetch else 1):
+            # A library that is here says which functions are its own, so it
+            # is fetched before the program is compiled and not after.
+            # Where one is found may take a header's package to know.
+            absent = tuple(one for one in libraries if one not in carried)
+            known = absent, tuple(components_fetched(program.parent / CACHE_DIRECTORY))
+            if absent and known != asked:
+                asked = known
+                here = {
+                    path.name.lower()
+                    for path in _carry_libraries(program, output, target, absent, auto_fetch)
+                }
+                carried |= {
+                    one for one in absent
+                    if here & {one.lower(), f"{one}.dll".lower()}
+                }
             try:
                 result = compile_c_native(
                     program,

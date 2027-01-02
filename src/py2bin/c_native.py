@@ -1487,6 +1487,31 @@ def _with_windows_arguments(source: str, target: str) -> str:
     )
 
 
+def _with_what_they_export(
+    libraries: "tuple[str, ...]", places: "tuple[Path, ...]"
+) -> "tuple[str, ...]":
+    """`--library NAME.dll` with the functions it has, where it can be asked.
+
+    A DLL that is beside the program, or where the program goes, says itself
+    what it exports. One that is not here keeps the whole of its claim.
+    """
+
+    from .header_fetch import exports_of
+
+    found = []
+    for spelled in libraries:
+        name = spelled.strip()
+        if ":" not in name and name.lower().endswith(".dll") and not set(name) & {"/", "\\"}:
+            for place in places:
+                path = place.expanduser() / name
+                exported = exports_of(path.read_bytes()) if path.is_file() else set()
+                if exported:
+                    name = f"{name}:{','.join(sorted(exported))}"
+                    break
+        found.append(name)
+    return tuple(found)
+
+
 def compile_c_native(
     entry: Path,
     output: Path,
@@ -1515,7 +1540,7 @@ def compile_c_native(
         "target": target, "clean": clean, "include_dirs": include_dirs,
         "defines": defines, "app": app, "app_name": app_name, "icon": icon,
         "python_dylib": python_dylib, "extra_sources": extra_sources,
-        "libraries": libraries,
+        "libraries": _with_what_they_export(libraries, (entry.parent, output.parent)),
     }
     try:
         return _compile_c_native_read(entry, output, every_operator=False, **asked)
